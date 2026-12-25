@@ -592,7 +592,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .get("allow_drat_fallback")
                 .map(|v| v.as_bool())
                 .transpose()?
-                .unwrap_or(true);
+                .unwrap_or(false);
 
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
@@ -856,6 +856,52 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                     }
                 },
             );
+            Ok(Json::Object(m))
+        }
+        "solve_smt2" => {
+            let smt2 = obj.get("smt2").ok_or("missing 'smt2'")?.as_str()?;
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(15_000);
+            let produce_model = obj
+                .get("produce_model")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(true);
+            let enable_fraig = obj.get("fraig").map(|v| v.as_bool()).transpose()?.unwrap_or(true);
+
+            let res = crate::smt2_parser::solve_smt2(smt2, timeout_ms, produce_model, enable_fraig)?;
+            let status_str = match res.status {
+                crate::sat::SolveStatus::Unsat => "unsat",
+                crate::sat::SolveStatus::Sat => "sat",
+                crate::sat::SolveStatus::Unknown => "unknown",
+            };
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("status".to_string(), Json::Str(status_str.to_string()));
+            m.insert("elapsed_ms".to_string(), Json::Float(res.elapsed_us as f64 / 1000.0));
+            m.insert("aig_nodes".to_string(), Json::Int(res.aig_nodes as i128));
+            m.insert("fraig_merges".to_string(), Json::Int(res.fraig_merges as i128));
+            m.insert(
+                "fraig_const_merges".to_string(),
+                Json::Int(res.fraig_const_merges as i128),
+            );
+            m.insert("fraig_sat_checks".to_string(), Json::Int(res.fraig_sat_checks as i128));
+            if let Some(reason) = res.reason {
+                m.insert("reason".to_string(), Json::Str(reason));
+            }
+            if produce_model && res.status == crate::sat::SolveStatus::Sat {
+                let mut model_map = BTreeMap::new();
+                for (k, v) in res.model {
+                    match v {
+                        crate::smt2_parser::ModelVal::Bool(b) => {
+                            model_map.insert(k, Json::Bool(b));
+                        }
+                        crate::smt2_parser::ModelVal::BvHex(hex) => {
+                            model_map.insert(k, Json::Str(hex));
+                        }
+                    }
+                }
+                m.insert("model".to_string(), Json::Object(model_map));
+            }
             Ok(Json::Object(m))
         }
         other => Err(format!("unknown command '{other}'")),

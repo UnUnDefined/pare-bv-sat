@@ -152,3 +152,21 @@ class PareBvSatClient:
         return self.call({"cmd": "steady_input", "step": step, "init": init, "stop": stop})[
             "witness"
         ]
+
+    def solve_smt2(
+        self,
+        smt2: str,
+        *,
+        timeout_ms: int = 15_000,
+        produce_model: bool = True,
+        fraig: bool = True,
+    ) -> dict[str, Any]:
+        return self.call(
+            {
+                "cmd": "solve_smt2",
+                "smt2": smt2,
+                "timeout_ms": timeout_ms,
+                "produce_model": produce_model,
+                "fraig": fraig,
+            }
+        )

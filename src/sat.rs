@@ -898,9 +898,24 @@ impl SatSolver {
         assumptions: &[Lit],
         max_conflicts: Option<u64>,
     ) -> SolveStatus {
+        self.solve_with_assumptions_deadline(assumptions, max_conflicts, None)
+    }
+
+    /// Solve under optional assumption literals, conflict budget, and real wall-clock deadline.
+    pub fn solve_with_assumptions_deadline(
+        &mut self,
+        assumptions: &[Lit],
+        max_conflicts: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> SolveStatus {
         self.cancel_until(0);
         if !self.ok {
             return SolveStatus::Unsat;
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return SolveStatus::Unknown;
+            }
         }
 
         let start_conflicts = self.stats.conflicts;
@@ -960,6 +975,12 @@ impl SatSolver {
 
                 if let Some(limit) = max_conflicts {
                     if self.stats.conflicts - start_conflicts >= limit {
+                        self.cancel_until(0);
+                        return SolveStatus::Unknown;
+                    }
+                }
+                if let Some(dl) = deadline {
+                    if (self.stats.conflicts & 511) == 0 && std::time::Instant::now() >= dl {
                         self.cancel_until(0);
                         return SolveStatus::Unknown;
                     }

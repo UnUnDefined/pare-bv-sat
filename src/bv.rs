@@ -1,10 +1,13 @@
-//! Incremental QF_BV Bit-Vector Solver built on top of `Circuit` (AXIG) and `SatSolver` (CDCL).
+//! Arbitrary-width (`1..=4096+` bits) incremental QF_BV Bit-Vector Solver built on `Circuit`
+//! (AXIG with GF(2) XOR cones + FRAIG sweeping) and `SatSolver` (CDCL with wall-clock timeouts).
 //!
-//! Supports all Pare Loop IR v2 + extended QF_BV primitives (`Extract`, `Concat`, `ZeroExt`,
-//! `SignExt`, `UDiv`, `URem`, `Ashr`, `Slt`) across mixed bit-widths (1..=64), with
-//! Wallace/CSA multiplication trees, zero-gate wire slicing/extension, constant-operand
-//! folding, fast concrete pre-filtering, incremental assumption solving, and optional DRAT
-//! proof certification.
+//! Supports:
+//! - Arbitrary bit-widths (1, 8, 16, 32, 64, 128 XMM, 256 YMM, 512+ lookup vectors)
+//! - Exact arbitrary-precision decimal/hex/binary constants
+//! - Full SMT-LIB2 QF_BV operator set (including strict SMT-LIB2 shift overflow-to-zero/sign
+//!   semantics, `bvsdiv`, `bvsrem`, `bvneg`, `bvnot`, `repeat`, `rotate_left`/`rotate_right`)
+//! - Pare Loop IR v2 wrapping-shift ops (`Expr`) with backwards-compatible API
+//! - Wallace/CSA multiplication trees, zero-gate wire ops, concrete pre-filtering, and DRAT checks.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -19,12 +22,89 @@ pub struct Bv {
 }
 
 impl Bv {
+    pub fn zero(width: usize) -> Self {
+        Self {
+            bits: vec![Signal::FALSE; width],
+        }
+    }
+
+    pub fn all_ones(width: usize) -> Self {
+        Self {
+            bits: vec![Signal::TRUE; width],
+        }
+    }
+
     pub fn constant(val: u64, width: usize) -> Self {
         let mut bits = Vec::with_capacity(width);
         for i in 0..width {
-            bits.push(Signal::from_bool(((val >> i) & 1) != 0));
+            let bit = if i < 64 { ((val >> i) & 1) != 0 } else { false };
+            bits.push(Signal::from_bool(bit));
         }
         Self { bits }
+    }
+
+    pub fn from_usize(val: usize, width: usize) -> Self {
+        Self::constant(val as u64, width)
+    }
+
+    /// Parse arbitrary-precision unsigned decimal `(_ bvN W)` into a `width`-bit constant `Bv`.
+    pub fn from_decimal_str(dec: &str, width: usize) -> Result<Self, String> {
+        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid decimal bit-vector literal '{dec}'"));
+        }
+        let num_words = (width + 63) / 64;
+        let mut words = vec![0u64; num_words.max(1)];
+        for b in dec.bytes() {
+            let mut carry = (b - b'0') as u128;
+            for w in &mut words {
+                let prod = (*w as u128) * 10 + carry;
+                *w = prod as u64;
+                carry = prod >> 64;
+            }
+        }
+        let mut bits = Vec::with_capacity(width);
+        for i in 0..width {
+            let bit = ((words[i / 64] >> (i % 64)) & 1) != 0;
+            bits.push(Signal::from_bool(bit));
+        }
+        Ok(Self { bits })
+    }
+
+    /// Parse `#x...` hex literal (MSB first, width = `hex.len() * 4`).
+    pub fn from_hex_str(hex: &str) -> Result<Self, String> {
+        if hex.is_empty() {
+            return Err("empty hex literal".to_string());
+        }
+        let width = hex.len() * 4;
+        let mut bits = vec![Signal::FALSE; width];
+        for (idx, b) in hex.bytes().rev().enumerate() {
+            let nibble = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(format!("invalid hex digit '{}' in #x{hex}", b as char)),
+            };
+            for j in 0..4 {
+                bits[idx * 4 + j] = Signal::from_bool(((nibble >> j) & 1) != 0);
+            }
+        }
+        Ok(Self { bits })
+    }
+
+    /// Parse `#b...` binary literal (MSB first, width = `bin.len()`).
+    pub fn from_bin_str(bin: &str) -> Result<Self, String> {
+        if bin.is_empty() {
+            return Err("empty binary literal".to_string());
+        }
+        let mut bits = Vec::with_capacity(bin.len());
+        for b in bin.bytes().rev() {
+            match b {
+                b'0' => bits.push(Signal::FALSE),
+                b'1' => bits.push(Signal::TRUE),
+                _ => return Err(format!("invalid binary digit '{}' in #b{bin}", b as char)),
+            }
+        }
+        Ok(Self { bits })
     }
 
     #[inline]
@@ -32,19 +112,37 @@ impl Bv {
         self.bits.len()
     }
 
+    /// If constant and width <= 64 (or upper bits are all zero), return `u64`.
     pub fn as_const(&self) -> Option<u64> {
         let mut val = 0u64;
         for (i, &s) in self.bits.iter().enumerate() {
-            if s.const_bool()? {
+            let b = s.const_bool()?;
+            if b {
+                if i >= 64 {
+                    return None;
+                }
                 val |= 1u64 << i;
             }
         }
         Some(val)
     }
 
+    /// Return constant bit vector for arbitrary widths if all bits are constant.
+    pub fn as_const_bits(&self) -> Option<Vec<bool>> {
+        let mut out = Vec::with_capacity(self.bits.len());
+        for &s in &self.bits {
+            out.push(s.const_bool()?);
+        }
+        Some(out)
+    }
+
     /// Zero-gate bit slice `[lo..=hi]`.
     pub fn extract(&self, hi: usize, lo: usize) -> Self {
-        assert!(lo <= hi && hi < self.bits.len(), "extract bounds [{lo}..={hi}] out of width {}", self.bits.len());
+        assert!(
+            lo <= hi && hi < self.bits.len(),
+            "extract bounds [{lo}..={hi}] out of width {}",
+            self.bits.len()
+        );
         Self {
             bits: self.bits[lo..=hi].to_vec(),
         }
@@ -74,6 +172,67 @@ impl Bv {
         bits.resize(self.width() + extra, sign);
         Self { bits }
     }
+
+    /// Zero-gate repeat `k` times (`k >= 1`).
+    pub fn repeat(&self, k: usize) -> Self {
+        assert!(k >= 1, "repeat count must be >= 1");
+        let mut bits = Vec::with_capacity(self.width() * k);
+        for _ in 0..k {
+            bits.extend_from_slice(&self.bits);
+        }
+        Self { bits }
+    }
+
+    /// Zero-gate bitwise NOT.
+    pub fn bit_not(&self) -> Self {
+        Self {
+            bits: self.bits.iter().map(|&s| s.inv()).collect(),
+        }
+    }
+
+    /// Zero-gate rotate left by `k` bits.
+    pub fn rotate_left(&self, k: usize) -> Self {
+        let w = self.width();
+        let s = k % w;
+        let mut bits = Vec::with_capacity(w);
+        for i in 0..w {
+            bits.push(self.bits[(i + w - s) % w]);
+        }
+        Self { bits }
+    }
+
+    /// Zero-gate rotate right by `k` bits.
+    pub fn rotate_right(&self, k: usize) -> Self {
+        let w = self.width();
+        let s = k % w;
+        let mut bits = Vec::with_capacity(w);
+        for i in 0..w {
+            bits.push(self.bits[(i + s) % w]);
+        }
+        Self { bits }
+    }
+}
+
+/// Format an arbitrary-length LSB-first bit slice as a `"0x..."` hex string.
+pub fn bits_to_hex_string(bits: &[bool]) -> String {
+    if bits.is_empty() {
+        return "0x0".to_string();
+    }
+    let hex_digits = (bits.len() + 3) / 4;
+    let mut out = String::with_capacity(2 + hex_digits);
+    out.push_str("0x");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for d in (0..hex_digits).rev() {
+        let mut nib = 0usize;
+        for j in 0..4 {
+            let idx = d * 4 + j;
+            if idx < bits.len() && bits[idx] {
+                nib |= 1 << j;
+            }
+        }
+        out.push(HEX[nib] as char);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +254,7 @@ pub struct BvSolver {
 
 impl BvSolver {
     pub fn new(width: usize) -> Self {
-        assert!((1..=64).contains(&width));
+        assert!(width >= 1, "bit-vector width must be >= 1");
         let mut sat = SatSolver::new();
         let lowerer = TseitinLowerer::new(&mut sat);
         Self {
@@ -115,11 +274,15 @@ impl BvSolver {
     }
 
     pub fn var(&mut self, name: &str) -> Bv {
+        self.var_with_width(name, self.width)
+    }
+
+    pub fn var_with_width(&mut self, name: &str, width: usize) -> Bv {
         if let Some(bv) = self.vars.get(name) {
             return bv.clone();
         }
-        let mut bits = Vec::with_capacity(self.width);
-        for _ in 0..self.width {
+        let mut bits = Vec::with_capacity(width);
+        for _ in 0..width {
             bits.push(self.circuit.new_input());
         }
         let bv = Bv { bits };
@@ -178,20 +341,16 @@ impl BvSolver {
     pub fn apply_op(&mut self, op: Op, a: &Bv, b: &Bv) -> Bv {
         let w = a.width();
         assert_eq!(w, b.width(), "bit-vector width mismatch for {op:?}");
-        if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
-            return Bv::constant(eval_op(op, ca, cb, w as u32), w);
+        if w <= 64 {
+            if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                return Bv::constant(eval_op(op, ca, cb, w as u32), w);
+            }
         }
 
         match op {
-            Op::And => Bv {
-                bits: (0..w).map(|i| self.circuit.and(a.bits[i], b.bits[i])).collect(),
-            },
-            Op::Or => Bv {
-                bits: (0..w).map(|i| self.circuit.or(a.bits[i], b.bits[i])).collect(),
-            },
-            Op::Xor => Bv {
-                bits: (0..w).map(|i| self.circuit.xor(a.bits[i], b.bits[i])).collect(),
-            },
+            Op::And => self.bv_and(a, b),
+            Op::Or => self.bv_or(a, b),
+            Op::Xor => self.bv_xor(a, b),
             Op::Add => self.bv_add_carry(a, b, Signal::FALSE).0,
             Op::Sub => self.bv_sub_borrow(a, b).0,
             Op::Mul => self.bv_mul(a, b),
@@ -210,12 +369,12 @@ impl BvSolver {
             }
             Op::SatAdd => {
                 let (sum, carry) = self.bv_add_carry(a, b, Signal::FALSE);
-                let all_ones = Bv::constant(width_mask(w as u32), w);
+                let all_ones = Bv::all_ones(w);
                 self.bv_ite(carry, &all_ones, &sum)
             }
             Op::SatSub => {
                 let (diff, no_borrow) = self.bv_sub_borrow(a, b);
-                let zero = Bv::constant(0, w);
+                let zero = Bv::zero(w);
                 self.bv_ite(no_borrow, &diff, &zero)
             }
             Op::Eq => {
@@ -233,6 +392,36 @@ impl BvSolver {
         }
     }
 
+    pub fn bv_and(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        debug_assert_eq!(w, b.width());
+        Bv {
+            bits: (0..w).map(|i| self.circuit.and(a.bits[i], b.bits[i])).collect(),
+        }
+    }
+
+    pub fn bv_or(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        debug_assert_eq!(w, b.width());
+        Bv {
+            bits: (0..w).map(|i| self.circuit.or(a.bits[i], b.bits[i])).collect(),
+        }
+    }
+
+    pub fn bv_xor(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        debug_assert_eq!(w, b.width());
+        Bv {
+            bits: (0..w).map(|i| self.circuit.xor(a.bits[i], b.bits[i])).collect(),
+        }
+    }
+
+    pub fn bv_neg(&mut self, a: &Bv) -> Bv {
+        let not_a = a.bit_not();
+        let zero = Bv::zero(a.width());
+        self.bv_add_carry(&not_a, &zero, Signal::TRUE).0
+    }
+
     fn bool_to_bv(&self, s: Signal, width: usize) -> Bv {
         let mut bits = vec![Signal::FALSE; width];
         bits[0] = s;
@@ -240,6 +429,12 @@ impl BvSolver {
     }
 
     pub fn bv_ite(&mut self, cond: Signal, t: &Bv, e: &Bv) -> Bv {
+        if cond == Signal::TRUE {
+            return t.clone();
+        }
+        if cond == Signal::FALSE {
+            return e.clone();
+        }
         let w = t.width();
         debug_assert_eq!(w, e.width());
         let bits = (0..w)
@@ -248,7 +443,7 @@ impl BvSolver {
         Bv { bits }
     }
 
-    /// Returns `(sum, carry_out)` for `a + b + cin`.
+    /// Returns `(sum, carry_out)` for `a + b + cin` at any width.
     pub fn bv_add_carry(&mut self, a: &Bv, b: &Bv, mut carry: Signal) -> (Bv, Signal) {
         let w = a.width();
         debug_assert_eq!(w, b.width());
@@ -261,7 +456,7 @@ impl BvSolver {
         (Bv { bits }, carry)
     }
 
-    /// Returns `(a - b, a >= b)`.
+    /// Returns `(a - b, a >= b)` at any width.
     pub fn bv_sub_borrow(&mut self, a: &Bv, b: &Bv) -> (Bv, Signal) {
         let w = a.width();
         debug_assert_eq!(w, b.width());
@@ -284,7 +479,9 @@ impl BvSolver {
             if bit_eq == Signal::FALSE {
                 return Signal::FALSE;
             }
-            eqs.push(bit_eq);
+            if bit_eq != Signal::TRUE {
+                eqs.push(bit_eq);
+            }
         }
         self.circuit.and_many(&eqs)
     }
@@ -293,12 +490,14 @@ impl BvSolver {
         self.bv_eq(a, b).inv()
     }
 
-    /// Unsigned `a >= b` without constructing unnecessary sum gates.
+    /// Unsigned `a >= b` at any width without constructing sum gates.
     pub fn bv_uge(&mut self, a: &Bv, b: &Bv) -> Signal {
         let w = a.width();
         debug_assert_eq!(w, b.width());
-        if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
-            return Signal::from_bool(ca >= cb);
+        if w <= 64 {
+            if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
+                return Signal::from_bool(ca >= cb);
+            }
         }
         let mut carry = Signal::TRUE;
         for i in 0..w {
@@ -319,7 +518,12 @@ impl BvSolver {
         self.bv_uge(b, a)
     }
 
-    /// Signed `a < b`: flip MSB of both operands and compare unsigned.
+    #[inline]
+    pub fn bv_ugt(&mut self, a: &Bv, b: &Bv) -> Signal {
+        self.bv_uge(b, a).inv()
+    }
+
+    /// Signed `a < b` at any width: flip MSB of both operands and compare unsigned.
     pub fn bv_slt(&mut self, a: &Bv, b: &Bv) -> Signal {
         let w = a.width();
         debug_assert_eq!(w, b.width());
@@ -330,14 +534,30 @@ impl BvSolver {
         self.bv_ult(&a_adj, &b_adj)
     }
 
-    /// Wallace / Carry-Save Adder tree multiplication modulo 2^w, with constant specialization.
-    fn bv_mul(&mut self, a: &Bv, b: &Bv) -> Bv {
+    #[inline]
+    pub fn bv_sle(&mut self, a: &Bv, b: &Bv) -> Signal {
+        self.bv_slt(b, a).inv()
+    }
+
+    #[inline]
+    pub fn bv_sgt(&mut self, a: &Bv, b: &Bv) -> Signal {
+        self.bv_slt(b, a)
+    }
+
+    #[inline]
+    pub fn bv_sge(&mut self, a: &Bv, b: &Bv) -> Signal {
+        self.bv_slt(a, b).inv()
+    }
+
+    /// Wallace / Carry-Save Adder tree multiplication modulo 2^w at ANY width,
+    /// with arbitrary-width constant-bit specialization.
+    pub fn bv_mul(&mut self, a: &Bv, b: &Bv) -> Bv {
         let w = a.width();
-        if let Some(ca) = a.as_const() {
-            return self.bv_mul_const(b, ca);
+        if let Some(ca_bits) = a.as_const_bits() {
+            return self.bv_mul_const_bits(b, &ca_bits);
         }
-        if let Some(cb) = b.as_const() {
-            return self.bv_mul_const(a, cb);
+        if let Some(cb_bits) = b.as_const_bits() {
+            return self.bv_mul_const_bits(a, &cb_bits);
         }
 
         let mut cols: Vec<Vec<Signal>> = vec![Vec::new(); w];
@@ -358,27 +578,26 @@ impl BvSolver {
         self.compress_columns(cols)
     }
 
-    fn bv_mul_const(&mut self, x: &Bv, c: u64) -> Bv {
+    fn bv_mul_const_bits(&mut self, x: &Bv, c_bits: &[bool]) -> Bv {
         let w = x.width();
-        let c = c & width_mask(w as u32);
-        if c == 0 {
-            return Bv::constant(0, w);
+        let set_positions: Vec<usize> = c_bits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if b { Some(i) } else { None })
+            .collect();
+
+        if set_positions.is_empty() {
+            return Bv::zero(w);
         }
-        if c == 1 {
-            return x.clone();
-        }
-        if c.is_power_of_two() {
-            let sh = c.trailing_zeros() as usize;
-            return self.bv_shl_const_raw(x, sh);
+        if set_positions.len() == 1 {
+            return self.bv_shl_const_raw(x, set_positions[0]);
         }
 
         let mut cols: Vec<Vec<Signal>> = vec![Vec::new(); w];
-        for shift in 0..w {
-            if ((c >> shift) & 1) != 0 {
-                for j in 0..(w - shift) {
-                    if x.bits[j] != Signal::FALSE {
-                        cols[shift + j].push(x.bits[j]);
-                    }
+        for shift in set_positions {
+            for j in 0..(w - shift) {
+                if x.bits[j] != Signal::FALSE {
+                    cols[shift + j].push(x.bits[j]);
                 }
             }
         }
@@ -432,23 +651,24 @@ impl BvSolver {
         self.bv_add_carry(&Bv { bits: a_bits }, &Bv { bits: b_bits }, Signal::FALSE).0
     }
 
-    /// Exact unsigned restoring binary division `(q, r)` matching SMT-LIB `bvudiv` / `bvurem`:
-    /// when `b == 0`, returns `(all_ones, a)`.
-    fn bv_udiv_urem(&mut self, a: &Bv, b: &Bv) -> (Bv, Bv) {
+    /// Exact unsigned restoring binary division `(q, r)` at ANY width matching SMT-LIB
+    /// `bvudiv` / `bvurem`: when `b == 0`, returns `(all_ones, a)`.
+    pub fn bv_udiv_urem(&mut self, a: &Bv, b: &Bv) -> (Bv, Bv) {
         let w = a.width();
-        let all_ones = Bv::constant(width_mask(w as u32), w);
-        let zero = Bv::constant(0, w);
+        let all_ones = Bv::all_ones(w);
+        let zero = Bv::zero(w);
 
-        if let Some(cb) = b.as_const() {
-            let cb = cb & width_mask(w as u32);
-            if cb == 0 {
+        if let Some(cb_bits) = b.as_const_bits() {
+            let set_positions: Vec<usize> = cb_bits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &bit)| if bit { Some(i) } else { None })
+                .collect();
+            if set_positions.is_empty() {
                 return (all_ones, a.clone());
             }
-            if cb == 1 {
-                return (a.clone(), zero);
-            }
-            if cb.is_power_of_two() {
-                let sh = cb.trailing_zeros() as usize;
+            if set_positions.len() == 1 {
+                let sh = set_positions[0];
                 let q = self.bv_shr_const_raw(a, sh);
                 let mut r_bits = vec![Signal::FALSE; w];
                 for i in 0..sh.min(w) {
@@ -458,12 +678,11 @@ impl BvSolver {
             }
         }
 
-        let mut rem = Bv::constant(0, w + 1);
+        let mut rem = Bv::zero(w + 1);
         let b_ext = b.zero_ext(1);
         let mut q_bits = vec![Signal::FALSE; w];
 
         for i in (0..w).rev() {
-            // rem = (rem << 1) | a[i]
             let mut shifted = Vec::with_capacity(w + 1);
             shifted.push(a.bits[i]);
             for k in 0..w {
@@ -481,6 +700,27 @@ impl BvSolver {
         let q = self.bv_ite(b_is_zero, &all_ones, &q_raw);
         let r = self.bv_ite(b_is_zero, a, &r_raw);
         (q, r)
+    }
+
+    /// Exact SMT-LIB2 two's complement signed division and remainder `(bvsdiv, bvsrem)`.
+    /// Handles `b == 0` (`s >= 0 => -1`, `s < 0 => 1`; `srem(s, 0) = s`) and `INT_MIN / -1` exactly.
+    pub fn bv_sdiv_srem(&mut self, a: &Bv, b: &Bv) -> (Bv, Bv) {
+        let w = a.width();
+        let sign_a = a.bits[w - 1];
+        let sign_b = b.bits[w - 1];
+        let neg_a = self.bv_neg(a);
+        let neg_b = self.bv_neg(b);
+        let abs_a = self.bv_ite(sign_a, &neg_a, a);
+        let abs_b = self.bv_ite(sign_b, &neg_b, b);
+        let (uq, ur) = self.bv_udiv_urem(&abs_a, &abs_b);
+
+        let q_neg_cond = self.circuit.xor(sign_a, sign_b);
+        let neg_uq = self.bv_neg(&uq);
+        let sq = self.bv_ite(q_neg_cond, &neg_uq, &uq);
+
+        let neg_ur = self.bv_neg(&ur);
+        let sr = self.bv_ite(sign_a, &neg_ur, &ur);
+        (sq, sr)
     }
 
     fn bv_shl_const_raw(&self, a: &Bv, s: usize) -> Bv {
@@ -522,6 +762,8 @@ impl BvSolver {
         }
         Bv { bits }
     }
+
+    // --- Pare Loop IR v2 shifts (wrapping shift count modulo w for power-of-two widths) ---
 
     fn bv_shl(&mut self, a: &Bv, b: &Bv) -> Bv {
         let w = a.width();
@@ -607,6 +849,87 @@ impl BvSolver {
         cur
     }
 
+    // --- Strict SMT-LIB2 shifts (return 0 / sign-fill whenever shift_amount >= width) ---
+
+    fn smt2_shift_overflow(&mut self, b: &Bv, w: usize, stages: usize) -> Signal {
+        if w == 1 {
+            return b.bits[0];
+        }
+        if w.is_power_of_two() {
+            return self.circuit.or_many(&b.bits[stages..w]);
+        }
+        let w_bv = Bv::from_usize(w, w);
+        self.bv_uge(b, &w_bv)
+    }
+
+    pub fn bv_shl_smt2(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        if let Some(cb_bits) = b.as_const_bits() {
+            let shift = const_bits_to_usize_capped(&cb_bits, w);
+            return self.bv_shl_const_raw(a, shift);
+        }
+        let stages = ceil_log2(w).min(w);
+        let mut cur = a.clone();
+        for stage in 0..stages {
+            let amt = 1usize << stage;
+            let sel = b.bits[stage];
+            if sel == Signal::FALSE {
+                continue;
+            }
+            let shifted = self.bv_shl_const_raw(&cur, amt);
+            cur = self.bv_ite(sel, &shifted, &cur);
+        }
+        let ovf = self.smt2_shift_overflow(b, w, stages);
+        let zero = Bv::zero(w);
+        self.bv_ite(ovf, &zero, &cur)
+    }
+
+    pub fn bv_lshr_smt2(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        if let Some(cb_bits) = b.as_const_bits() {
+            let shift = const_bits_to_usize_capped(&cb_bits, w);
+            return self.bv_shr_const_raw(a, shift);
+        }
+        let stages = ceil_log2(w).min(w);
+        let mut cur = a.clone();
+        for stage in 0..stages {
+            let amt = 1usize << stage;
+            let sel = b.bits[stage];
+            if sel == Signal::FALSE {
+                continue;
+            }
+            let shifted = self.bv_shr_const_raw(&cur, amt);
+            cur = self.bv_ite(sel, &shifted, &cur);
+        }
+        let ovf = self.smt2_shift_overflow(b, w, stages);
+        let zero = Bv::zero(w);
+        self.bv_ite(ovf, &zero, &cur)
+    }
+
+    pub fn bv_ashr_smt2(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        if let Some(cb_bits) = b.as_const_bits() {
+            let shift = const_bits_to_usize_capped(&cb_bits, w);
+            return self.bv_ashr_const_raw(a, shift);
+        }
+        let stages = ceil_log2(w).min(w);
+        let mut cur = a.clone();
+        for stage in 0..stages {
+            let amt = 1usize << stage;
+            let sel = b.bits[stage];
+            if sel == Signal::FALSE {
+                continue;
+            }
+            let shifted = self.bv_ashr_const_raw(&cur, amt);
+            cur = self.bv_ite(sel, &shifted, &cur);
+        }
+        let ovf = self.smt2_shift_overflow(b, w, stages);
+        let sign_fill = Bv {
+            bits: vec![a.bits[w - 1]; w],
+        };
+        self.bv_ite(ovf, &sign_fill, &cur)
+    }
+
     pub fn lower_guard(&mut self, guard: &Guard) -> Signal {
         let w = self.width;
         match *guard {
@@ -637,7 +960,7 @@ impl BvSolver {
             Guard::Pow2 => {
                 let k = self.var("k");
                 let sh = self.var("k_shift");
-                let w_const = Bv::constant(w as u64, w);
+                let w_const = Bv::from_usize(w, w);
                 let sh_lt = self.bv_ult(&sh, &w_const);
                 let one = Bv::constant(1, w);
                 let pow = self.bv_shl(&one, &sh);
@@ -647,13 +970,11 @@ impl BvSolver {
         }
     }
 
-    /// Assert a boolean `Signal` permanently into the SAT solver.
     pub fn assert_signal(&mut self, sig: Signal) {
         let lit = self.lowerer.lower(&self.circuit, &mut self.sat, sig);
         self.sat.add_unit(lit);
     }
 
-    /// Assert `a != b` directly as a flat disjunction clause `(d_0 v d_1 v ... v d_{w-1})`.
     pub fn assert_bv_ne(&mut self, a: &Bv, b: &Bv) -> bool {
         let w = a.width();
         debug_assert_eq!(w, b.width());
@@ -684,7 +1005,7 @@ impl BvSolver {
         let mut out = BTreeMap::new();
         for (name, bv) in &self.vars {
             let mut val = 0u64;
-            for (i, &sig) in bv.bits.iter().enumerate() {
+            for (i, &sig) in bv.bits.iter().enumerate().take(64) {
                 let bit = if let Some(b) = sig.const_bool() {
                     b
                 } else if let Some(lit) = self.lowerer.try_cached_lit(sig) {
@@ -738,6 +1059,32 @@ impl BvSolver {
     }
 }
 
+#[inline]
+fn ceil_log2(w: usize) -> usize {
+    if w <= 1 {
+        0
+    } else {
+        (usize::BITS - (w - 1).leading_zeros()) as usize
+    }
+}
+
+fn const_bits_to_usize_capped(bits: &[bool], cap: usize) -> usize {
+    let mut val = 0usize;
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            if i >= usize::BITS as usize {
+                return cap;
+            }
+            let add = 1usize << i;
+            val = val.saturating_add(add);
+            if val >= cap {
+                return cap;
+            }
+        }
+    }
+    val
+}
+
 /// Fast concrete + exact ring normalization + full-width AXIG/CDCL equivalence check:
 /// proves `guard => orig == cand` where free variables have bit-width `width`.
 pub fn prove_equiv(
@@ -788,17 +1135,20 @@ pub fn prove_equiv(
     }
 
     let out_width = orig.infer_width(width as u32);
-    if out_width == cand.infer_width(width as u32)
+    if out_width <= 64
+        && out_width == cand.infer_width(width as u32)
         && crate::ring::ring_equiv(orig, cand, out_width)
     {
         return Ok(BvResult::Unsat);
     }
 
-    if let Some(cex) = concrete_counterexample(orig, cand, guard, width) {
-        return Ok(BvResult::Sat(cex));
+    if width <= 64 {
+        if let Some(cex) = concrete_counterexample(orig, cand, guard, width) {
+            return Ok(BvResult::Sat(cex));
+        }
     }
 
-    let (lhs, rhs) = if out_width == width as u32 {
+    let (lhs, rhs) = if out_width <= 64 && out_width == width as u32 {
         match crate::ring::cancel_common_terms(orig, cand, out_width) {
             Some((l, r)) => (l, r),
             None => (orig.clone(), cand.clone()),
@@ -836,10 +1186,12 @@ pub fn prove_equiv(
             Ok(BvResult::Unsat)
         }
         BvResult::Sat(model) => {
-            let ov = eval_expr(orig, &model, width as u32);
-            let cv = eval_expr(cand, &model, width as u32);
-            if ov == cv {
-                return Err(format!("spurious SAT counterexample: {model:?}"));
+            if width <= 64 {
+                let ov = eval_expr(orig, &model, width as u32);
+                let cv = eval_expr(cand, &model, width as u32);
+                if ov == cv {
+                    return Err(format!("spurious SAT counterexample: {model:?}"));
+                }
             }
             Ok(BvResult::Sat(model))
         }
