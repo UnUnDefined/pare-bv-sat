@@ -1,0 +1,154 @@
+"""Zero-dependency Python bridge for calling `pare-bv-sat --serve` from Pare.
+
+Example:
+    from pare_bv_sat import PareBvSatClient
+
+    with PareBvSatClient("./target/release/pare-bv-sat", bitwuzla_py=sys.executable) as client:
+        res = client.superoptimize(
+            ["max", "dst", ["shr", ["sat_sub", "src", "k"], 3]],
+            ["dst", "src", "k"],
+            consensus=True,
+        )
+        print(res["best"], res["guards"], res["admission"])
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+class PareBvSatError(RuntimeError):
+    """Raised when pare-bv-sat returns an error or a soundness alarm."""
+
+
+class PareBvSatClient:
+    """Persistent NDJSON client wrapping `pare-bv-sat --serve` (zero per-query spawn cost)."""
+
+    def __init__(
+        self,
+        binary: str | os.PathLike[str] | None = None,
+        *,
+        bitwuzla_py: str | os.PathLike[str] | None = None,
+    ) -> None:
+        if binary is None:
+            default = Path(__file__).resolve().parents[1] / "target/release/pare-bv-sat"
+            binary = os.environ.get("PARE_BV_SAT_BIN", str(default))
+        cmd = [str(binary), "--serve"]
+        if bitwuzla_py is not None:
+            cmd.extend(["--bitwuzla", str(bitwuzla_py)])
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def __enter__(self) -> PareBvSatClient:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._proc.poll() is None:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+
+    def call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            stderr = self._proc.stderr.read() if self._proc.stderr else ""
+            raise PareBvSatError(f"pare-bv-sat exited unexpectedly: {stderr.strip()}")
+        resp = json.loads(line)
+        if not resp.get("ok", False):
+            raise PareBvSatError(resp.get("error", "unknown pare-bv-sat error"))
+        if resp.get("status") == "soundness_alarm":
+            raise PareBvSatError(
+                f"SOUNDNESS ALARM (culprit={resp.get('culprit')}):\n{resp.get('smt2', '')}"
+            )
+        return resp
+
+    def ping(self) -> dict[str, Any]:
+        return self.call({"cmd": "ping"})
+
+    def classify(self, orig: Any, cand: Any, *, width: int = 32) -> dict[str, Any]:
+        return self.call({"cmd": "classify", "orig": orig, "cand": cand, "width": width})
+
+    def export_smt2(
+        self, orig: Any, cand: Any, *, guard: dict[str, Any] | None = None, width: int = 32
+    ) -> dict[str, Any]:
+        return self.call(
+            {"cmd": "export_smt2", "orig": orig, "cand": cand, "guard": guard, "width": width}
+        )
+
+    def prove_equiv(
+        self,
+        orig: Any,
+        cand: Any,
+        *,
+        guard: dict[str, Any] | None = None,
+        width: int = 32,
+        drat: bool = False,
+        consensus: bool = False,
+        emit_smt2: bool = False,
+        timeout_ms: int = 5000,
+    ) -> dict[str, Any]:
+        return self.call(
+            {
+                "cmd": "prove_equiv",
+                "orig": orig,
+                "cand": cand,
+                "guard": guard,
+                "width": width,
+                "drat": drat,
+                "consensus": consensus,
+                "emit_smt2": emit_smt2,
+                "timeout_ms": timeout_ms,
+            }
+        )
+
+    def superoptimize(
+        self,
+        expr: Any,
+        roles: list[str],
+        *,
+        cegis_rounds: int = 4,
+        drat: bool = False,
+        consensus: bool = False,
+        timeout_ms: int = 5000,
+    ) -> dict[str, Any]:
+        return self.call(
+            {
+                "cmd": "superoptimize",
+                "expr": expr,
+                "roles": roles,
+                "cegis_rounds": cegis_rounds,
+                "drat": drat,
+                "consensus": consensus,
+                "timeout_ms": timeout_ms,
+            }
+        )
+
+    def discover_fold(self, step: Any, *, drat: bool = False) -> dict[str, Any]:
+        return self.call({"cmd": "discover_fold", "step": step, "drat": drat})
+
+    def steady_input(
+        self, step: Any, *, init: int | None = None, stop: str | int | None = None
+    ) -> list[int] | None:
+        return self.call({"cmd": "steady_input", "step": step, "init": init, "stop": stop})[
+            "witness"
+        ]

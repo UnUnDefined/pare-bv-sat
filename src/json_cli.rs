@@ -1,0 +1,931 @@
+//! Zero-dependency JSON parser, serializer, and NDJSON command dispatcher for `pare-bv-sat`.
+//!
+//! Directly consumes Pare's canonical JSON AST format:
+//!   - `"dst"`, `"src"`, `"k"`, `"acc"`, `"elem"` -> `Expr::Var`
+//!   - `0`, `27`, `4294967295`                    -> `Expr::Lit`
+//!   - `["add", a, b]`                            -> `Expr::Bin(Op::Add, a, b)`
+//!   - `["extract", hi, lo, e]`                   -> `Expr::Extract`
+//!   - `["concat", hi, lo]`                       -> `Expr::Concat`
+//!   - `["zext", extra, e]` / `["sext", extra, e]` -> `Expr::ZeroExt` / `Expr::SignExt`
+//!
+//! Supports both one-shot (`--json`) and persistent line-delimited (`--serve`) modes.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{BufRead, Write};
+use std::time::Instant;
+
+use crate::bv::{BvResult, prove_equiv};
+use crate::consensus::{
+    BitwuzlaWorker, ConsensusVerdict, Route, certify_equiv_consensus, classify_query,
+    search_equiv_routed,
+};
+use crate::fold_search::{Absorber, discover_fold, steady_input};
+use crate::ir::{Expr, Guard, Op};
+use crate::smt2::{export_equiv_smt2, sha256_hex};
+use crate::superopt::superoptimize;
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 8259 JSON Value + Parser (zero external crates)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+impl Json {
+    pub fn as_obj(&self) -> Result<&BTreeMap<String, Json>, String> {
+        match self {
+            Json::Object(m) => Ok(m),
+            _ => Err("expected JSON object".to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> Result<&str, String> {
+        match self {
+            Json::Str(s) => Ok(s),
+            _ => Err("expected JSON string".to_string()),
+        }
+    }
+
+    pub fn as_u64(&self) -> Result<u64, String> {
+        match self {
+            Json::Int(n) if *n >= 0 && *n <= u64::MAX as i128 => Ok(*n as u64),
+            _ => Err("expected nonnegative u64 integer".to_string()),
+        }
+    }
+
+    pub fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            Json::Bool(b) => Ok(*b),
+            _ => Err("expected JSON boolean".to_string()),
+        }
+    }
+
+    pub fn as_array(&self) -> Result<&[Json], String> {
+        match self {
+            Json::Array(a) => Ok(a),
+            _ => Err("expected JSON array".to_string()),
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Json::Float(f) => {
+                if f.is_finite() {
+                    let _ = write!(out, "{f:.3}");
+                } else {
+                    out.push_str("null");
+                }
+            }
+            Json::Str(s) => write_json_str(s, out),
+            Json::Array(arr) => {
+                out.push('[');
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    v.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Json, String> {
+        match self.peek() {
+            Some(b'n') => self.parse_literal(b"null", Json::Null),
+            Some(b't') => self.parse_literal(b"true", Json::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", Json::Bool(false)),
+            Some(b'"') => self.parse_string().map(Json::Str),
+            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(c) => Err(format!("unexpected byte '{}' at offset {}", c as char, self.pos)),
+            None => Err("unexpected end of JSON input".to_string()),
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8], val: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // skip opening '"'
+        let mut s = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(s),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated escape sequence".to_string());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'/' => s.push('/'),
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'b' => s.push('\u{0008}'),
+                        b'f' => s.push('\u{000c}'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\uXXXX escape".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid utf8 in \\u escape")?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| format!("invalid hex in \\u{hex}"))?;
+                            self.pos += 4;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("invalid unicode scalar {code:#x}"))?;
+                            s.push(ch);
+                        }
+                        _ => return Err(format!("unknown escape \\{}", esc as char)),
+                    }
+                }
+                _ => {
+                    // Preserve full UTF-8 multibyte chars cleanly.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                        end += 1;
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..end])
+                        .map_err(|_| "invalid UTF-8 in string")?;
+                    s.push_str(slice);
+                    self.pos = end;
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number utf8")?;
+        if is_float {
+            slice
+                .parse::<f64>()
+                .map(Json::Float)
+                .map_err(|e| format!("invalid float '{slice}': {e}"))
+        } else {
+            slice
+                .parse::<i128>()
+                .map(Json::Int)
+                .map_err(|e| format!("invalid integer '{slice}': {e}"))
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<Json, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Json, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Json::Object(map));
+        }
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected string key at offset {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' after key '{key}' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+}
+
+pub fn parse_json(input: &str) -> Result<Json, String> {
+    let mut p = Parser::new(input);
+    let v = p.parse_value()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(format!("trailing characters at offset {}", p.pos));
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Pare AST <-> JSON Conversion
+// ---------------------------------------------------------------------------
+
+pub fn json_to_expr(v: &Json) -> Result<Expr, String> {
+    match v {
+        Json::Str(s) => {
+            if s.is_empty() || s.contains('\0') {
+                return Err("variable name must be non-empty without NUL".to_string());
+            }
+            Ok(Expr::Var(s.clone()))
+        }
+        Json::Int(n) => {
+            if *n < 0 || *n > u64::MAX as i128 {
+                return Err(format!("literal out of u64 range: {n}"));
+            }
+            Ok(Expr::Lit(*n as u64))
+        }
+        Json::Array(items) => {
+            if items.is_empty() {
+                return Err("empty expression array".to_string());
+            }
+            let op_name = items[0].as_str()?;
+            match op_name {
+                "extract" => {
+                    if items.len() != 4 {
+                        return Err("extract expects [\"extract\", hi, lo, expr]".to_string());
+                    }
+                    let hi = items[1].as_u64()? as u16;
+                    let lo = items[2].as_u64()? as u16;
+                    if hi < lo {
+                        return Err(format!("extract requires hi >= lo, got {hi} < {lo}"));
+                    }
+                    Ok(Expr::extract(hi, lo, json_to_expr(&items[3])?))
+                }
+                "concat" => {
+                    if items.len() != 3 {
+                        return Err("concat expects [\"concat\", hi, lo]".to_string());
+                    }
+                    Ok(Expr::concat(json_to_expr(&items[1])?, json_to_expr(&items[2])?))
+                }
+                "zext" | "zero_extend" => {
+                    if items.len() != 3 {
+                        return Err("zext expects [\"zext\", extra_bits, expr]".to_string());
+                    }
+                    let extra = items[1].as_u64()? as u16;
+                    Ok(Expr::zero_ext(extra, json_to_expr(&items[2])?))
+                }
+                "sext" | "sign_extend" => {
+                    if items.len() != 3 {
+                        return Err("sext expects [\"sext\", extra_bits, expr]".to_string());
+                    }
+                    let extra = items[1].as_u64()? as u16;
+                    Ok(Expr::sign_ext(extra, json_to_expr(&items[2])?))
+                }
+                other => {
+                    if items.len() != 3 {
+                        return Err(format!("binary op '{other}' expects 2 operands"));
+                    }
+                    let op = Op::from_name(other)
+                        .ok_or_else(|| format!("unsupported operator '{other}'"))?;
+                    Ok(Expr::bin(op, json_to_expr(&items[1])?, json_to_expr(&items[2])?))
+                }
+            }
+        }
+        _ => Err("expected variable string, integer literal, or [op, ...] array".to_string()),
+    }
+}
+
+pub fn expr_to_json(e: &Expr) -> Json {
+    match e {
+        Expr::Var(s) => Json::Str(s.clone()),
+        Expr::Lit(n) => Json::Int(*n as i128),
+        Expr::Bin(op, a, b) => Json::Array(vec![
+            Json::Str(op.name().to_string()),
+            expr_to_json(a),
+            expr_to_json(b),
+        ]),
+        Expr::Extract { hi, lo, expr } => Json::Array(vec![
+            Json::Str("extract".to_string()),
+            Json::Int(*hi as i128),
+            Json::Int(*lo as i128),
+            expr_to_json(expr),
+        ]),
+        Expr::Concat(hi, lo) => Json::Array(vec![
+            Json::Str("concat".to_string()),
+            expr_to_json(hi),
+            expr_to_json(lo),
+        ]),
+        Expr::ZeroExt { extra, expr } => Json::Array(vec![
+            Json::Str("zext".to_string()),
+            Json::Int(*extra as i128),
+            expr_to_json(expr),
+        ]),
+        Expr::SignExt { extra, expr } => Json::Array(vec![
+            Json::Str("sext".to_string()),
+            Json::Int(*extra as i128),
+            expr_to_json(expr),
+        ]),
+    }
+}
+
+pub fn json_to_guard(v: Option<&Json>) -> Result<Guard, String> {
+    let Some(v) = v else {
+        return Ok(Guard::Always);
+    };
+    if matches!(v, Json::Null) {
+        return Ok(Guard::Always);
+    }
+    let obj = v.as_obj()?;
+    let kind = obj
+        .get("kind")
+        .ok_or("guard missing 'kind'")?
+        .as_str()?;
+    match kind {
+        "always" => Ok(Guard::Always),
+        "eq" => Ok(Guard::Eq(obj.get("value").ok_or("eq guard missing 'value'")?.as_u64()?)),
+        "ge" => Ok(Guard::Ge(obj.get("value").ok_or("ge guard missing 'value'")?.as_u64()?)),
+        "le" => Ok(Guard::Le(obj.get("value").ok_or("le guard missing 'value'")?.as_u64()?)),
+        "range" => Ok(Guard::Range(
+            obj.get("lo").ok_or("range guard missing 'lo'")?.as_u64()?,
+            obj.get("hi").ok_or("range guard missing 'hi'")?.as_u64()?,
+        )),
+        "pow2" => Ok(Guard::Pow2),
+        other => Err(format!("unsupported guard kind '{other}'")),
+    }
+}
+
+pub fn guard_to_json(g: &Guard) -> Json {
+    let mut m = BTreeMap::new();
+    match *g {
+        Guard::Always => {
+            m.insert("kind".to_string(), Json::Str("always".to_string()));
+        }
+        Guard::Eq(v) => {
+            m.insert("kind".to_string(), Json::Str("eq".to_string()));
+            m.insert("value".to_string(), Json::Int(v as i128));
+        }
+        Guard::Ge(v) => {
+            m.insert("kind".to_string(), Json::Str("ge".to_string()));
+            m.insert("value".to_string(), Json::Int(v as i128));
+        }
+        Guard::Le(v) => {
+            m.insert("kind".to_string(), Json::Str("le".to_string()));
+            m.insert("value".to_string(), Json::Int(v as i128));
+        }
+        Guard::Range(lo, hi) => {
+            m.insert("kind".to_string(), Json::Str("range".to_string()));
+            m.insert("lo".to_string(), Json::Int(lo as i128));
+            m.insert("hi".to_string(), Json::Int(hi as i128));
+        }
+        Guard::Pow2 => {
+            m.insert("kind".to_string(), Json::Str("pow2".to_string()));
+        }
+    }
+    Json::Object(m)
+}
+
+fn route_str(r: Route) -> &'static str {
+    match r {
+        Route::PareFirst => "pare_first",
+        Route::BitwuzlaFirst => "bitwuzla_first",
+    }
+}
+
+fn model_to_json(m: &BTreeMap<String, u64>) -> Json {
+    let mut out = BTreeMap::new();
+    for (k, &v) in m {
+        out.insert(k.clone(), Json::Int(v as i128));
+    }
+    Json::Object(out)
+}
+
+// ---------------------------------------------------------------------------
+// JSON Command Dispatcher
+// ---------------------------------------------------------------------------
+
+pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
+    match handle_request_inner(input, bitwuzla) {
+        Ok(val) => val.to_json_string(),
+        Err(msg) => {
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(false));
+            m.insert("error".to_string(), Json::Str(msg));
+            Json::Object(m).to_json_string()
+        }
+    }
+}
+
+fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Result<Json, String> {
+    let root = parse_json(input)?;
+    let obj = root.as_obj()?;
+    let cmd = obj.get("cmd").ok_or("request missing 'cmd'")?.as_str()?;
+
+    match cmd {
+        "ping" => {
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
+            m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
+            Ok(Json::Object(m))
+        }
+        "classify" => {
+            let orig = json_to_expr(obj.get("orig").ok_or("missing 'orig'")?)?;
+            let cand = json_to_expr(obj.get("cand").ok_or("missing 'cand'")?)?;
+            let width = obj.get("width").map(|v| v.as_u64()).transpose()?.unwrap_or(32) as usize;
+            let d = classify_query(&orig, &cand, width);
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("route".to_string(), Json::Str(route_str(d.route).to_string()));
+            m.insert("reason".to_string(), Json::Str(d.reason.to_string()));
+            m.insert("ast_nodes".to_string(), Json::Int(d.ast_nodes as i128));
+            m.insert("symbolic_muls".to_string(), Json::Int(d.symbolic_muls as i128));
+            m.insert("has_symbolic_div_rem".to_string(), Json::Bool(d.has_symbolic_div_rem));
+            m.insert("mul_under_nonlinear".to_string(), Json::Bool(d.mul_under_nonlinear));
+            Ok(Json::Object(m))
+        }
+        "export_smt2" => {
+            let orig = json_to_expr(obj.get("orig").ok_or("missing 'orig'")?)?;
+            let cand = json_to_expr(obj.get("cand").ok_or("missing 'cand'")?)?;
+            let guard = json_to_guard(obj.get("guard"))?;
+            let width = obj.get("width").map(|v| v.as_u64()).transpose()?.unwrap_or(32) as u32;
+            let smt2 = export_equiv_smt2(&orig, &cand, &guard, width);
+            let sha = sha256_hex(smt2.as_bytes());
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("smt2".to_string(), Json::Str(smt2));
+            m.insert("sha256".to_string(), Json::Str(sha));
+            Ok(Json::Object(m))
+        }
+        "prove_equiv" => {
+            let orig = json_to_expr(obj.get("orig").ok_or("missing 'orig'")?)?;
+            let cand = json_to_expr(obj.get("cand").ok_or("missing 'cand'")?)?;
+            let guard = json_to_guard(obj.get("guard"))?;
+            let width = obj.get("width").map(|v| v.as_u64()).transpose()?.unwrap_or(32) as usize;
+            let drat = obj.get("drat").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let consensus = obj.get("consensus").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let emit_smt2 = obj.get("emit_smt2").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(5000);
+            let allow_drat_fb = obj
+                .get("allow_drat_fallback")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(true);
+
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+
+            if consensus {
+                let bz = bitwuzla.ok_or(
+                    "consensus=true requested, but no Bitwuzla worker configured (pass --bitwuzla or PARE_BITWUZLA_PY)",
+                )?;
+                let verdict = certify_equiv_consensus(
+                    &orig,
+                    &cand,
+                    &guard,
+                    width,
+                    bz,
+                    timeout_ms,
+                    allow_drat_fb,
+                )?;
+                match verdict {
+                    ConsensusVerdict::AdmittedDualUnsat {
+                        route,
+                        smt2_sha256,
+                        pare_us,
+                        bitwuzla_us,
+                    } => {
+                        m.insert("status".to_string(), Json::Str("unsat".to_string()));
+                        m.insert("consensus".to_string(), Json::Str("dual_unsat".to_string()));
+                        m.insert("route".to_string(), Json::Str(route_str(route.route).to_string()));
+                        m.insert("smt2_sha256".to_string(), Json::Str(smt2_sha256));
+                        m.insert("pare_ms".to_string(), Json::Float(pare_us as f64 / 1000.0));
+                        m.insert("bitwuzla_ms".to_string(), Json::Float(bitwuzla_us as f64 / 1000.0));
+                    }
+                    ConsensusVerdict::AdmittedDratFallback {
+                        route,
+                        smt2_sha256,
+                        pare_us,
+                        bitwuzla_us,
+                    } => {
+                        m.insert("status".to_string(), Json::Str("unsat".to_string()));
+                        m.insert("consensus".to_string(), Json::Str("drat_fallback".to_string()));
+                        m.insert("route".to_string(), Json::Str(route_str(route.route).to_string()));
+                        m.insert("smt2_sha256".to_string(), Json::Str(smt2_sha256));
+                        m.insert("pare_ms".to_string(), Json::Float(pare_us as f64 / 1000.0));
+                        m.insert("bitwuzla_ms".to_string(), Json::Float(bitwuzla_us as f64 / 1000.0));
+                    }
+                    ConsensusVerdict::RejectedSat {
+                        route,
+                        solver,
+                        model,
+                        elapsed_us,
+                    } => {
+                        m.insert("status".to_string(), Json::Str("sat".to_string()));
+                        m.insert("solver".to_string(), Json::Str(solver.to_string()));
+                        m.insert("route".to_string(), Json::Str(route_str(route.route).to_string()));
+                        m.insert("counterexample".to_string(), model_to_json(&model));
+                        m.insert("elapsed_ms".to_string(), Json::Float(elapsed_us as f64 / 1000.0));
+                    }
+                    ConsensusVerdict::RejectedInconclusive { route, .. } => {
+                        m.insert("status".to_string(), Json::Str("unknown".to_string()));
+                        m.insert("consensus".to_string(), Json::Str("inconclusive".to_string()));
+                        m.insert("route".to_string(), Json::Str(route_str(route.route).to_string()));
+                    }
+                    ConsensusVerdict::SoundnessAlarm { culprit, smt2, .. } => {
+                        m.insert("status".to_string(), Json::Str("soundness_alarm".to_string()));
+                        m.insert("culprit".to_string(), Json::Str(culprit.to_string()));
+                        m.insert("smt2".to_string(), Json::Str(smt2));
+                    }
+                }
+            } else if drat {
+                let t0 = Instant::now();
+                let res = prove_equiv(&orig, &cand, &guard, width, true)?;
+                let elapsed_ms = t0.elapsed().as_micros() as f64 / 1000.0;
+                m.insert("solver".to_string(), Json::Str("pare-bv-sat+drat".to_string()));
+                m.insert("elapsed_ms".to_string(), Json::Float(elapsed_ms));
+                match res {
+                    BvResult::Unsat => {
+                        m.insert("status".to_string(), Json::Str("unsat".to_string()));
+                    }
+                    BvResult::Sat(model) => {
+                        m.insert("status".to_string(), Json::Str("sat".to_string()));
+                        m.insert("counterexample".to_string(), model_to_json(&model));
+                    }
+                    BvResult::Unknown => {
+                        m.insert("status".to_string(), Json::Str("unknown".to_string()));
+                    }
+                }
+            } else {
+                let (res, decision, solver, us) =
+                    search_equiv_routed(&orig, &cand, &guard, width, bitwuzla, timeout_ms)?;
+                m.insert("route".to_string(), Json::Str(route_str(decision.route).to_string()));
+                m.insert("route_reason".to_string(), Json::Str(decision.reason.to_string()));
+                m.insert("solver".to_string(), Json::Str(solver.to_string()));
+                m.insert("elapsed_ms".to_string(), Json::Float(us as f64 / 1000.0));
+                match res {
+                    BvResult::Unsat => {
+                        m.insert("status".to_string(), Json::Str("unsat".to_string()));
+                    }
+                    BvResult::Sat(model) => {
+                        m.insert("status".to_string(), Json::Str("sat".to_string()));
+                        m.insert("counterexample".to_string(), model_to_json(&model));
+                    }
+                    BvResult::Unknown => {
+                        m.insert("status".to_string(), Json::Str("unknown".to_string()));
+                    }
+                }
+            }
+
+            if emit_smt2 {
+                let smt2 = export_equiv_smt2(&orig, &cand, &guard, width as u32);
+                let sha = sha256_hex(smt2.as_bytes());
+                m.insert("smt2_sha256".to_string(), Json::Str(sha));
+                m.insert("smt2".to_string(), Json::Str(smt2));
+            }
+            Ok(Json::Object(m))
+        }
+        "superoptimize" => {
+            let expr = json_to_expr(obj.get("expr").ok_or("missing 'expr'")?)?;
+            let roles_arr = obj.get("roles").ok_or("missing 'roles'")?.as_array()?;
+            let mut role_strings = Vec::with_capacity(roles_arr.len());
+            for r in roles_arr {
+                role_strings.push(r.as_str()?.to_string());
+            }
+            let roles_refs: Vec<&str> = role_strings.iter().map(String::as_str).collect();
+            let cegis_rounds = obj
+                .get("cegis_rounds")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .unwrap_or(4) as usize;
+            let drat = obj.get("drat").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let consensus = obj.get("consensus").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(5000);
+
+            let res = superoptimize(&expr, &roles_refs, cegis_rounds, drat)?;
+
+            // Optional dual-solver consensus admission gate on the winning rewrite + guards!
+            let mut admission_records = Vec::new();
+            if consensus {
+                let bz = bitwuzla.ok_or(
+                    "consensus=true requested, but no Bitwuzla worker configured",
+                )?;
+                let best_v = certify_equiv_consensus(&expr, &res.best, &Guard::Always, 32, bz, timeout_ms, true)?;
+                admission_records.push(verdict_summary_json("best", best_v)?);
+                for g in &res.guards {
+                    let gv = certify_equiv_consensus(&expr, &g.expr, &g.guard, 32, bz, timeout_ms, true)?;
+                    admission_records.push(verdict_summary_json(&g.name, gv)?);
+                }
+            }
+
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("original".to_string(), expr_to_json(&res.original));
+            m.insert(
+                "original_cost".to_string(),
+                Json::Array(vec![
+                    Json::Int(res.original_cost.0 as i128),
+                    Json::Int(res.original_cost.1 as i128),
+                    Json::Int(res.original_cost.2 as i128),
+                ]),
+            );
+            m.insert("best".to_string(), expr_to_json(&res.best));
+            m.insert(
+                "best_cost".to_string(),
+                Json::Array(vec![
+                    Json::Int(res.best_cost.0 as i128),
+                    Json::Int(res.best_cost.1 as i128),
+                    Json::Int(res.best_cost.2 as i128),
+                ]),
+            );
+            m.insert("best_effect".to_string(), Json::Str(res.best_effect.to_string()));
+            m.insert("improved".to_string(), Json::Bool(res.improved));
+            m.insert(
+                "search_time_ms".to_string(),
+                Json::Float(res.search_time_us as f64 / 1000.0),
+            );
+
+            let guards_json: Vec<Json> = res
+                .guards
+                .iter()
+                .map(|g| {
+                    let mut gm = BTreeMap::new();
+                    gm.insert("name".to_string(), Json::Str(g.name.clone()));
+                    gm.insert("guard".to_string(), guard_to_json(&g.guard));
+                    gm.insert("expr".to_string(), expr_to_json(&g.expr));
+                    gm.insert("effect".to_string(), Json::Str(g.effect.to_string()));
+                    gm.insert(
+                        "cost".to_string(),
+                        Json::Array(vec![
+                            Json::Int(g.cost.0 as i128),
+                            Json::Int(g.cost.1 as i128),
+                            Json::Int(g.cost.2 as i128),
+                        ]),
+                    );
+                    gm.insert("proof_time_ms".to_string(), Json::Float(g.proof_time_us as f64 / 1000.0));
+                    Json::Object(gm)
+                })
+                .collect();
+            m.insert("guards".to_string(), Json::Array(guards_json));
+
+            let cexs: Vec<Json> = res
+                .cegis_counterexamples
+                .iter()
+                .map(|&(d, s, k)| Json::Array(vec![Json::Int(d as i128), Json::Int(s as i128), Json::Int(k as i128)]))
+                .collect();
+            m.insert("cegis_counterexamples".to_string(), Json::Array(cexs));
+
+            if consensus {
+                m.insert("admission".to_string(), Json::Array(admission_records));
+            }
+            Ok(Json::Object(m))
+        }
+        "discover_fold" => {
+            let step = json_to_expr(obj.get("step").ok_or("missing 'step'")?)?;
+            let drat = obj.get("drat").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+            let res = discover_fold(&step, drat)?;
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert(
+                "absorber".to_string(),
+                match res.absorber {
+                    None => Json::Null,
+                    Some(Absorber::ParamK) => Json::Str("k".to_string()),
+                    Some(Absorber::Lit(c)) => Json::Int(c as i128),
+                },
+            );
+            m.insert(
+                "merge".to_string(),
+                match res.merge {
+                    None => Json::Null,
+                    Some(op) => Json::Str(op.name().to_string()),
+                },
+            );
+            m.insert("elapsed_ms".to_string(), Json::Float(res.elapsed_us as f64 / 1000.0));
+            m.insert("sat_queries".to_string(), Json::Int(res.sat_queries as i128));
+            m.insert(
+                "concrete_rejections".to_string(),
+                Json::Int(res.concrete_rejections as i128),
+            );
+            Ok(Json::Object(m))
+        }
+        "steady_input" => {
+            let step = json_to_expr(obj.get("step").ok_or("missing 'step'")?)?;
+            let init = match obj.get("init") {
+                None | Some(Json::Null) => None,
+                Some(Json::Int(n)) if *n >= 0 => Some(*n as u64),
+                _ => None,
+            };
+            let stop = match obj.get("stop") {
+                None | Some(Json::Null) => None,
+                Some(Json::Str(s)) if s == "k" => Some(Absorber::ParamK),
+                Some(Json::Int(n)) if *n >= 0 => Some(Absorber::Lit(*n as u64)),
+                _ => return Err("stop must be null, \"k\", or a u32 literal".to_string()),
+            };
+            let w = steady_input(&step, init, stop.as_ref());
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert(
+                "witness".to_string(),
+                match w {
+                    None => Json::Null,
+                    Some((a, k, e)) => {
+                        Json::Array(vec![Json::Int(a as i128), Json::Int(k as i128), Json::Int(e as i128)])
+                    }
+                },
+            );
+            Ok(Json::Object(m))
+        }
+        other => Err(format!("unknown command '{other}'")),
+    }
+}
+
+fn verdict_summary_json(label: &str, v: ConsensusVerdict) -> Result<Json, String> {
+    let mut m = BTreeMap::new();
+    m.insert("target".to_string(), Json::Str(label.to_string()));
+    match v {
+        ConsensusVerdict::AdmittedDualUnsat {
+            smt2_sha256,
+            pare_us,
+            bitwuzla_us,
+            ..
+        } => {
+            m.insert("status".to_string(), Json::Str("dual_unsat".to_string()));
+            m.insert("smt2_sha256".to_string(), Json::Str(smt2_sha256));
+            m.insert("pare_ms".to_string(), Json::Float(pare_us as f64 / 1000.0));
+            m.insert("bitwuzla_ms".to_string(), Json::Float(bitwuzla_us as f64 / 1000.0));
+        }
+        ConsensusVerdict::AdmittedDratFallback {
+            smt2_sha256,
+            pare_us,
+            bitwuzla_us,
+            ..
+        } => {
+            m.insert("status".to_string(), Json::Str("drat_fallback".to_string()));
+            m.insert("smt2_sha256".to_string(), Json::Str(smt2_sha256));
+            m.insert("pare_ms".to_string(), Json::Float(pare_us as f64 / 1000.0));
+            m.insert("bitwuzla_ms".to_string(), Json::Float(bitwuzla_us as f64 / 1000.0));
+        }
+        ConsensusVerdict::SoundnessAlarm { culprit, smt2, .. } => {
+            return Err(format!(
+                "SOUNDNESS ALARM on '{label}': culprit={culprit}\n{smt2}"
+            ));
+        }
+        other => {
+            return Err(format!("admission failed on '{label}': {other:?}"));
+        }
+    }
+    Ok(Json::Object(m))
+}
+
+/// Run one-shot JSON mode: read entire stdin as one JSON request, write one JSON response.
+pub fn run_oneshot(bitwuzla: Option<&BitwuzlaWorker>) -> Result<(), String> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| format!("failed reading stdin: {e}"))?;
+    let resp = handle_request_json(&input, bitwuzla);
+    println!("{resp}");
+    Ok(())
+}
+
+use std::io::Read;
+
+/// Run persistent NDJSON server mode: one JSON request per line, one JSON response per line.
+pub fn run_serve(bitwuzla: Option<&BitwuzlaWorker>) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| format!("failed reading stdin line: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = handle_request_json(trimmed, bitwuzla);
+        writeln!(stdout, "{resp}").map_err(|e| format!("failed writing stdout: {e}"))?;
+        stdout.flush().map_err(|e| format!("failed flushing stdout: {e}"))?;
+    }
+    Ok(())
+}

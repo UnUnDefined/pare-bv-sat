@@ -1,0 +1,11 @@
+[package]
+name = "pare-bv-sat"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency, incremental QF_BV AIG bit-blaster + CDCL SAT solver tailored for Pare"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,1067 @@
+//! High-speed incremental CDCL SAT solver in pure Rust.
+//!
+//! Features:
+//! - Flat u32 literals and contiguous clause literal pool (cache-friendly).
+//! - 2-watched literals with blocking literals + inline zero-allocation binary clauses.
+//! - 1-UIP conflict analysis with recursive self-subsuming clause minimization.
+//! - EVSIDS branching heuristic with an intrusive binary max-heap.
+//! - Phase saving, Luby restarts, and LBD-based clause database reduction.
+//! - Full incremental solving (`solve_with_assumptions`) and optional RUP/DRAT proof logging.
+
+use crate::drat::{DratProof, ProofStep};
+
+/// Compact literal: `var = raw >> 1`, `is_neg = (raw & 1) != 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lit(pub u32);
+
+impl Lit {
+    #[inline]
+    pub const fn pos(var: usize) -> Self {
+        Lit((var as u32) << 1)
+    }
+
+    #[inline]
+    pub const fn neg_var(var: usize) -> Self {
+        Lit(((var as u32) << 1) | 1)
+    }
+
+    #[inline]
+    pub const fn var(self) -> usize {
+        (self.0 >> 1) as usize
+    }
+
+    #[inline]
+    pub const fn is_neg(self) -> bool {
+        (self.0 & 1) != 0
+    }
+
+    #[inline]
+    pub const fn neg(self) -> Self {
+        Lit(self.0 ^ 1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolveStatus {
+    Sat,
+    Unsat,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SolveStats {
+    pub conflicts: u64,
+    pub decisions: u64,
+    pub propagations: u64,
+    pub restarts: u64,
+    pub learnt_clauses: u64,
+}
+
+const BINARY_CREF: u32 = u32::MAX;
+const REASON_DECISION: u32 = u32::MAX;
+const REASON_BINARY_BIT: u32 = 1 << 31;
+
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    blocker: Lit,
+    cref: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Clause {
+    start: u32,
+    len: u32,
+    lbd: u32,
+    activity: f32,
+    learned: bool,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Conflict {
+    Binary(Lit, Lit),
+    Clause(u32),
+}
+
+/// Intrusive binary max-heap for EVSIDS variable selection.
+#[derive(Debug, Clone, Default)]
+struct VarHeap {
+    heap: Vec<usize>,
+    pos: Vec<u32>,
+}
+
+const NOT_IN_HEAP: u32 = u32::MAX;
+
+impl VarHeap {
+    fn ensure_var(&mut self, var: usize) {
+        if var >= self.pos.len() {
+            self.pos.resize(var + 1, NOT_IN_HEAP);
+        }
+    }
+
+    #[inline]
+    fn in_heap(&self, var: usize) -> bool {
+        self.pos[var] != NOT_IN_HEAP
+    }
+
+    fn insert(&mut self, var: usize, activity: &[f64]) {
+        self.ensure_var(var);
+        if self.in_heap(var) {
+            return;
+        }
+        let idx = self.heap.len();
+        self.heap.push(var);
+        self.pos[var] = idx as u32;
+        self.sift_up(idx, activity);
+    }
+
+    fn bump(&mut self, var: usize, activity: &[f64]) {
+        let p = self.pos[var];
+        if p != NOT_IN_HEAP {
+            self.sift_up(p as usize, activity);
+        }
+    }
+
+    fn pop(&mut self, activity: &[f64]) -> Option<usize> {
+        let top = *self.heap.first()?;
+        let last = self.heap.pop().unwrap();
+        self.pos[top] = NOT_IN_HEAP;
+        if !self.heap.is_empty() {
+            self.heap[0] = last;
+            self.pos[last] = 0;
+            self.sift_down(0, activity);
+        }
+        Some(top)
+    }
+
+    fn sift_up(&mut self, mut idx: usize, activity: &[f64]) {
+        let v = self.heap[idx];
+        let act = activity[v];
+        while idx > 0 {
+            let parent = (idx - 1) >> 1;
+            let pv = self.heap[parent];
+            if act <= activity[pv] {
+                break;
+            }
+            self.heap[idx] = pv;
+            self.pos[pv] = idx as u32;
+            idx = parent;
+        }
+        self.heap[idx] = v;
+        self.pos[v] = idx as u32;
+    }
+
+    fn sift_down(&mut self, mut idx: usize, activity: &[f64]) {
+        let v = self.heap[idx];
+        let act = activity[v];
+        let len = self.heap.len();
+        loop {
+            let left = (idx << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            let mut best_v = self.heap[left];
+            if right < len {
+                let rv = self.heap[right];
+                if activity[rv] > activity[best_v] {
+                    best = right;
+                    best_v = rv;
+                }
+            }
+            if activity[best_v] <= act {
+                break;
+            }
+            self.heap[idx] = best_v;
+            self.pos[best_v] = idx as u32;
+            idx = best;
+        }
+        self.heap[idx] = v;
+        self.pos[v] = idx as u32;
+    }
+}
+
+pub struct SatSolver {
+    ok: bool,
+    num_vars: usize,
+
+    // Per-variable state
+    assigns: Vec<i8>,
+    level: Vec<u32>,
+    reason: Vec<u32>,
+    saved_phase: Vec<bool>,
+    activity: Vec<f64>,
+    seen: Vec<u32>,
+    seen_stamp: u32,
+    level_mark: Vec<u32>,
+    level_stamp: u32,
+    heap: VarHeap,
+
+    // Trail
+    trail: Vec<Lit>,
+    trail_lim: Vec<usize>,
+    qhead: usize,
+
+    // Clause database
+    lit_pool: Vec<Lit>,
+    clauses: Vec<Clause>,
+    watches: Vec<Vec<Watch>>,
+    num_learnts_active: usize,
+    max_learnts: f64,
+
+    // Activity decay
+    var_inc: f64,
+    var_decay: f64,
+    cla_inc: f32,
+    cla_decay: f32,
+
+    // Scratch buffers for analysis (zero per-conflict allocation)
+    learnt_buf: Vec<Lit>,
+    analyze_stack: Vec<usize>,
+    min_temp: Vec<usize>,
+    orig_clauses_record: Option<Vec<Vec<Lit>>>,
+    proof: Option<DratProof>,
+
+    pub stats: SolveStats,
+}
+
+impl SatSolver {
+    pub fn new() -> Self {
+        Self {
+            ok: true,
+            num_vars: 0,
+            assigns: Vec::new(),
+            level: Vec::new(),
+            reason: Vec::new(),
+            saved_phase: Vec::new(),
+            activity: Vec::new(),
+            seen: Vec::new(),
+            seen_stamp: 0,
+            level_mark: Vec::new(),
+            level_stamp: 0,
+            heap: VarHeap::default(),
+            trail: Vec::new(),
+            trail_lim: Vec::new(),
+            qhead: 0,
+            lit_pool: Vec::new(),
+            clauses: Vec::new(),
+            watches: Vec::new(),
+            num_learnts_active: 0,
+            max_learnts: 2000.0,
+            var_inc: 1.0,
+            var_decay: 0.95,
+            cla_inc: 1.0,
+            cla_decay: 0.999,
+            learnt_buf: Vec::with_capacity(64),
+            analyze_stack: Vec::with_capacity(64),
+            min_temp: Vec::with_capacity(64),
+            orig_clauses_record: None,
+            proof: None,
+            stats: SolveStats::default(),
+        }
+    }
+
+    /// Enable RUP/DRAT proof logging and original clause recording for independent verification.
+    pub fn enable_proof_logging(&mut self) {
+        if self.proof.is_none() {
+            self.proof = Some(DratProof::default());
+            self.orig_clauses_record = Some(Vec::new());
+        }
+    }
+
+    pub fn take_proof(&mut self) -> Option<(Vec<Vec<Lit>>, DratProof)> {
+        match (self.orig_clauses_record.take(), self.proof.take()) {
+            (Some(orig), Some(proof)) => Some((orig, proof)),
+            _ => None,
+        }
+    }
+
+    pub fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+
+    pub fn new_var(&mut self) -> usize {
+        let v = self.num_vars;
+        self.num_vars += 1;
+        self.assigns.push(0);
+        self.level.push(0);
+        self.reason.push(REASON_DECISION);
+        self.saved_phase.push(false);
+        self.activity.push(0.0);
+        self.seen.push(0);
+        self.level_mark.push(0);
+        self.watches.push(Vec::new());
+        self.watches.push(Vec::new());
+        self.heap.insert(v, &self.activity);
+        v
+    }
+
+    #[inline]
+    pub fn lit_val(&self, lit: Lit) -> i8 {
+        let v = self.assigns[lit.var()];
+        if lit.is_neg() { -v } else { v }
+    }
+
+    #[inline]
+    pub fn model_value(&self, var: usize) -> bool {
+        self.assigns[var] == 1
+    }
+
+    #[inline]
+    fn decision_level(&self) -> u32 {
+        self.trail_lim.len() as u32
+    }
+
+    #[inline]
+    fn new_decision_level(&mut self) {
+        self.trail_lim.push(self.trail.len());
+    }
+
+    #[inline]
+    fn enqueue(&mut self, lit: Lit, reason: u32) {
+        let v = lit.var();
+        debug_assert_eq!(self.assigns[v], 0);
+        self.assigns[v] = if lit.is_neg() { -1 } else { 1 };
+        self.level[v] = self.decision_level();
+        self.reason[v] = reason;
+        self.trail.push(lit);
+    }
+
+    fn cancel_until(&mut self, target_level: u32) {
+        if self.decision_level() <= target_level {
+            return;
+        }
+        let target_len = self.trail_lim[target_level as usize];
+        for i in (target_len..self.trail.len()).rev() {
+            let lit = self.trail[i];
+            let v = lit.var();
+            self.saved_phase[v] = !lit.is_neg();
+            self.assigns[v] = 0;
+            self.reason[v] = REASON_DECISION;
+            self.heap.insert(v, &self.activity);
+        }
+        self.trail.truncate(target_len);
+        self.trail_lim.truncate(target_level as usize);
+        self.qhead = self.trail.len();
+    }
+
+    /// Add a permanent clause to the solver. Always called at decision level 0.
+    pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        if self.decision_level() != 0 {
+            self.cancel_until(0);
+        }
+        if let Some(ref mut orig) = self.orig_clauses_record {
+            orig.push(lits.to_vec());
+        }
+        if !self.ok {
+            return false;
+        }
+
+        // Simplify against level-0 assignments and deduplicate.
+        let mut clean: Vec<Lit> = Vec::with_capacity(lits.len());
+        for &lit in lits {
+            debug_assert!(lit.var() < self.num_vars);
+            let val = self.lit_val(lit);
+            if val == 1 {
+                return true; // Already satisfied at level 0.
+            }
+            if val == -1 {
+                continue; // Falsified at level 0.
+            }
+            clean.push(lit);
+        }
+        clean.sort_unstable();
+        clean.dedup();
+        for w in clean.windows(2) {
+            if w[0] == w[1].neg() {
+                return true; // Tautology.
+            }
+        }
+
+        match clean.len() {
+            0 => {
+                if let Some(ref mut p) = self.proof {
+                    p.steps.push(ProofStep::Add(Vec::new()));
+                }
+                self.ok = false;
+                false
+            }
+            1 => {
+                self.enqueue(clean[0], REASON_DECISION);
+                if self.propagate().is_some() {
+                    if let Some(ref mut p) = self.proof {
+                        p.steps.push(ProofStep::Add(Vec::new()));
+                    }
+                    self.ok = false;
+                    return false;
+                }
+                true
+            }
+            2 => {
+                let a = clean[0];
+                let b = clean[1];
+                self.watches[a.0 as usize].push(Watch {
+                    blocker: b,
+                    cref: BINARY_CREF,
+                });
+                self.watches[b.0 as usize].push(Watch {
+                    blocker: a,
+                    cref: BINARY_CREF,
+                });
+                true
+            }
+            _ => {
+                self.attach_clause(&clean, false, 0);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub fn add_unit(&mut self, a: Lit) -> bool {
+        self.add_clause(&[a])
+    }
+
+    #[inline]
+    pub fn add_binary(&mut self, a: Lit, b: Lit) -> bool {
+        self.add_clause(&[a, b])
+    }
+
+    #[inline]
+    pub fn add_ternary(&mut self, a: Lit, b: Lit, c: Lit) -> bool {
+        self.add_clause(&[a, b, c])
+    }
+
+    fn attach_clause(&mut self, lits: &[Lit], learned: bool, lbd: u32) -> u32 {
+        let start = self.lit_pool.len() as u32;
+        self.lit_pool.extend_from_slice(lits);
+        let cref = self.clauses.len() as u32;
+        self.clauses.push(Clause {
+            start,
+            len: lits.len() as u32,
+            lbd,
+            activity: 0.0,
+            learned,
+            deleted: false,
+        });
+        let a = lits[0];
+        let b = lits[1];
+        self.watches[a.0 as usize].push(Watch { blocker: b, cref });
+        self.watches[b.0 as usize].push(Watch { blocker: a, cref });
+        if learned {
+            self.num_learnts_active += 1;
+        }
+        cref
+    }
+
+    #[inline]
+    fn var_bump(&mut self, var: usize) {
+        self.activity[var] += self.var_inc;
+        if self.activity[var] > 1e100 {
+            for a in &mut self.activity {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+        self.heap.bump(var, &self.activity);
+    }
+
+    #[inline]
+    fn var_decay_activity(&mut self) {
+        self.var_inc /= self.var_decay;
+    }
+
+    #[inline]
+    fn cla_bump(&mut self, cref: u32) {
+        let cl = &mut self.clauses[cref as usize];
+        if !cl.learned {
+            return;
+        }
+        cl.activity += self.cla_inc;
+        if cl.activity > 1e20 {
+            for c in &mut self.clauses {
+                if c.learned {
+                    c.activity *= 1e-20;
+                }
+            }
+            self.cla_inc *= 1e-20;
+        }
+    }
+
+    #[inline]
+    fn cla_decay_activity(&mut self) {
+        self.cla_inc /= self.cla_decay;
+    }
+
+    fn propagate(&mut self) -> Option<Conflict> {
+        let mut conflict = None;
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            self.stats.propagations += 1;
+
+            let false_lit = p.neg();
+            let widx = false_lit.0 as usize;
+
+            // Take watch list temporarily to avoid borrow conflicts while mutating other watch lists.
+            let mut ws = std::mem::take(&mut self.watches[widx]);
+            let mut i = 0usize;
+            let mut j = 0usize;
+            let len = ws.len();
+
+            while i < len {
+                let w = ws[i];
+                i += 1;
+
+                // Blocking literal shortcut: skip RAM fetch of clause body!
+                if self.lit_val(w.blocker) == 1 {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+
+                if w.cref == BINARY_CREF {
+                    ws[j] = w;
+                    j += 1;
+                    let val = self.lit_val(w.blocker);
+                    if val == -1 {
+                        conflict = Some(Conflict::Binary(false_lit, w.blocker));
+                        break;
+                    } else if val == 0 {
+                        let reason = REASON_BINARY_BIT | false_lit.0;
+                        self.enqueue(w.blocker, reason);
+                    }
+                    continue;
+                }
+
+                let cref = w.cref as usize;
+                let cl = &self.clauses[cref];
+                if cl.deleted {
+                    continue; // Drop watch of deleted clause.
+                }
+                let start = cl.start as usize;
+                let clen = cl.len as usize;
+
+                // Ensure `false_lit` is at position 1.
+                if self.lit_pool[start] == false_lit {
+                    self.lit_pool.swap(start, start + 1);
+                }
+                let first = self.lit_pool[start];
+                let new_w = Watch {
+                    blocker: first,
+                    cref: w.cref,
+                };
+                if first != w.blocker && self.lit_val(first) == 1 {
+                    ws[j] = new_w;
+                    j += 1;
+                    continue;
+                }
+
+                // Look for a new watch literal among lits[2..clen].
+                let mut found_replacement = false;
+                for k in 2..clen {
+                    let cand = self.lit_pool[start + k];
+                    if self.lit_val(cand) != -1 {
+                        self.lit_pool.swap(start + 1, start + k);
+                        self.watches[cand.0 as usize].push(Watch {
+                            blocker: first,
+                            cref: w.cref,
+                        });
+                        found_replacement = true;
+                        break;
+                    }
+                }
+                if found_replacement {
+                    continue;
+                }
+
+                // No replacement found: keep watch and unit-propagate or conflict on `first`.
+                ws[j] = new_w;
+                j += 1;
+                let fval = self.lit_val(first);
+                if fval == -1 {
+                    conflict = Some(Conflict::Clause(w.cref));
+                    break;
+                } else if fval == 0 {
+                    self.enqueue(first, w.cref);
+                }
+            }
+
+            // Preserve any untouched watches after early conflict exit.
+            while i < len {
+                ws[j] = ws[i];
+                i += 1;
+                j += 1;
+            }
+            ws.truncate(j);
+
+            // If anything pushed new watches onto `self.watches[widx]` (impossible for false_lit,
+            // but defensive), append them.
+            if !self.watches[widx].is_empty() {
+                ws.extend_from_slice(&self.watches[widx]);
+            }
+            self.watches[widx] = ws;
+
+            if conflict.is_some() {
+                self.qhead = self.trail.len();
+                break;
+            }
+        }
+        conflict
+    }
+
+    fn next_seen_stamp(&mut self) -> u32 {
+        self.seen_stamp = self.seen_stamp.wrapping_add(1);
+        if self.seen_stamp == 0 {
+            self.seen.fill(0);
+            self.seen_stamp = 1;
+        }
+        self.seen_stamp
+    }
+
+    fn compute_learnt_lbd(&mut self) -> u32 {
+        self.level_stamp = self.level_stamp.wrapping_add(1);
+        if self.level_stamp == 0 {
+            self.level_mark.fill(0);
+            self.level_stamp = 1;
+        }
+        let stamp = self.level_stamp;
+        let mut lbd = 0u32;
+        for &lit in &self.learnt_buf {
+            let lvl = self.level[lit.var()] as usize;
+            if lvl == 0 {
+                continue;
+            }
+            if lvl >= self.level_mark.len() {
+                self.level_mark.resize(lvl + 1, 0);
+            }
+            if self.level_mark[lvl] != stamp {
+                self.level_mark[lvl] = stamp;
+                lbd += 1;
+            }
+        }
+        lbd.max(1)
+    }
+
+    fn analyze(&mut self, conflict: Conflict) -> (u32, u32) {
+        let cur_level = self.decision_level();
+        let stamp = self.next_seen_stamp();
+        self.learnt_buf.clear();
+        self.learnt_buf.push(Lit(0)); // Slot for 1-UIP asserting literal.
+
+        let mut path_c = 0u32;
+        let mut abstract_levels = 0u64;
+
+        // Process initial conflict clause.
+        match conflict {
+            Conflict::Binary(a, b) => {
+                for q in [a, b] {
+                    let v = q.var();
+                    let lvl = self.level[v];
+                    if lvl == 0 || self.seen[v] == stamp {
+                        continue;
+                    }
+                    self.seen[v] = stamp;
+                    self.var_bump(v);
+                    if lvl == cur_level {
+                        path_c += 1;
+                    } else {
+                        self.learnt_buf.push(q);
+                        abstract_levels |= 1u64 << (lvl & 63);
+                    }
+                }
+            }
+            Conflict::Clause(cref) => {
+                self.cla_bump(cref);
+                let start = self.clauses[cref as usize].start as usize;
+                let end = start + self.clauses[cref as usize].len as usize;
+                for idx in start..end {
+                    let q = self.lit_pool[idx];
+                    let v = q.var();
+                    let lvl = self.level[v];
+                    if lvl == 0 || self.seen[v] == stamp {
+                        continue;
+                    }
+                    self.seen[v] = stamp;
+                    self.var_bump(v);
+                    if lvl == cur_level {
+                        path_c += 1;
+                    } else {
+                        self.learnt_buf.push(q);
+                        abstract_levels |= 1u64 << (lvl & 63);
+                    }
+                }
+            }
+        }
+
+        // Walk backwards on trail until 1-UIP (`path_c == 0`).
+        let mut trail_idx = self.trail.len();
+        let uip = loop {
+            trail_idx -= 1;
+            let p = self.trail[trail_idx];
+            if self.seen[p.var()] != stamp {
+                continue;
+            }
+            path_c -= 1;
+            if path_c == 0 {
+                break p;
+            }
+            let r = self.reason[p.var()];
+            debug_assert_ne!(r, REASON_DECISION);
+            if (r & REASON_BINARY_BIT) != 0 {
+                let q = Lit(r & !REASON_BINARY_BIT);
+                let v = q.var();
+                let lvl = self.level[v];
+                if lvl > 0 && self.seen[v] != stamp {
+                    self.seen[v] = stamp;
+                    self.var_bump(v);
+                    if lvl == cur_level {
+                        path_c += 1;
+                    } else {
+                        self.learnt_buf.push(q);
+                        abstract_levels |= 1u64 << (lvl & 63);
+                    }
+                }
+            } else {
+                self.cla_bump(r);
+                let start = self.clauses[r as usize].start as usize;
+                let end = start + self.clauses[r as usize].len as usize;
+                // lit_pool[start] is p itself.
+                for idx in (start + 1)..end {
+                    let q = self.lit_pool[idx];
+                    let v = q.var();
+                    let lvl = self.level[v];
+                    if lvl > 0 && self.seen[v] != stamp {
+                        self.seen[v] = stamp;
+                        self.var_bump(v);
+                        if lvl == cur_level {
+                            path_c += 1;
+                        } else {
+                            self.learnt_buf.push(q);
+                            abstract_levels |= 1u64 << (lvl & 63);
+                        }
+                    }
+                }
+            }
+        };
+
+        self.learnt_buf[0] = uip.neg();
+
+        // Recursive self-subsuming clause minimization (MiniSat style).
+        // `seen[v] == stamp` is currently true for all literals in `learnt_buf` and resolved vars.
+        // We restrict minimization cleanly: mark ONLY `learnt_buf` vars with a fresh stamp!
+        let min_stamp = self.next_seen_stamp();
+        for &lit in &self.learnt_buf {
+            self.seen[lit.var()] = min_stamp;
+        }
+        let mut write = 1usize;
+        for read in 1..self.learnt_buf.len() {
+            let lit = self.learnt_buf[read];
+            if self.reason[lit.var()] == REASON_DECISION
+                || !self.lit_redundant(lit.var(), min_stamp, abstract_levels)
+            {
+                self.learnt_buf[write] = lit;
+                write += 1;
+            }
+        }
+        self.learnt_buf.truncate(write);
+
+        // Compute backtrack level and place highest-level literal at index 1.
+        let bt_level = if self.learnt_buf.len() == 1 {
+            0
+        } else {
+            let mut max_idx = 1usize;
+            let mut max_lvl = self.level[self.learnt_buf[1].var()];
+            for i in 2..self.learnt_buf.len() {
+                let lvl = self.level[self.learnt_buf[i].var()];
+                if lvl > max_lvl {
+                    max_lvl = lvl;
+                    max_idx = i;
+                }
+            }
+            self.learnt_buf.swap(1, max_idx);
+            max_lvl
+        };
+
+        // Compute LBD of the learnt clause without allocating.
+        let lbd = self.compute_learnt_lbd();
+
+        (bt_level, lbd)
+    }
+
+    fn lit_redundant(&mut self, start_var: usize, stamp: u32, abstract_levels: u64) -> bool {
+        self.analyze_stack.clear();
+        self.min_temp.clear();
+        self.analyze_stack.push(start_var);
+
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            debug_assert_ne!(r, REASON_DECISION);
+            if (r & REASON_BINARY_BIT) != 0 {
+                let q = Lit(r & !REASON_BINARY_BIT);
+                let qv = q.var();
+                let lvl = self.level[qv];
+                if lvl == 0 || self.seen[qv] == stamp {
+                    continue;
+                }
+                if self.reason[qv] == REASON_DECISION || (abstract_levels & (1u64 << (lvl & 63))) == 0 {
+                    for &tv in &self.min_temp {
+                        self.seen[tv] = 0;
+                    }
+                    return false;
+                }
+                self.seen[qv] = stamp;
+                self.min_temp.push(qv);
+                self.analyze_stack.push(qv);
+            } else {
+                let start = self.clauses[r as usize].start as usize;
+                let end = start + self.clauses[r as usize].len as usize;
+                for idx in (start + 1)..end {
+                    let q = self.lit_pool[idx];
+                    let qv = q.var();
+                    let lvl = self.level[qv];
+                    if lvl == 0 || self.seen[qv] == stamp {
+                        continue;
+                    }
+                    if self.reason[qv] == REASON_DECISION || (abstract_levels & (1u64 << (lvl & 63))) == 0 {
+                        for &tv in &self.min_temp {
+                            self.seen[tv] = 0;
+                        }
+                        return false;
+                    }
+                    self.seen[qv] = stamp;
+                    self.min_temp.push(qv);
+                    self.analyze_stack.push(qv);
+                }
+            }
+        }
+        true
+    }
+
+    fn reduce_db(&mut self) {
+        let mut locked: Vec<bool> = vec![false; self.clauses.len()];
+        for &lit in &self.trail {
+            let r = self.reason[lit.var()];
+            if r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0 {
+                locked[r as usize] = true;
+            }
+        }
+
+        let mut candidates: Vec<usize> = Vec::new();
+        for (idx, cl) in self.clauses.iter().enumerate() {
+            if cl.learned && !cl.deleted && cl.lbd > 2 && !locked[idx] {
+                candidates.push(idx);
+            }
+        }
+
+        // Sort worst clauses first: higher LBD first, then lower activity.
+        candidates.sort_unstable_by(|&a, &b| {
+            let ca = &self.clauses[a];
+            let cb = &self.clauses[b];
+            cb.lbd
+                .cmp(&ca.lbd)
+                .then_with(|| ca.activity.total_cmp(&cb.activity))
+        });
+
+        let to_remove = candidates.len() / 2;
+        for &idx in &candidates[..to_remove] {
+            let cl = &mut self.clauses[idx];
+            cl.deleted = true;
+            self.num_learnts_active = self.num_learnts_active.saturating_sub(1);
+            if let Some(ref mut p) = self.proof {
+                let start = cl.start as usize;
+                let end = start + cl.len as usize;
+                p.steps.push(ProofStep::Del(self.lit_pool[start..end].to_vec()));
+            }
+        }
+        self.max_learnts *= 1.15;
+    }
+
+    fn pick_branch_lit(&mut self) -> Option<Lit> {
+        while let Some(v) = self.heap.pop(&self.activity) {
+            if self.assigns[v] == 0 {
+                let lit = if self.saved_phase[v] {
+                    Lit::pos(v)
+                } else {
+                    Lit::neg_var(v)
+                };
+                return Some(lit);
+            }
+        }
+        None
+    }
+
+    /// Solve under optional assumption literals and an optional conflict budget.
+    pub fn solve_with_assumptions(
+        &mut self,
+        assumptions: &[Lit],
+        max_conflicts: Option<u64>,
+    ) -> SolveStatus {
+        self.cancel_until(0);
+        if !self.ok {
+            return SolveStatus::Unsat;
+        }
+
+        let start_conflicts = self.stats.conflicts;
+        let mut restart_idx = 0u64;
+        let mut conflicts_since_restart = 0u64;
+        let mut restart_limit = luby(restart_idx) * 64;
+
+        loop {
+            if let Some(conflict) = self.propagate() {
+                self.stats.conflicts += 1;
+                conflicts_since_restart += 1;
+
+                if self.decision_level() == 0 {
+                    if let Some(ref mut p) = self.proof {
+                        p.steps.push(ProofStep::Add(Vec::new()));
+                    }
+                    self.ok = false;
+                    return SolveStatus::Unsat;
+                }
+
+                let (bt_level, lbd) = self.analyze(conflict);
+                let learnt = self.learnt_buf.clone();
+                self.stats.learnt_clauses += 1;
+
+                if let Some(ref mut p) = self.proof {
+                    p.steps.push(ProofStep::Add(learnt.clone()));
+                }
+
+                self.cancel_until(bt_level);
+
+                match learnt.len() {
+                    1 => {
+                        self.enqueue(learnt[0], REASON_DECISION);
+                    }
+                    2 => {
+                        let a = learnt[0];
+                        let b = learnt[1];
+                        self.watches[a.0 as usize].push(Watch {
+                            blocker: b,
+                            cref: BINARY_CREF,
+                        });
+                        self.watches[b.0 as usize].push(Watch {
+                            blocker: a,
+                            cref: BINARY_CREF,
+                        });
+                        self.enqueue(a, REASON_BINARY_BIT | b.0);
+                    }
+                    _ => {
+                        let cref = self.attach_clause(&learnt, true, lbd);
+                        self.cla_bump(cref);
+                        self.enqueue(learnt[0], cref);
+                    }
+                }
+
+                self.var_decay_activity();
+                self.cla_decay_activity();
+
+                if let Some(limit) = max_conflicts {
+                    if self.stats.conflicts - start_conflicts >= limit {
+                        self.cancel_until(0);
+                        return SolveStatus::Unknown;
+                    }
+                }
+            } else {
+                // No conflict: check restarts and DB reduction.
+                if conflicts_since_restart >= restart_limit {
+                    self.stats.restarts += 1;
+                    conflicts_since_restart = 0;
+                    restart_idx += 1;
+                    restart_limit = luby(restart_idx) * 64;
+                    self.cancel_until(0);
+                    continue;
+                }
+
+                if (self.num_learnts_active as f64) >= self.max_learnts {
+                    self.reduce_db();
+                }
+
+                // First enforce assumptions.
+                let mut assumption_chosen = false;
+                while (self.decision_level() as usize) < assumptions.len() {
+                    let p = assumptions[self.decision_level() as usize];
+                    let val = self.lit_val(p);
+                    if val == 1 {
+                        self.new_decision_level();
+                    } else if val == -1 {
+                        // Conflict directly with an assumption!
+                        self.cancel_until(0);
+                        return SolveStatus::Unsat;
+                    } else {
+                        self.new_decision_level();
+                        self.enqueue(p, REASON_DECISION);
+                        assumption_chosen = true;
+                        break;
+                    }
+                }
+                if assumption_chosen {
+                    continue;
+                }
+
+                // Pick next branching decision.
+                match self.pick_branch_lit() {
+                    Some(next) => {
+                        self.stats.decisions += 1;
+                        self.new_decision_level();
+                        self.enqueue(next, REASON_DECISION);
+                    }
+                    None => {
+                        return SolveStatus::Sat;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn solve(&mut self) -> SolveStatus {
+        self.solve_with_assumptions(&[], None)
+    }
+
+    /// Independent sanity check: verify every stored non-deleted clause is satisfied by current model.
+    pub fn verify_model(&self) -> bool {
+        for cl in &self.clauses {
+            if cl.deleted || cl.learned {
+                continue;
+            }
+            let start = cl.start as usize;
+            let end = start + cl.len as usize;
+            if !self.lit_pool[start..end]
+                .iter()
+                .any(|&lit| self.lit_val(lit) == 1)
+            {
+                return false;
+            }
+        }
+        // Also check all inline binary clauses via watch lists.
+        for (lit_raw, ws) in self.watches.iter().enumerate() {
+            let a = Lit(lit_raw as u32);
+            for w in ws {
+                if w.cref == BINARY_CREF {
+                    if self.lit_val(a) != 1 && self.lit_val(w.blocker) != 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Standard 0-indexed MiniSat Luby sequence (1, 1, 2, 1, 1, 2, 4, ...).
+fn luby(mut x: u64) -> u64 {
+    let mut size = 1u64;
+    let mut seq = 0u32;
+    while size < x + 1 {
+        seq += 1;
+        size = 2 * size + 1;
+    }
+    while size - 1 != x {
+        size = (size - 1) >> 1;
+        seq -= 1;
+        x %= size;
+    }
+    1u64 << seq
+}
