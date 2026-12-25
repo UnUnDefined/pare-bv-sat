@@ -33,11 +33,14 @@ class PareBvSatClient:
         binary: str | os.PathLike[str] | None = None,
         *,
         bitwuzla_py: str | os.PathLike[str] | None = None,
+        threads: int | None = None,
     ) -> None:
         if binary is None:
             default = Path(__file__).resolve().parents[1] / "target/release/pare-bv-sat"
             binary = os.environ.get("PARE_BV_SAT_BIN", str(default))
         cmd = [str(binary), "--serve"]
+        if threads is not None:
+            cmd.extend(["--threads", str(threads)])
         if bitwuzla_py is not None:
             cmd.extend(["--bitwuzla", str(bitwuzla_py)])
         self._proc = subprocess.Popen(
@@ -160,13 +163,17 @@ class PareBvSatClient:
         timeout_ms: int = 15_000,
         produce_model: bool = True,
         fraig: bool = True,
+        emit_cuts: bool = False,
+        max_threads: int | None = None,
     ) -> dict[str, Any]:
-        return self.call(
-            {
-                "cmd": "solve_smt2",
-                "smt2": smt2,
-                "timeout_ms": timeout_ms,
-                "produce_model": produce_model,
-                "fraig": fraig,
-            }
-        )
+        req: dict[str, Any] = {
+            "cmd": "solve_smt2",
+            "smt2": smt2,
+            "timeout_ms": timeout_ms,
+            "produce_model": produce_model,
+            "fraig": fraig,
+            "emit_cuts": emit_cuts,
+        }
+        if max_threads is not None:
+            req["max_threads"] = max_threads
+        return self.call(req)

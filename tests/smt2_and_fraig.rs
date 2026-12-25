@@ -7,7 +7,7 @@
 //! - Wall-clock `timeout_ms` enforcement & graceful `QF_ABV` array rejection
 
 use pare_bv_sat::sat::SolveStatus;
-use pare_bv_sat::smt2_parser::{ModelVal, solve_smt2};
+use pare_bv_sat::smt2_parser::{ModelVal, solve_smt2, solve_smt2_with_cuts};
 
 #[test]
 fn smt2_strict_shift_overflow_semantics() {
@@ -628,4 +628,146 @@ fn x86_fast_sim_sat_and_coi_precondition_sat_model() {
     assert_eq!(&hex[26..34], "cafebabe", "precondition violated in model: {hex}");
     assert_eq!(&hex[10..18], "1337beef", "lane-2 witness wrong in model: {hex}");
 }
+
+#[test]
+fn smt2_lazy_qf_aufbv_logic_accepts_pure_bv_and_rejects_real_uf_or_array() {
+    // Layer-1 Pare queries declare `(set-logic QF_AUFBV)` even when zero Arrays / UFs exist!
+    for logic in ["QF_AUFBV", "QF_ABV", "QF_UFBV", "AUFBV"] {
+        let q = format!(
+            "(set-logic {logic})
+             (declare-fun |a| () (_ BitVec 64))
+             (declare-fun |b| () (_ BitVec 64))
+             (define-fun t0 () (_ BitVec 64) (bvxor |a| |b|))
+             (define-fun t1 () (_ BitVec 64) (bvxor t0 |a|))
+             (assert (distinct t1 |b|))
+             (check-sat)"
+        );
+        let res = solve_smt2(&q, 5000, false, true).unwrap();
+        assert_eq!(res.status, SolveStatus::Unsat, "failed on lazy logic {logic}");
+    }
+
+    // Actual non-nullary UF still cleanly returns Unknown!
+    let q_uf = r#"
+(set-logic QF_AUFBV)
+(declare-fun |f| ((_ BitVec 64)) (_ BitVec 64))
+(declare-fun |x| () (_ BitVec 64))
+(assert (distinct (|f| |x|) |x|))
+(check-sat)
+"#;
+    let res_uf = solve_smt2(q_uf, 5000, false, true).unwrap();
+    assert_eq!(res_uf.status, SolveStatus::Unknown);
+    assert!(res_uf.reason.as_deref().unwrap_or("").contains("uninterpreted function"));
+}
+
+#[test]
+fn smt2_dead_flag_ast_slicing_prunes_before_bitblasting() {
+    // 50 heavy dead 64x64 multipliers (simulating dead x86 flags / upper lanes) + 1 tiny live goal!
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_AUFBV)\n");
+    smt.push_str("(declare-fun |rax| () (_ BitVec 64))\n");
+    smt.push_str("(declare-fun |rbx| () (_ BitVec 64))\n");
+    for i in 0..50 {
+        smt.push_str(&format!(
+            "(define-fun dead_flag_{i} () (_ BitVec 64) (bvmul (bvadd |rax| (_ bv{i} 64)) (bvadd |rbx| (_ bv{} 64))))\n",
+            i + 1
+        ));
+    }
+    smt.push_str("(define-fun live_old () (_ BitVec 64) (bvadd |rax| |rbx|))\n");
+    smt.push_str("(define-fun live_new () (_ BitVec 64) (bvadd |rbx| |rax|))\n");
+    smt.push_str("(assert (distinct live_old live_new))\n(check-sat)\n");
+
+    let res = solve_smt2(&smt, 5000, false, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+    assert_eq!(res.dead_defs_sliced, 50);
+    assert!(
+        res.aig_nodes < 1000,
+        "dead 64-bit multipliers should not have been bit-blasted! got {} AIG nodes",
+        res.aig_nodes
+    );
+}
+
+#[test]
+fn smt2_untrusted_cut_lemmas_emitted_bottom_up_and_sound() {
+    // 256-bit 2-stage SIMD miter:
+    //   Stage 1: r{i} = min(a{i}, b{i}) + sat_sub(a{i}, b{i})  == a{i}
+    //   Stage 2: o{i} = (r{i} & ~m{i}) | (b{i} & m{i})         == n{i} = a{i} ^ (m{i} & (a{i} ^ b{i}))
+    let mut defs = String::new();
+    defs.push_str("(set-logic QF_BV)\n");
+    defs.push_str("(declare-fun |a| () (_ BitVec 256))\n");
+    defs.push_str("(declare-fun |b| () (_ BitVec 256))\n");
+    defs.push_str("(declare-fun |m| () (_ BitVec 256))\n");
+    let mut ol = Vec::new();
+    let mut nl = Vec::new();
+    for i in 0..8 {
+        let lo = i * 32;
+        let hi = lo + 31;
+        defs.push_str(&format!(
+            "(define-fun a{i} () (_ BitVec 32) ((_ extract {hi} {lo}) |a|))\n\
+             (define-fun b{i} () (_ BitVec 32) ((_ extract {hi} {lo}) |b|))\n\
+             (define-fun m{i} () (_ BitVec 32) ((_ extract {hi} {lo}) |m|))\n\
+             (define-fun mn{i} () (_ BitVec 32) (ite (bvult a{i} b{i}) a{i} b{i}))\n\
+             (define-fun ss{i} () (_ BitVec 32) (ite (bvult a{i} b{i}) (_ bv0 32) (bvsub a{i} b{i})))\n\
+             (define-fun r{i} () (_ BitVec 32) (bvadd mn{i} ss{i}))\n\
+             (define-fun o{i} () (_ BitVec 32) (bvor (bvand r{i} (bvnot m{i})) (bvand b{i} m{i})))\n\
+             (define-fun n{i} () (_ BitVec 32) (bvxor a{i} (bvand m{i} (bvxor a{i} b{i}))))\n"
+        ));
+        ol.push(format!("o{i}"));
+        nl.push(format!("n{i}"));
+    }
+    ol.reverse();
+    nl.reverse();
+    defs.push_str(&format!(
+        "(define-fun old_m () (_ BitVec 256) (concat {}))\n\
+         (define-fun new_m () (_ BitVec 256) (concat {}))\n",
+        ol.join(" "),
+        nl.join(" ")
+    ));
+    let full_smt = format!("{defs}(assert (distinct old_m new_m))\n(check-sat)\n");
+
+    let res = solve_smt2_with_cuts(&full_smt, 5000, false, true, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+    // Must discover stage-1 & stage-2 lane cuts (`a{i} == r{i}`, `o{i} == n{i}`) while
+    // excluding the monolithic top-level `(old_m, new_m)` pair!
+    assert!(
+        res.cuts.len() >= 16,
+        "expected >= 16 lane cuts, got {:?}",
+        res.cuts
+    );
+    assert!(
+        res.cuts
+            .iter()
+            .all(|c| !((c.lhs == "old_m" && c.rhs == "new_m") || (c.lhs == "new_m" && c.rhs == "old_m"))),
+        "top-level goal must not be emitted as a redundant self-cut"
+    );
+
+    // Inductively replay EVERY emitted cut + final miter: every step must be independently UNSAT!
+    let mut assumed = String::new();
+    for cut in &res.cuts {
+        let step_q = format!(
+            "{defs}{assumed}(assert (distinct {} {}))\n(check-sat)\n",
+            cut.lhs, cut.rhs
+        );
+        let step_res = solve_smt2(&step_q, 5000, false, true).unwrap();
+        assert_eq!(
+            step_res.status,
+            SolveStatus::Unsat,
+            "cut lemma ({} == {}) failed inductive check!",
+            cut.lhs,
+            cut.rhs
+        );
+        assumed.push_str(&format!("(assert (= {} {}))\n", cut.lhs, cut.rhs));
+    }
+    let final_q = format!("{defs}{assumed}(assert (distinct old_m new_m))\n(check-sat)\n");
+    assert_eq!(
+        solve_smt2(&final_q, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+
+    // Also verify zero-spawn single-threaded COI (`max_threads = 1`) for outer multi-worker pools!
+    let seq_res =
+        pare_bv_sat::smt2_parser::solve_smt2_full(&full_smt, 5000, false, true, true, 1).unwrap();
+    assert_eq!(seq_res.status, SolveStatus::Unsat);
+    assert_eq!(seq_res.cuts.len(), res.cuts.len());
+}
+
 

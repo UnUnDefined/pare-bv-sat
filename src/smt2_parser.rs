@@ -6,10 +6,10 @@
 //! `(_ bvN W)` constants exceeding `u64`, `#x`/`#b` literals, `define-fun`, `let`,
 //! and strict SMT-LIB2 shift/division semantics).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::aig::{Gate, Signal, coi_partition_and_solve};
+use crate::aig::{Gate, Signal, coi_partition_and_solve_mt, eval_sig_sim, simulate_circuit_256};
 use crate::bv::{Bv, BvSolver, bits_to_hex_string};
 use crate::sat::SolveStatus;
 
@@ -17,6 +17,21 @@ use crate::sat::SolveStatus;
 pub enum ModelVal {
     Bool(bool),
     BvHex(String),
+}
+
+/// An untrusted structural/simulation-discovered cut lemma `(= lhs rhs)` ordered
+/// bottom-up in SSA definition order so a second independent solver (e.g. Bitwuzla
+/// or Yices2) can prove the inductive chain `cut_1, cut_2, ..., final_goal` with
+/// zero trust in the cut finder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutLemma {
+    pub lhs: String,
+    pub rhs: String,
+    /// Bit-vector width (`0` for `Bool`).
+    pub width: usize,
+    /// `true` if `lhs` and `rhs` already collapsed to identical AIG signals via
+    /// structural hashing / GF(2) / Baugh-Wooley; `false` if matched by 256-pattern simulation.
+    pub structural_match: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +43,8 @@ pub struct Smt2SolveResult {
     pub fraig_const_merges: usize,
     pub fraig_sat_checks: usize,
     pub aig_nodes: usize,
+    pub dead_defs_sliced: usize,
+    pub cuts: Vec<CutLemma>,
     pub reason: Option<String>,
 }
 
@@ -796,6 +813,38 @@ pub fn solve_smt2(
     produce_model: bool,
     enable_fraig: bool,
 ) -> Result<Smt2SolveResult, String> {
+    solve_smt2_with_cuts(smt2, timeout_ms, produce_model, enable_fraig, false)
+}
+
+/// Extended `solve_smt2` with optional untrusted structural cut-lemma emission (`emit_cuts`).
+///
+/// - Lazily accepts `(set-logic QF_AUFBV)` / `QF_ABV` / `QF_UFBV` / `ALL` headers and only
+///   returns `Unknown` if an actual `Array` sort, non-nullary UF, or unsupported op appears.
+/// - Slices dead `define-fun` SSA definitions (unused x86 flags, dead registers/upper lanes)
+///   via backward AST Cone-of-Influence reachability BEFORE lowering to AIG gates.
+/// - When `emit_cuts` is true and the query is `Unsat`, emits bottom-up untrusted `(lhs, rhs)`
+///   SSA equivalence hints that a second independent solver (Bitwuzla / Yices2) can prove
+///   inductively with zero trust in `pare-bv-sat`.
+pub fn solve_smt2_with_cuts(
+    smt2: &str,
+    timeout_ms: u64,
+    produce_model: bool,
+    enable_fraig: bool,
+    emit_cuts: bool,
+) -> Result<Smt2SolveResult, String> {
+    solve_smt2_full(smt2, timeout_ms, produce_model, enable_fraig, emit_cuts, 0)
+}
+
+/// Full `solve_smt2` entry point with optional cut-lemma emission and COI thread cap
+/// (`max_threads == 0` = auto up to 8 cores, `1` = zero-spawn sequential COI lanes).
+pub fn solve_smt2_full(
+    smt2: &str,
+    timeout_ms: u64,
+    produce_model: bool,
+    enable_fraig: bool,
+    emit_cuts: bool,
+    max_threads: usize,
+) -> Result<Smt2SolveResult, String> {
     let t0 = Instant::now();
     let deadline = if timeout_ms > 0 {
         Some(t0 + Duration::from_millis(timeout_ms))
@@ -804,10 +853,35 @@ pub fn solve_smt2(
     };
 
     let commands = parse_commands(smt2)?;
+
+    // --- Pre-pass: Backward AST COI slicing over 0-arg `define-fun`s & macro defs ---
+    // Slices dead x86 status flags (CF/OF/ZF/SF/PF/AF) and unreferenced upper lanes BEFORE
+    // a single AIG gate is allocated!
+    let active_len = commands
+        .iter()
+        .position(|c| {
+            c.as_list()
+                .and_then(|l| l.first())
+                .and_then(Sexp::sym)
+                == Some("check-sat")
+        })
+        .map(|i| i + 1)
+        .unwrap_or(commands.len());
+    let active_cmds = &commands[..active_len];
+
+    let live_defs = compute_live_defs(active_cmds);
+    let top_goal_pairs = if emit_cuts {
+        collect_top_distinct_pairs(active_cmds)
+    } else {
+        HashSet::new()
+    };
+
     let mut ctx = Smt2Ctx::new();
     let mut saw_check_sat = false;
+    let mut dead_defs_sliced = 0usize;
+    let mut named_defs: Vec<NamedDef> = Vec::new();
 
-    for cmd in &commands {
+    for cmd in active_cmds {
         let Some(items) = cmd.as_list() else {
             continue;
         };
@@ -815,23 +889,9 @@ pub fn solve_smt2(
             continue;
         };
         match head {
-            "set-logic" => {
-                if let Some(logic) = items.get(1).and_then(Sexp::sym) {
-                    if logic != "QF_BV" && logic != "ALL" {
-                        return Ok(Smt2SolveResult {
-                            status: SolveStatus::Unknown,
-                            elapsed_us: t0.elapsed().as_micros(),
-                            model: BTreeMap::new(),
-                            fraig_merges: 0,
-                            fraig_const_merges: 0,
-                            fraig_sat_checks: 0,
-                            aig_nodes: ctx.solver.circuit.num_nodes(),
-                            reason: Some(format!("unsupported logic '{logic}' (QF_BV only)")),
-                        });
-                    }
-                }
-            }
-            "set-option" | "set-info" | "get-model" | "get-value" | "exit" => {}
+            // Lazy logic acceptance: accept QF_BV / QF_AUFBV / QF_ABV / QF_UFBV / ALL headers!
+            // Actual Array sorts, non-nullary UFs, or unsupported ops are rejected below.
+            "set-logic" | "set-option" | "set-info" | "get-model" | "get-value" | "exit" => {}
             "declare-const" => {
                 if items.len() != 3 {
                     return Err("declare-const expects 2 args".to_string());
@@ -842,7 +902,7 @@ pub fn solve_smt2(
                 match ctx.parse_sort(&items[2]) {
                     Ok(sort) => ctx.declare_var(name, sort),
                     Err(LowerError::Unsupported(u)) => {
-                        return Ok(unsupported_result(t0, &ctx, u.0));
+                        return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
                     Err(LowerError::Parse(e)) => return Err(e),
                 }
@@ -861,13 +921,17 @@ pub fn solve_smt2(
                     return Ok(unsupported_result(
                         t0,
                         &ctx,
-                        format!("uninterpreted function '{name}' with arity {} not supported", arg_sorts.len()),
+                        dead_defs_sliced,
+                        format!(
+                            "uninterpreted function '{name}' with arity {} not supported",
+                            arg_sorts.len()
+                        ),
                     ));
                 }
                 match ctx.parse_sort(&items[3]) {
                     Ok(sort) => ctx.declare_var(name, sort),
                     Err(LowerError::Unsupported(u)) => {
-                        return Ok(unsupported_result(t0, &ctx, u.0));
+                        return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
                     Err(LowerError::Parse(e)) => return Err(e),
                 }
@@ -882,23 +946,48 @@ pub fn solve_smt2(
                 let params_list = items[2]
                     .as_list()
                     .ok_or_else(|| "define-fun params must be list".to_string())?;
-                // Validate sort (catches Array return sorts cleanly).
-                match ctx.parse_sort(&items[3]) {
-                    Ok(_) => {}
+                // Validate sort even on dead defs (catches Array return sorts cleanly).
+                let sort = match ctx.parse_sort(&items[3]) {
+                    Ok(s) => s,
                     Err(LowerError::Unsupported(u)) => {
-                        return Ok(unsupported_result(t0, &ctx, u.0));
+                        return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
                     Err(LowerError::Parse(e)) => return Err(e),
-                }
+                };
                 if params_list.is_empty() {
+                    // Dead-flag / dead-SSA COI slicing: skip unreferenced 0-arg defs!
+                    if !live_defs.contains(name) {
+                        dead_defs_sliced += 1;
+                        continue;
+                    }
                     // 0-arg SSA definition (hot path for `pare_x86_core/solver.py` Printer!):
                     // evaluate once and store directly in globals!
                     match ctx.lower_term(&items[4]) {
                         Ok(val) => {
+                            if emit_cuts {
+                                let is_bare_alias = items[4].sym().is_some();
+                                let is_const = match &val {
+                                    TermVal::Bool(s) => s.is_const(),
+                                    TermVal::Bv(bv) => bv.bits.iter().all(|s| s.is_const()),
+                                };
+                                if !is_bare_alias && !is_const {
+                                    let width = match sort {
+                                        DeclSort::Bool => 0,
+                                        DeclSort::BitVec(w) => w,
+                                    };
+                                    let def_order = named_defs.len();
+                                    named_defs.push(NamedDef {
+                                        name: name.to_string(),
+                                        def_order,
+                                        width,
+                                        val: val.clone(),
+                                    });
+                                }
+                            }
                             ctx.globals.insert(name, val);
                         }
                         Err(LowerError::Unsupported(u)) => {
-                            return Ok(unsupported_result(t0, &ctx, u.0));
+                            return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                         }
                         Err(LowerError::Parse(e)) => return Err(e),
                     }
@@ -936,7 +1025,7 @@ pub fn solve_smt2(
                         ctx.assertions.push(sig);
                     }
                     Err(LowerError::Unsupported(u)) => {
-                        return Ok(unsupported_result(t0, &ctx, u.0));
+                        return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
                     Err(LowerError::Parse(e)) => return Err(e),
                 }
@@ -949,6 +1038,7 @@ pub fn solve_smt2(
                 return Ok(unsupported_result(
                     t0,
                     &ctx,
+                    dead_defs_sliced,
                     format!("unsupported SMT-LIB2 command '{other}'"),
                 ));
             }
@@ -963,6 +1053,8 @@ pub fn solve_smt2(
                     fraig_const_merges: 0,
                     fraig_sat_checks: 0,
                     aig_nodes: ctx.solver.circuit.num_nodes(),
+                    dead_defs_sliced,
+                    cuts: Vec::new(),
                     reason: Some("timeout during parsing/lowering".to_string()),
                 });
             }
@@ -971,12 +1063,24 @@ pub fn solve_smt2(
 
     let _ = saw_check_sat;
     let aig_nodes = ctx.solver.circuit.num_nodes();
-    let res = coi_partition_and_solve(&ctx.solver.circuit, &ctx.assertions, deadline, enable_fraig);
+    let res = coi_partition_and_solve_mt(
+        &ctx.solver.circuit,
+        &ctx.assertions,
+        deadline,
+        enable_fraig,
+        max_threads,
+    );
 
     let model = if produce_model && res.status == SolveStatus::Sat {
         ctx.extract_model(&res.input_model)
     } else {
         BTreeMap::new()
+    };
+
+    let cuts = if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2 {
+        discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs)
+    } else {
+        Vec::new()
     };
 
     Ok(Smt2SolveResult {
@@ -987,6 +1091,8 @@ pub fn solve_smt2(
         fraig_const_merges: res.const_merges,
         fraig_sat_checks: res.sat_checks,
         aig_nodes,
+        dead_defs_sliced,
+        cuts,
         reason: if res.status == SolveStatus::Unknown {
             Some("timeout".to_string())
         } else {
@@ -995,7 +1101,231 @@ pub fn solve_smt2(
     })
 }
 
-fn unsupported_result(t0: Instant, ctx: &Smt2Ctx<'_>, reason: String) -> Smt2SolveResult {
+struct NamedDef {
+    name: String,
+    def_order: usize,
+    width: usize,
+    val: TermVal,
+}
+
+/// Iterative backward AST reachability from all `(assert ...)` expressions to find
+/// the conservative set of live `define-fun` names before bit-blasting.
+fn compute_live_defs<'a>(commands: &'a [Sexp<'a>]) -> HashSet<&'a str> {
+    let mut def_bodies: HashMap<&'a str, Vec<&'a Sexp<'a>>> = HashMap::new();
+    let mut worklist: Vec<&'a str> = Vec::new();
+
+    for cmd in commands {
+        let Some(items) = cmd.as_list() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(Sexp::sym) else {
+            continue;
+        };
+        match head {
+            "define-fun" if items.len() == 5 => {
+                if let Some(name) = items[1].sym() {
+                    def_bodies.entry(name).or_default().push(&items[4]);
+                }
+            }
+            "assert" if items.len() == 2 => {
+                collect_symbols_iter(&items[1], &mut worklist);
+            }
+            _ => {}
+        }
+    }
+
+    let mut live: HashSet<&'a str> = HashSet::with_capacity(def_bodies.len().min(worklist.len() * 4));
+    while let Some(sym) = worklist.pop() {
+        if let Some(bodies) = def_bodies.get(sym) {
+            if live.insert(sym) {
+                for &body in bodies {
+                    collect_symbols_iter(body, &mut worklist);
+                }
+            }
+        }
+    }
+    live
+}
+
+fn collect_symbols_iter<'a>(root: &'a Sexp<'a>, out: &mut Vec<&'a str>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Sexp::Atom(s) | Sexp::Quoted(s) => out.push(*s),
+            Sexp::List(children) => {
+                for c in children {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+}
+
+/// Extract direct top-level `(distinct a b)` / `(not (= a b))` symbol pairs from assertions
+/// so we don't emit the monolithic final goal itself as a redundant self-cut.
+fn collect_top_distinct_pairs<'a>(commands: &'a [Sexp<'a>]) -> HashSet<(&'a str, &'a str)> {
+    let mut pairs = HashSet::new();
+    for cmd in commands {
+        let Some(items) = cmd.as_list() else {
+            continue;
+        };
+        if items.first().and_then(Sexp::sym) != Some("assert") || items.len() != 2 {
+            continue;
+        }
+        let Some(body) = items[1].as_list() else {
+            continue;
+        };
+        match body.first().and_then(Sexp::sym) {
+            Some("distinct") if body.len() == 3 => {
+                if let (Some(a), Some(b)) = (body[1].sym(), body[2].sym()) {
+                    pairs.insert((a, b));
+                    pairs.insert((b, a));
+                }
+            }
+            Some("not") if body.len() == 2 => {
+                if let Some(inner) = body[1].as_list() {
+                    if inner.first().and_then(Sexp::sym) == Some("=") && inner.len() == 3 {
+                        if let (Some(a), Some(b)) = (inner[1].sym(), inner[2].sym()) {
+                            pairs.insert((a, b));
+                            pairs.insert((b, a));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// Discover bottom-up untrusted structural/simulation cut lemmas `(= lhs rhs)` across live
+/// named SSA `define-fun`s using a single 256-pattern x86-edge simulation pass.
+fn discover_cut_lemmas(
+    circuit: &crate::aig::Circuit,
+    named_defs: &[NamedDef],
+    top_goal_pairs: &HashSet<(&str, &str)>,
+) -> Vec<CutLemma> {
+    let mut seeds: Vec<Signal> = Vec::new();
+    for d in named_defs {
+        match &d.val {
+            TermVal::Bool(s) => seeds.push(*s),
+            TermVal::Bv(bv) => seeds.extend_from_slice(&bv.bits),
+        }
+    }
+    let order = circuit.reachable_topo(&seeds);
+    let sim = simulate_circuit_256(circuit, &order);
+
+    // Group definitions by (width, 128-bit fingerprint) and verify exact bit-by-bit 256-pattern match!
+    let mut buckets: HashMap<(usize, u64, u64), Vec<usize>> = HashMap::with_capacity(named_defs.len());
+    for (idx, d) in named_defs.iter().enumerate() {
+        let (h1, h2) = hash_term_sim(&d.val, &sim);
+        buckets.entry((d.width, h1, h2)).or_default().push(idx);
+    }
+
+    let mut raw_cuts: Vec<(usize, CutLemma)> = Vec::new();
+    for group in buckets.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        // Partition bucket into exact bit-for-bit 256-pattern equivalence sub-classes.
+        let mut classes: Vec<Vec<usize>> = Vec::new();
+        for idx in group {
+            let mut placed = false;
+            for cls in &mut classes {
+                if terms_match_sim(&named_defs[cls[0]].val, &named_defs[idx].val, &sim) {
+                    cls.push(idx);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                classes.push(vec![idx]);
+            }
+        }
+        for mut cls in classes {
+            if cls.len() < 2 {
+                continue;
+            }
+            cls.sort_by_key(|&i| named_defs[i].def_order);
+            let rep = &named_defs[cls[0]];
+            for &other_idx in &cls[1..] {
+                let other = &named_defs[other_idx];
+                if top_goal_pairs.contains(&(rep.name.as_str(), other.name.as_str())) {
+                    continue;
+                }
+                let structural_match = terms_structurally_equal(&rep.val, &other.val);
+                let order_key = rep.def_order.max(other.def_order);
+                raw_cuts.push((
+                    order_key,
+                    CutLemma {
+                        lhs: rep.name.clone(),
+                        rhs: other.name.clone(),
+                        width: rep.width,
+                        structural_match,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Order strictly bottom-up in SSA definition order so an independent solver can verify
+    // each cut assuming all earlier cuts!
+    raw_cuts.sort_by_key(|(ord, _)| *ord);
+    const MAX_CUTS: usize = 256;
+    raw_cuts.truncate(MAX_CUTS);
+    raw_cuts.into_iter().map(|(_, c)| c).collect()
+}
+
+fn hash_term_sim(val: &TermVal, sim: &[[u64; 4]]) -> (u64, u64) {
+    let mut h1: u64 = 0x517C_C1B7_2722_0A95;
+    let mut h2: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut mix = |w: [u64; 4]| {
+        for x in w {
+            h1 = (h1 ^ x).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h1 ^= h1 >> 31;
+            h2 = h2.rotate_left(13).wrapping_add(x ^ 0x94D0_49BB_1331_11EB);
+        }
+    };
+    match val {
+        TermVal::Bool(s) => mix(eval_sig_sim(sim, *s)),
+        TermVal::Bv(bv) => {
+            for &s in &bv.bits {
+                mix(eval_sig_sim(sim, s));
+            }
+        }
+    }
+    (h1, h2)
+}
+
+fn terms_match_sim(a: &TermVal, b: &TermVal, sim: &[[u64; 4]]) -> bool {
+    match (a, b) {
+        (TermVal::Bool(sa), TermVal::Bool(sb)) => eval_sig_sim(sim, *sa) == eval_sig_sim(sim, *sb),
+        (TermVal::Bv(ba), TermVal::Bv(bb)) => {
+            ba.bits.len() == bb.bits.len()
+                && ba
+                    .bits
+                    .iter()
+                    .zip(&bb.bits)
+                    .all(|(&sa, &sb)| eval_sig_sim(sim, sa) == eval_sig_sim(sim, sb))
+        }
+        _ => false,
+    }
+}
+
+fn terms_structurally_equal(a: &TermVal, b: &TermVal) -> bool {
+    match (a, b) {
+        (TermVal::Bool(sa), TermVal::Bool(sb)) => sa == sb,
+        (TermVal::Bv(ba), TermVal::Bv(bb)) => ba.bits == bb.bits,
+        _ => false,
+    }
+}
+
+fn unsupported_result(
+    t0: Instant,
+    ctx: &Smt2Ctx<'_>,
+    dead_defs_sliced: usize,
+    reason: String,
+) -> Smt2SolveResult {
     Smt2SolveResult {
         status: SolveStatus::Unknown,
         elapsed_us: t0.elapsed().as_micros(),
@@ -1004,6 +1334,8 @@ fn unsupported_result(t0: Instant, ctx: &Smt2Ctx<'_>, reason: String) -> Smt2Sol
         fraig_const_merges: 0,
         fraig_sat_checks: 0,
         aig_nodes: ctx.solver.circuit.num_nodes(),
+        dead_defs_sliced,
+        cuts: Vec::new(),
         reason: Some(reason),
     }
 }

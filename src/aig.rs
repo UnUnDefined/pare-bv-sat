@@ -566,6 +566,18 @@ pub fn fraig_sweep_and_solve(
 
     // Small circuit fast path: skip FRAIG overhead and solve directly.
     if !enable_fraig || order.len() < 96 {
+        if order.len() >= 96 {
+            let sim = simulate_circuit_256(orig, &order);
+            if let Some(input_model) = fast_sim_extract_model(orig, &order, roots, &sim) {
+                return FraigSolveResult {
+                    status: SolveStatus::Sat,
+                    merges: 0,
+                    const_merges: 0,
+                    sat_checks: 0,
+                    input_model,
+                };
+            }
+        }
         let mut sat = SatSolver::new();
         let mut lowerer = TseitinLowerer::new(&mut sat);
         for &r in roots {
@@ -592,94 +604,18 @@ pub fn fraig_sweep_and_solve(
 
     // --- Stage 1: 256-bit parallel simulation (word 0 includes x86-64 edge patterns!) ---
     let n_orig = orig.num_nodes();
-    let mut sim: Vec<[u64; SIM_WORDS]> = vec![[0u64; SIM_WORDS]; n_orig];
-    let mut rng_state: u64 = 0x243F_6A88_85A3_08D3;
-    let mut next_u64 = || {
-        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-
-    #[inline]
-    fn eval_sig_sim(sim: &[[u64; SIM_WORDS]], s: Signal) -> [u64; SIM_WORDS] {
-        let base = sim[s.node()];
-        if s.is_inv() {
-            [!base[0], !base[1], !base[2], !base[3]]
-        } else {
-            base
-        }
-    }
-
-    for &node in &order {
-        sim[node] = match orig.gate(node) {
-            Gate::ConstFalse => [0u64; SIM_WORDS],
-            Gate::Input(id) => {
-                // Low 8 bits of word 0 hold x86-64 edge patterns (all-0, all-1, alternating
-                // bits, byte-MSB 0x80, low-nibble 0x0F, byte-LSB 0x01, 0x55, 0xAA).
-                let mut w0 = next_u64() & !0xFFu64;
-                let bit_in_byte = (id & 7) as u32;
-                let p1 = 1u64 << 1; // all-1
-                let p2 = u64::from(bit_in_byte == 7) << 2; // 0x80 per byte (PSHUFB/VPBLENDVB MSB)
-                let p3 = u64::from(bit_in_byte != 7) << 3; // 0x7F per byte
-                let p4 = u64::from((bit_in_byte & 1) == 0) << 4; // 0x55
-                let p5 = u64::from((bit_in_byte & 1) == 1) << 5; // 0xAA
-                let p6 = u64::from(bit_in_byte < 4) << 6; // 0x0F (low nibble)
-                let p7 = u64::from(bit_in_byte == 0) << 7; // 0x01
-                w0 |= p1 | p2 | p3 | p4 | p5 | p6 | p7;
-                [w0, next_u64(), next_u64(), next_u64()]
-            }
-            Gate::And(a, b) => {
-                let va = eval_sig_sim(&sim, a);
-                let vb = eval_sig_sim(&sim, b);
-                [va[0] & vb[0], va[1] & vb[1], va[2] & vb[2], va[3] & vb[3]]
-            }
-            Gate::Xor(a, b) => {
-                let va = eval_sig_sim(&sim, a);
-                let vb = eval_sig_sim(&sim, b);
-                [va[0] ^ vb[0], va[1] ^ vb[1], va[2] ^ vb[2], va[3] ^ vb[3]]
-            }
-            Gate::Ite(c, t, e) => {
-                let vc = eval_sig_sim(&sim, c);
-                let vt = eval_sig_sim(&sim, t);
-                let ve = eval_sig_sim(&sim, e);
-                [
-                    (vc[0] & vt[0]) | (!vc[0] & ve[0]),
-                    (vc[1] & vt[1]) | (!vc[1] & ve[1]),
-                    (vc[2] & vt[2]) | (!vc[2] & ve[2]),
-                    (vc[3] & vt[3]) | (!vc[3] & ve[3]),
-                ]
-            }
-        };
-    }
+    let sim = simulate_circuit_256(orig, &order);
 
     // Fast-SAT early exit: if ANY of the 256 simulated patterns satisfies ALL roots,
     // we already have an exact, verified SAT model in microseconds!
-    let mut all_roots_sat = [!0u64; SIM_WORDS];
-    for &r in roots {
-        let vr = eval_sig_sim(&sim, r);
-        for w in 0..SIM_WORDS {
-            all_roots_sat[w] &= vr[w];
-        }
-    }
-    for w in 0..SIM_WORDS {
-        if all_roots_sat[w] != 0 {
-            let bit = all_roots_sat[w].trailing_zeros();
-            let mut input_model = vec![false; num_inputs];
-            for &node in &order {
-                if let Gate::Input(id) = orig.gate(node) {
-                    input_model[id as usize] = ((sim[node][w] >> bit) & 1) != 0;
-                }
-            }
-            return FraigSolveResult {
-                status: SolveStatus::Sat,
-                merges: 0,
-                const_merges: 0,
-                sat_checks: 0,
-                input_model,
-            };
-        }
+    if let Some(input_model) = fast_sim_extract_model(orig, &order, roots, &sim) {
+        return FraigSolveResult {
+            status: SolveStatus::Sat,
+            merges: 0,
+            const_merges: 0,
+            sat_checks: 0,
+            input_model,
+        };
     }
 
     // Count bucket sizes so we only attempt SAT sweeping on signatures that actually collide
@@ -713,16 +649,20 @@ pub fn fraig_sweep_and_solve(
     let mut merges = 0usize;
     let mut const_merges = 0usize;
     let mut sat_checks = 0usize;
-    let fraig_conflict_limit: u64 = 48;
-    // Cap total sweeping time to <= 40% of remaining budget (or 4s if no deadline) so sweeping
-    // never starves the final solve!
-    let sweep_deadline = match deadline {
-        Some(dl) => {
-            let now = Instant::now();
-            let rem = dl.saturating_duration_since(now);
-            Some(now + rem.mul_f32(0.45))
+    let fraig_conflict_limit: u64 = if order.len() < 400 { 24 } else { 48 };
+    const MAX_FRAIG_SAT_CHECKS: usize = 2_500;
+    // Cap total sweeping time to <= min(20% of remaining budget, 350 ms) so small hard
+    // arithmetic queries hand off promptly to CDCL without burning budget on futile merges!
+    let sweep_deadline = {
+        let now = Instant::now();
+        let max_sweep = std::time::Duration::from_millis(350);
+        match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(now);
+                Some(now + rem.mul_f32(0.20).min(max_sweep))
+            }
+            None => Some(now + max_sweep),
         }
-        None => None,
     };
     let mut sweep_aborted = false;
 
@@ -766,8 +706,10 @@ pub fn fraig_sweep_and_solve(
         }
 
         if !sweep_aborted {
-            if let Some(sdl) = sweep_deadline {
-                if (pos & 63) == 0 && Instant::now() >= sdl {
+            if sat_checks >= MAX_FRAIG_SAT_CHECKS {
+                sweep_aborted = true;
+            } else if let Some(sdl) = sweep_deadline {
+                if (pos & 31) == 0 && Instant::now() >= sdl {
                     sweep_aborted = true;
                 }
             }
@@ -971,6 +913,19 @@ pub fn coi_partition_and_solve(
     deadline: Option<Instant>,
     enable_fraig: bool,
 ) -> FraigSolveResult {
+    coi_partition_and_solve_mt(orig, roots, deadline, enable_fraig, 0)
+}
+
+/// Same as `coi_partition_and_solve`, with explicit thread cap (`max_threads == 0` = auto up to 8;
+/// `max_threads == 1` = sequential COI lane decomposition on the calling thread with zero spawns,
+/// ideal when called from an outer multi-worker pool such as `UnUnDefined/pare`).
+pub fn coi_partition_and_solve_mt(
+    orig: &Circuit,
+    roots: &[Signal],
+    deadline: Option<Instant>,
+    enable_fraig: bool,
+    max_threads_opt: usize,
+) -> FraigSolveResult {
     // 1. Flatten top-level conjunctions.
     let mut conjuncts: Vec<Signal> = Vec::new();
     let mut stack: Vec<Signal> = roots.iter().rev().copied().collect();
@@ -1058,6 +1013,15 @@ pub fn coi_partition_and_solve(
         };
     }
 
+    // Guard against heavy shared preconditions: if preconditions make up >20% of the full DAG,
+    // duplicating & re-sweeping them across K sub-problems can cost more than solving once!
+    if !preconditions.is_empty() {
+        let pre_nodes = orig.reachable_topo(&preconditions).len();
+        if pre_nodes * 5 > full_order.len() {
+            return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+        }
+    }
+
     // 4. Compute disjoint connected components of `diff_bits` by shared `Gate::Input` support!
     let n_bits = diff_bits.len();
     let mut parent: Vec<usize> = (0..n_bits).collect();
@@ -1121,61 +1085,86 @@ pub fn coi_partition_and_solve(
         return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
     }
 
-    // Build per-lane sub-miter roots `(preconditions /\ or(lane_bits))`!
-    // Note: since `Circuit` is immutable here, we pass `preconditions` + `lane_bits` directly
-    // via a tiny helper `fraig_sweep_with_disjunction` so zero circuit mutation is needed!
     let mut components: Vec<Vec<Signal>> = comp_map.into_values().collect();
     components.sort_by_key(Vec::len); // smallest lanes first!
 
-    let max_threads = std::thread::available_parallelism()
+    let auto_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(components.len())
         .min(8);
+    let max_threads = if max_threads_opt == 0 {
+        auto_threads
+    } else {
+        max_threads_opt
+    }
+    .min(components.len())
+    .max(1);
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let stop_flag = AtomicBool::new(false);
-    let next_idx = AtomicUsize::new(0);
 
-    let results: Vec<FraigSolveResult> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(max_threads);
-        for _ in 0..max_threads {
-            let stop_ref = &stop_flag;
-            let idx_ref = &next_idx;
-            let comps_ref = &components;
-            let pre_ref = &preconditions;
-            handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    if stop_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= comps_ref.len() {
-                        break;
-                    }
-                    let r = fraig_sweep_with_disjunction(
-                        orig,
-                        pre_ref,
-                        &comps_ref[i],
-                        deadline,
-                        enable_fraig,
-                        stop_ref,
-                    );
-                    if r.status != SolveStatus::Unsat {
-                        stop_ref.store(true, Ordering::Relaxed);
-                    }
-                    local.push(r);
-                }
-                local
-            }));
+    // Zero-spawn sequential path when `max_threads == 1` (avoids thread oversubscription
+    // inside multi-worker caller pools like `UnUnDefined/pare`, while keeping full COI speedup!).
+    let results: Vec<FraigSolveResult> = if max_threads == 1 {
+        let mut local = Vec::with_capacity(components.len());
+        for comp in &components {
+            let r = fraig_sweep_with_disjunction(
+                orig,
+                &preconditions,
+                comp,
+                deadline,
+                enable_fraig,
+                &stop_flag,
+            );
+            let done = r.status != SolveStatus::Unsat;
+            local.push(r);
+            if done {
+                break;
+            }
         }
-        let mut all = Vec::with_capacity(components.len());
-        for h in handles {
-            all.extend(h.join().expect("COI lane worker panicked"));
-        }
-        all
-    });
+        local
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(max_threads);
+            for _ in 0..max_threads {
+                let stop_ref = &stop_flag;
+                let idx_ref = &next_idx;
+                let comps_ref = &components;
+                let pre_ref = &preconditions;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if stop_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= comps_ref.len() {
+                            break;
+                        }
+                        let r = fraig_sweep_with_disjunction(
+                            orig,
+                            pre_ref,
+                            &comps_ref[i],
+                            deadline,
+                            enable_fraig,
+                            stop_ref,
+                        );
+                        if r.status != SolveStatus::Unsat {
+                            stop_ref.store(true, Ordering::Relaxed);
+                        }
+                        local.push(r);
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(components.len());
+            for h in handles {
+                all.extend(h.join().expect("COI lane worker panicked"));
+            }
+            all
+        })
+    };
 
     let mut total_merges = 0usize;
     let mut total_const = 0usize;
@@ -1229,10 +1218,21 @@ fn flatten_or_tree(circuit: &Circuit, root: Signal) -> Vec<Signal> {
     out
 }
 
-/// Run 256-pattern x86-edge simulation on `roots` and return an instant input model if SAT.
-fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Option<Vec<bool>> {
+/// Evaluate a signal's 256-bit simulation signature from the node simulation table.
+#[inline]
+pub fn eval_sig_sim(sim: &[[u64; 4]], s: Signal) -> [u64; 4] {
+    let base = sim[s.node()];
+    if s.is_inv() {
+        [!base[0], !base[1], !base[2], !base[3]]
+    } else {
+        base
+    }
+}
+
+/// Run 256-pattern parallel simulation (8 x86-64 boundary byte patterns + 248 random patterns)
+/// over all nodes in topological order `order`.
+pub fn simulate_circuit_256(orig: &Circuit, order: &[usize]) -> Vec<[u64; 4]> {
     let n_orig = orig.num_nodes();
-    let num_inputs = orig.num_inputs() as usize;
     let mut sim: Vec<[u64; SIM_WORDS]> = vec![[0u64; SIM_WORDS]; n_orig];
     let mut rng_state: u64 = 0x243F_6A88_85A3_08D3;
     let mut next_u64 = || {
@@ -1242,18 +1242,12 @@ fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Opti
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let eval_s = |sim: &[[u64; SIM_WORDS]], s: Signal| -> [u64; SIM_WORDS] {
-        let base = sim[s.node()];
-        if s.is_inv() {
-            [!base[0], !base[1], !base[2], !base[3]]
-        } else {
-            base
-        }
-    };
     for &node in order {
         sim[node] = match orig.gate(node) {
             Gate::ConstFalse => [0u64; SIM_WORDS],
             Gate::Input(id) => {
+                // Low 8 bits of word 0 hold x86-64 edge patterns:
+                // 0x00, 0xFF, 0x80, 0x7F, 0x55, 0xAA, 0x0F, 0x01 per byte.
                 let mut w0 = next_u64() & !0xFFu64;
                 let bit_in_byte = (id & 7) as u32;
                 w0 |= (1u64 << 1)
@@ -1266,19 +1260,19 @@ fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Opti
                 [w0, next_u64(), next_u64(), next_u64()]
             }
             Gate::And(a, b) => {
-                let va = eval_s(&sim, a);
-                let vb = eval_s(&sim, b);
+                let va = eval_sig_sim(&sim, a);
+                let vb = eval_sig_sim(&sim, b);
                 [va[0] & vb[0], va[1] & vb[1], va[2] & vb[2], va[3] & vb[3]]
             }
             Gate::Xor(a, b) => {
-                let va = eval_s(&sim, a);
-                let vb = eval_s(&sim, b);
+                let va = eval_sig_sim(&sim, a);
+                let vb = eval_sig_sim(&sim, b);
                 [va[0] ^ vb[0], va[1] ^ vb[1], va[2] ^ vb[2], va[3] ^ vb[3]]
             }
             Gate::Ite(c, t, e) => {
-                let vc = eval_s(&sim, c);
-                let vt = eval_s(&sim, t);
-                let ve = eval_s(&sim, e);
+                let vc = eval_sig_sim(&sim, c);
+                let vt = eval_sig_sim(&sim, t);
+                let ve = eval_sig_sim(&sim, e);
                 [
                     (vc[0] & vt[0]) | (!vc[0] & ve[0]),
                     (vc[1] & vt[1]) | (!vc[1] & ve[1]),
@@ -1288,9 +1282,20 @@ fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Opti
             }
         };
     }
+    sim
+}
+
+/// Check if any of the 256 simulated patterns satisfies ALL `roots`, returning an exact input model.
+fn fast_sim_extract_model(
+    orig: &Circuit,
+    order: &[usize],
+    roots: &[Signal],
+    sim: &[[u64; 4]],
+) -> Option<Vec<bool>> {
+    let num_inputs = orig.num_inputs() as usize;
     let mut all_sat = [!0u64; SIM_WORDS];
     for &r in roots {
-        let vr = eval_s(&sim, r);
+        let vr = eval_sig_sim(sim, r);
         for w in 0..SIM_WORDS {
             all_sat[w] &= vr[w];
         }
@@ -1308,6 +1313,12 @@ fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Opti
         }
     }
     None
+}
+
+/// Run 256-pattern x86-edge simulation on `roots` and return an instant input model if SAT.
+fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Option<Vec<bool>> {
+    let sim = simulate_circuit_256(orig, order);
+    fast_sim_extract_model(orig, order, roots, &sim)
 }
 
 /// Solve `preconditions /\ (or disjuncts)` cleanly on a single thread by extracting ONLY

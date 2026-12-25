@@ -526,6 +526,15 @@ fn model_to_json(m: &BTreeMap<String, u64>) -> Json {
 // JSON Command Dispatcher
 // ---------------------------------------------------------------------------
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DEFAULT_MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Set the process-wide default COI thread cap (`0` = auto up to 8, `1` = sequential).
+pub fn set_default_threads(threads: usize) {
+    DEFAULT_MAX_THREADS.store(threads, Ordering::Relaxed);
+}
+
 pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
     match handle_request_inner(input, bitwuzla) {
         Ok(val) => val.to_json_string(),
@@ -549,6 +558,10 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
+            m.insert(
+                "default_threads".to_string(),
+                Json::Int(DEFAULT_MAX_THREADS.load(Ordering::Relaxed) as i128),
+            );
             Ok(Json::Object(m))
         }
         "classify" => {
@@ -867,8 +880,26 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .unwrap_or(true);
             let enable_fraig = obj.get("fraig").map(|v| v.as_bool()).transpose()?.unwrap_or(true);
+            let emit_cuts = obj
+                .get("emit_cuts")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let max_threads = obj
+                .get("max_threads")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .map(|n| n as usize)
+                .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
 
-            let res = crate::smt2_parser::solve_smt2(smt2, timeout_ms, produce_model, enable_fraig)?;
+            let res = crate::smt2_parser::solve_smt2_full(
+                smt2,
+                timeout_ms,
+                produce_model,
+                enable_fraig,
+                emit_cuts,
+                max_threads,
+            )?;
             let status_str = match res.status {
                 crate::sat::SolveStatus::Unsat => "unsat",
                 crate::sat::SolveStatus::Sat => "sat",
@@ -879,6 +910,10 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("status".to_string(), Json::Str(status_str.to_string()));
             m.insert("elapsed_ms".to_string(), Json::Float(res.elapsed_us as f64 / 1000.0));
             m.insert("aig_nodes".to_string(), Json::Int(res.aig_nodes as i128));
+            m.insert(
+                "dead_defs_sliced".to_string(),
+                Json::Int(res.dead_defs_sliced as i128),
+            );
             m.insert("fraig_merges".to_string(), Json::Int(res.fraig_merges as i128));
             m.insert(
                 "fraig_const_merges".to_string(),
@@ -887,6 +922,24 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("fraig_sat_checks".to_string(), Json::Int(res.fraig_sat_checks as i128));
             if let Some(reason) = res.reason {
                 m.insert("reason".to_string(), Json::Str(reason));
+            }
+            if emit_cuts {
+                let cuts_json: Vec<Json> = res
+                    .cuts
+                    .into_iter()
+                    .map(|c| {
+                        let mut cm = BTreeMap::new();
+                        cm.insert("lhs".to_string(), Json::Str(c.lhs));
+                        cm.insert("rhs".to_string(), Json::Str(c.rhs));
+                        cm.insert("width".to_string(), Json::Int(c.width as i128));
+                        cm.insert(
+                            "structural_match".to_string(),
+                            Json::Bool(c.structural_match),
+                        );
+                        Json::Object(cm)
+                    })
+                    .collect();
+                m.insert("cuts".to_string(), Json::Array(cuts_json));
             }
             if produce_model && res.status == crate::sat::SolveStatus::Sat {
                 let mut model_map = BTreeMap::new();
