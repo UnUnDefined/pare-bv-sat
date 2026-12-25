@@ -1023,13 +1023,13 @@ impl SatSolver {
         let start_conflicts = self.stats.conflicts;
         let mut restart_idx = 0u64;
         let mut conflicts_since_restart = 0u64;
-        let mut stable_restart_limit = luby(restart_idx) * 256;
+        let mut stable_restart_limit = luby(restart_idx) * 128;
         let mut focused_mode = true;
-        let mut mode_switch_at = start_conflicts + 1_500;
-        let mut mode_span = 1_500u64;
-        let mut next_rephase = start_conflicts + 1_000;
-        let mut rephase_span = 1_000u64;
-        let mut next_probe = start_conflicts + 1_000;
+        let mut mode_switch_at = start_conflicts + 2_000;
+        let mut mode_span = 2_000u64;
+        let mut next_rephase = start_conflicts + 2_500;
+        let mut rephase_span = 2_500u64;
+        let mut next_probe = start_conflicts + 4_000;
         self.best_trail_len = self.trail.len();
 
         loop {
@@ -1045,8 +1045,8 @@ impl SatSolver {
                     return SolveStatus::Unsat;
                 }
 
-                // Snapshot target phases whenever we reach a new longest conflict-free trail!
-                if self.trail.len() > self.best_trail_len {
+                // Snapshot target phases whenever the trail sets a clear new record!
+                if self.trail.len() > self.best_trail_len + 16 {
                     self.best_trail_len = self.trail.len();
                     for &lit in &self.trail {
                         self.best_phase[lit.var()] = !lit.is_neg();
@@ -1057,15 +1057,13 @@ impl SatSolver {
                 let learnt = self.learnt_buf.clone();
                 self.stats.learnt_clauses += 1;
 
-                // Update Glucose fast/slow LBD EMAs.
+                // Update Glucose/CaDiCaL fast & slow LBD EMAs with exact 1/n warmup!
                 let lbd_f = lbd as f64;
-                if self.lbd_slow_ema == 0.0 {
-                    self.lbd_fast_ema = lbd_f;
-                    self.lbd_slow_ema = lbd_f;
-                } else {
-                    self.lbd_fast_ema += (lbd_f - self.lbd_fast_ema) * (1.0 / 32.0);
-                    self.lbd_slow_ema += (lbd_f - self.lbd_slow_ema) * (1.0 / 100_000.0);
-                }
+                let n = self.stats.conflicts as f64;
+                let fast_alpha = (1.0 / n).max(1.0 / 32.0);
+                let slow_alpha = (1.0 / n).max(1.0 / 100_000.0);
+                self.lbd_fast_ema += (lbd_f - self.lbd_fast_ema) * fast_alpha;
+                self.lbd_slow_ema += (lbd_f - self.lbd_slow_ema) * slow_alpha;
 
                 if let Some(ref mut p) = self.proof {
                     p.steps.push(ProofStep::Add(learnt.clone()));
@@ -1122,7 +1120,7 @@ impl SatSolver {
                 }
 
                 let should_restart = if focused_mode {
-                    conflicts_since_restart >= 50 && self.lbd_fast_ema * 0.80 > self.lbd_slow_ema
+                    conflicts_since_restart >= 25 && self.lbd_fast_ema * 0.85 > self.lbd_slow_ema
                 } else {
                     conflicts_since_restart >= stable_restart_limit
                 };
@@ -1131,24 +1129,24 @@ impl SatSolver {
                     conflicts_since_restart = 0;
                     if !focused_mode {
                         restart_idx += 1;
-                        stable_restart_limit = luby(restart_idx) * 256;
+                        stable_restart_limit = luby(restart_idx) * 128;
                     }
                     self.cancel_until(0);
 
                     // Periodic target-phase rephasing at level 0.
                     if self.stats.conflicts >= next_rephase {
                         self.rephase();
-                        rephase_span = (rephase_span + 500).min(12_000);
+                        rephase_span = (rephase_span + 1_000).min(16_000);
                         next_rephase = self.stats.conflicts + rephase_span;
                     }
 
-                    // Periodic DRAT-sound failed-literal probing at level 0 (only when no assumptions).
+                    // Periodic DRAT-sound failed-literal probing at level 0 (only on hard >4k-conflict proofs).
                     if assumptions.is_empty()
                         && self.num_vars >= 128
                         && self.stats.conflicts >= next_probe
                     {
-                        next_probe = self.stats.conflicts + 12_000;
-                        if !self.probe_failed_literals(64) {
+                        next_probe = self.stats.conflicts + 16_000;
+                        if !self.probe_failed_literals(48) {
                             return SolveStatus::Unsat;
                         }
                     }

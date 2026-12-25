@@ -48,8 +48,8 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 | Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Notes |
 |---|---:|---:|---:|---|
 | `session_batch` (2,048 queries on 1 shared DAG) | — | — | **1,134.52 ms** | **554 µs / query** |
-| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **212.15 ms** | **33× vs Z3 / 12× vs BZ** |
-| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **695–991 ms** | **5–8× vs Z3 / 14–20× vs BZ** |
+| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **203.16 ms** | **34× vs Z3 / 12× vs BZ** |
+| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **654.56 ms** | **8.3× vs Z3 / 21× vs BZ** |
 | Parallel Dual-UNSAT Admission (18 winning theorems) | — | — | **149.39 ms** (`pare-bv-sat` + Bitwuzla) | 18/18 dual-UNSAT |
 
 ## Quick Start
