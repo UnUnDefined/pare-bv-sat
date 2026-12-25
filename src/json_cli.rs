@@ -940,6 +940,8 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                     })
                     .collect();
                 m.insert("cuts".to_string(), Json::Array(cuts_json));
+                let plan_json: Vec<Json> = res.cut_plan.into_iter().map(Json::Str).collect();
+                m.insert("cut_plan".to_string(), Json::Array(plan_json));
             }
             if produce_model && res.status == crate::sat::SolveStatus::Sat {
                 let mut model_map = BTreeMap::new();
@@ -957,8 +959,159 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             }
             Ok(Json::Object(m))
         }
+        "session_open" => {
+            let t0 = std::time::Instant::now();
+            let base_smt2 = obj
+                .get("smt2")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("");
+            let mut sess = crate::smt2_parser::Smt2Session::new();
+            if !base_smt2.is_empty() {
+                sess.exec_smt2(base_smt2, 0, false)?;
+            }
+            let aig_nodes = sess.aig_nodes();
+            let depth = sess.depth();
+            let id = next_session_id();
+            sessions().lock().unwrap().insert(id, sess);
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("session_id".to_string(), Json::Int(id as i128));
+            m.insert("aig_nodes".to_string(), Json::Int(aig_nodes as i128));
+            m.insert("depth".to_string(), Json::Int(depth as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(t0.elapsed().as_micros() as f64 / 1000.0),
+            );
+            Ok(Json::Object(m))
+        }
+        "session_exec" => {
+            let t0 = std::time::Instant::now();
+            let sid = obj.get("session_id").ok_or("missing 'session_id'")?.as_u64()?;
+            let smt2 = obj.get("smt2").ok_or("missing 'smt2'")?.as_str()?;
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(5_000);
+            let produce_model = obj
+                .get("produce_model")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let mut guard = sessions().lock().unwrap();
+            let sess = guard
+                .get_mut(&sid)
+                .ok_or_else(|| format!("unknown session_id {sid}"))?;
+            let results = sess.exec_smt2(smt2, timeout_ms, produce_model)?;
+            let aig_nodes = sess.aig_nodes();
+            let depth = sess.depth();
+            let last_status = results.last().map(|r| status_to_str(r.status));
+            let res_json: Vec<Json> = results
+                .into_iter()
+                .map(|r| session_check_to_json(r, produce_model))
+                .collect();
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            if let Some(st) = last_status {
+                m.insert("status".to_string(), Json::Str(st.to_string()));
+            }
+            m.insert("results".to_string(), Json::Array(res_json));
+            m.insert("aig_nodes".to_string(), Json::Int(aig_nodes as i128));
+            m.insert("depth".to_string(), Json::Int(depth as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(t0.elapsed().as_micros() as f64 / 1000.0),
+            );
+            Ok(Json::Object(m))
+        }
+        "session_batch" => {
+            let t0 = std::time::Instant::now();
+            let sid = obj.get("session_id").ok_or("missing 'session_id'")?.as_u64()?;
+            let q_arr = obj.get("queries").ok_or("missing 'queries'")?.as_array()?;
+            let mut queries = Vec::with_capacity(q_arr.len());
+            for item in q_arr {
+                queries.push(item.as_str()?.to_string());
+            }
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(5_000);
+            let produce_model = obj
+                .get("produce_model")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let mut guard = sessions().lock().unwrap();
+            let sess = guard
+                .get_mut(&sid)
+                .ok_or_else(|| format!("unknown session_id {sid}"))?;
+            let results = sess.check_batch(&queries, timeout_ms, produce_model)?;
+            let aig_nodes = sess.aig_nodes();
+            let res_json: Vec<Json> = results
+                .into_iter()
+                .map(|r| session_check_to_json(r, produce_model))
+                .collect();
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("results".to_string(), Json::Array(res_json));
+            m.insert("aig_nodes".to_string(), Json::Int(aig_nodes as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(t0.elapsed().as_micros() as f64 / 1000.0),
+            );
+            Ok(Json::Object(m))
+        }
+        "session_close" => {
+            let sid = obj.get("session_id").ok_or("missing 'session_id'")?.as_u64()?;
+            let removed = sessions().lock().unwrap().remove(&sid).is_some();
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("closed".to_string(), Json::Bool(removed));
+            Ok(Json::Object(m))
+        }
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+fn sessions() -> &'static std::sync::Mutex<std::collections::HashMap<u64, crate::smt2_parser::Smt2Session>> {
+    static SESSIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, crate::smt2_parser::Smt2Session>>,
+    > = std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_session_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn status_to_str(status: crate::sat::SolveStatus) -> &'static str {
+    match status {
+        crate::sat::SolveStatus::Unsat => "unsat",
+        crate::sat::SolveStatus::Sat => "sat",
+        crate::sat::SolveStatus::Unknown => "unknown",
+    }
+}
+
+fn session_check_to_json(
+    r: crate::smt2_parser::SessionCheckResult,
+    produce_model: bool,
+) -> Json {
+    let mut m = BTreeMap::new();
+    m.insert("status".to_string(), Json::Str(status_to_str(r.status).to_string()));
+    m.insert("elapsed_ms".to_string(), Json::Float(r.elapsed_us as f64 / 1000.0));
+    if let Some(reason) = r.reason {
+        m.insert("reason".to_string(), Json::Str(reason));
+    }
+    if produce_model && r.status == crate::sat::SolveStatus::Sat {
+        let mut model_map = BTreeMap::new();
+        for (k, v) in r.model {
+            match v {
+                crate::smt2_parser::ModelVal::Bool(b) => {
+                    model_map.insert(k, Json::Bool(b));
+                }
+                crate::smt2_parser::ModelVal::BvHex(hex) => {
+                    model_map.insert(k, Json::Str(hex));
+                }
+            }
+        }
+        m.insert("model".to_string(), Json::Object(model_map));
+    }
+    Json::Object(m)
 }
 
 fn verdict_summary_json(label: &str, v: ConsensusVerdict) -> Result<Json, String> {

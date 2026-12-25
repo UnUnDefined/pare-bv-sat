@@ -4,44 +4,52 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 
 ## Architecture
 
-- **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & inline zero-allocation binary clauses, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap, phase saving, Luby restarts, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
+- **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & inline zero-allocation binary clauses, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap, **Glucose fast/slow LBD EMA restarts alternating focused & stable modes**, **target-phase saving & periodic rephasing**, **DRAT-sound root-level failed-literal probing**, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
 - **Hash-consed AXIG + x86-64 SIMD/GF(2) Engine + Parallel COI FRAIG Sweeping (`src/aig.rs`)**:
   - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, symmetric `full_adder` canonicalization, O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
   - **O(N) 512-leaf GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing `PCLMULQDQ` / `GF2P8AFFINEQB` / CRC32 parity miters before SAT starts).
-  - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel across CPU cores.
-- **Arbitrary-width `QF_BV` engine (`src/bv.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`, and strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr` overflow to `0` / sign-fill when `shift >= width`).
-- **Zero-dependency `QF_BV` SMT-LIB2 reader (`src/smt2_parser.rs`)**: iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA `(define-fun tK () ...)` format plus `|quoted|` symbols, `let` bindings, n-ary ops, arbitrary-width `"0x..."` hex model extraction, **lazy `(set-logic QF_AUFBV)` / `QF_ABV` / `QF_UFBV` acceptance** (rejecting cleanly only if an actual `Array` sort or non-nullary UF appears), **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**, and **untrusted bottom-up cut-lemma discovery (`emit_cuts: true`)** so a second independent solver (Bitwuzla / Yices2) can prove hard miters inductively with zero TCB weakening.
-- **Exact mod-$2^w$ commutative-ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
-- **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)** with `--threads N` / per-request `max_threads` control (`1` = zero-spawn sequential COI lanes for outer multi-worker pools).
+  - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve_mt`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel (or sequentially with `--threads 1`).
+- **Exact 256-bit SMT-LIB2 Ring Normalizer + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
+  - Exact mod-$2^w$ polynomial normalization up to 256 bits (`bvadd`/`bvsub`/`bvneg`/`bvmul`/`bvshl`), collapsing `L2_bvmul` and 128/256-bit x86 `MULX`/`ADCX`/`ADOX` multi-limb carry chains via exact `concat`/`extract` carry recombination before SAT starts.
+  - Exact unsigned interval & overflow-free monomial dominance pre-pass discharging x86-64 Family-5 64-bit pointer/page-safety no-wrap guards (`base + len <= page_end`, `bvult(base + len, base)`) in sub-millisecond time while preserving all bound constraints on SAT models.
+- **Arbitrary-width `QF_BV` engine (`src/bv.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`, and strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`).
+- **Zero-dependency `QF_BV` SMT-LIB2 reader & Incremental Sessions (`src/smt2_parser.rs`)**:
+  - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models), **lazy `(set-logic QF_AUFBV)` / `QF_ABV` / `QF_UFBV` acceptance**, and **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
+  - **Pruned, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`)**: emits minimal self-contained SMT-LIB2 sub-queries (`[lemma_0, ..., reduced_goal]`) so a second independent solver (Bitwuzla / Yices2) can prove hard SIMD miters **33×–47× faster** with zero TCB weakening.
+  - **Persistent incremental `push`/`pop` & `session_batch` (`Smt2Session`)**: parses and bit-blasts a shared base DAG once and runs thousands of assumption-guarded queries (e.g. `walker compact`) reusing the AIG, Tseitin variables, and learned CDCL clauses.
+- **Exact mod-$2^w$ Loop-IR ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
+- **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)** with `--threads N` / per-request `max_threads` control.
 
 ## Benchmarks
 
-### x86-64 128/256-bit SIMD & GF(2) `QF_BV` SMT-LIB2 Miters (`solve_smt2`)
+### x86-64 128/256-bit SIMD, GF(2), Multi-Limb `MULX`/`ADCX`, & Bounds Miters (`solve_smt2`)
 
 | x86-64 Miter | Result | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
 |---|---|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | `unsat` | 3,545.50 ms | 3,105.72 ms | **34.56 ms** | **103× / 90×** |
+| `256b_ymm_8x32_sat_miter` | `unsat` | 3,545.50 ms | 3,105.72 ms | **33.26 ms** | **107× / 93×** |
 | `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **15.34 ms** | **>650× / >650×** |
 | `256b_avx2_32x8_hex_codec` | `unsat` | 77.57 ms | 4.31 ms | **2.92 ms** | **27× / 1.5×** |
-| `256b_2stage_sat_blend` | `unsat` | 412.20 ms | 1,063.96 ms | **33.66 ms** | **12× / 32×** |
+| `256b_2stage_sat_blend` | `unsat` | 412.20 ms | 1,063.96 ms | **27.62 ms** | **15× / 39×** |
 | `256b_vpshufb_hex_lut` | `unsat` | 40.63 ms | 23.38 ms | **3.36 ms** | **12× / 7.0×** |
 | `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **19.16 ms** | **>520× / >520×** |
-| `128b_pmaddwd_dot` | `unsat` | 3.23 ms | **1.21 ms** | 4.80 ms | Baugh–Wooley + COI |
-| `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **3.18 ms** | **146× / 6.8×** |
+| `128b_mulx_adcx_2limb` | `unsat` | *TO (10s)* | *TO (10s)* | **25.19 ms** | **>397× / >397×** |
+| `64b_fam5_ptr_nowrap` | `unsat` | 26.01 ms | 2.41 ms | **0.14 ms** | **186× / 17×** |
+| `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **2.13 ms** | **219× / 10×** |
 
-### Untrusted Cut-Lemma Handoff (Zero-Trust Dual-Solver Speedup for Bitwuzla)
+### Zero-Trust Dual-Solver `cut_plan` Handoff (Speeding Up Bitwuzla Itself!)
 
-| 256-bit SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Emitted Cuts | Cut-Guided Bitwuzla | Bitwuzla Speedup |
+| 256-bit SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Pruned Steps | Cut-Plan Bitwuzla (1T) | Bitwuzla Speedup |
 |---|---:|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | 3,046.31 ms | 36.67 ms | 24 | **733.67 ms** | **4.2×** |
-| `256b_2stage_sat_blend` | 1,041.68 ms | 26.43 ms | 16 | **335.92 ms** | **3.1×** |
+| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | 33.26 ms | 17 | **94.83 ms** | **33.2×** |
+| `256b_2stage_sat_blend` | 1,059.02 ms | 27.62 ms | 17 | **22.35 ms** | **47.4×** |
 
-### Pare Loop IR v2 Superopt & Fold Discovery Suites
+### Incremental Sessions (`walker compact`) & Pare Loop IR v2 Suites
 
-| Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
-|---|---:|---:|---:|---:|
-| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **183–233 ms** | **30–38× / 11–14×** |
-| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **695–778 ms** | **7–8× / 18–20×** |
+| Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Notes |
+|---|---:|---:|---:|---|
+| `session_batch` (2,048 queries on 1 shared DAG) | — | — | **1,134.52 ms** | **554 µs / query** |
+| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **212.15 ms** | **33× vs Z3 / 12× vs BZ** |
+| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **695–991 ms** | **5–8× vs Z3 / 14–20× vs BZ** |
 | Parallel Dual-UNSAT Admission (18 winning theorems) | — | — | **149.39 ms** (`pare-bv-sat` + Bitwuzla) | 18/18 dual-UNSAT |
 
 ## Quick Start
@@ -57,25 +65,34 @@ cargo test --release
 ./target/release/pare-bv-sat --serve --threads 1
 ```
 
-## Persistent NDJSON Server (`--serve`) & `solve_smt2`
+## Persistent NDJSON Server (`--serve`), `cut_plan`, & Incremental Sessions
 
 ```python
 from python.pare_bv_sat import PareBvSatClient
 
 with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
+    # 1. One-shot SMT-LIB2 with pruned symbol-substituted cut plan for Bitwuzla/Yices2
     res = client.solve_smt2(
-        smt2_text,          # flat SSA SMT-LIB2 from pare_x86_core/solver.py (QF_BV or pure QF_AUFBV)
+        smt2_text,          # flat SSA SMT-LIB2 (QF_BV or pure QF_AUFBV)
         timeout_ms=15000,   # real wall-clock deadline inside CDCL + FRAIG
         produce_model=True, # returns "0x..." hex strings for arbitrary-width BVs
         fraig=True,         # AXIG FRAIG SAT-sweeping + COI lane decomposition
-        emit_cuts=True,     # optional bottom-up untrusted cut lemmas for Bitwuzla/Yices2
+        emit_cuts=True,     # returns `cuts` + minimal self-contained `cut_plan` SMT-LIB2 scripts
         max_threads=1,      # optional per-request thread cap (0 = auto up to 8)
     )
-    # -> {"ok": true, "status": "unsat"|"sat"|"unknown", "dead_defs_sliced": ..., "cuts": [...], "model": {...}}
+
+    # 2. Persistent incremental session (parse base DAG once, run 2,048 queries in one batch!)
+    sid = client.session_open(base_smt2)
+    batch = client.session_batch(sid, ["(= s (_ bv0 32))", "(= s (_ bv1 32))"], timeout_ms=5000)
+    client.session_close(sid)
 ```
 
 ### Supported JSON Commands (`--json` / `--serve`)
 - `{"cmd": "solve_smt2", "smt2": "...", "timeout_ms": 15000, "produce_model": true, "fraig": true, "emit_cuts": false, "max_threads": 0}`
+- `{"cmd": "session_open", "smt2": "<base decls/defs/asserts>"}`
+- `{"cmd": "session_exec", "session_id": 1, "smt2": "(push 1)(assert ...)(check-sat)(pop 1)", "timeout_ms": 5000, "produce_model": false}`
+- `{"cmd": "session_batch", "session_id": 1, "queries": ["...", ...], "timeout_ms": 5000, "produce_model": false}`
+- `{"cmd": "session_close", "session_id": 1}`
 - `{"cmd": "prove_equiv", "orig": ..., "cand": ..., "guard": ..., "width": 32, "drat": false, "consensus": false, "allow_drat_fallback": false, "emit_smt2": false, "timeout_ms": 5000}`
 - `{"cmd": "superoptimize", "expr": ..., "roles": ["dst", "src", "k"], "cegis_rounds": 4, "drat": false, "consensus": false}`
 - `{"cmd": "discover_fold", "step": ..., "drat": false}`

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::aig::{Gate, Signal, coi_partition_and_solve_mt, eval_sig_sim, simulate_circuit_256};
 use crate::bv::{Bv, BvSolver, bits_to_hex_string};
-use crate::sat::SolveStatus;
+use crate::sat::{Lit, SolveStatus};
+use crate::smt2_ring::{BvMeta, RingPoly, RingTable, U256, UInterval};
 
 #[derive(Debug, Clone)]
 pub enum ModelVal {
@@ -45,6 +46,10 @@ pub struct Smt2SolveResult {
     pub aig_nodes: usize,
     pub dead_defs_sliced: usize,
     pub cuts: Vec<CutLemma>,
+    /// Self-contained minimal SMT-LIB2 sub-queries (`[lemma_0, ..., reduced_goal]`) using
+    /// bottom-up symbol substitution so a second solver (Bitwuzla/Yices2) can verify all
+    /// sub-lemmas independently (even in parallel) with zero trust in `pare-bv-sat`.
+    pub cut_plan: Vec<String>,
     pub reason: Option<String>,
 }
 
@@ -74,6 +79,14 @@ impl TermVal {
 enum DeclSort {
     Bool,
     BitVec(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnsignedCmp {
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
 }
 
 // ---------------------------------------------------------------------------
@@ -264,25 +277,59 @@ impl From<String> for LowerError {
     }
 }
 
-struct MacroDef<'a> {
-    params: Vec<&'a str>,
-    body: &'a Sexp<'a>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnedSexp {
+    Atom(String),
+    Quoted(String),
+    List(Vec<OwnedSexp>),
 }
 
-struct Smt2Ctx<'a> {
+impl OwnedSexp {
+    fn from_sexp(s: &Sexp<'_>) -> Self {
+        match s {
+            Sexp::Atom(a) => OwnedSexp::Atom((*a).to_string()),
+            Sexp::Quoted(q) => OwnedSexp::Quoted((*q).to_string()),
+            Sexp::List(v) => OwnedSexp::List(v.iter().map(OwnedSexp::from_sexp).collect()),
+        }
+    }
+
+    fn to_sexp(&self) -> Sexp<'_> {
+        match self {
+            OwnedSexp::Atom(a) => Sexp::Atom(a.as_str()),
+            OwnedSexp::Quoted(q) => Sexp::Quoted(q.as_str()),
+            OwnedSexp::List(v) => Sexp::List(v.iter().map(OwnedSexp::to_sexp).collect()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MacroDef {
+    params: Vec<String>,
+    body: OwnedSexp,
+}
+
+struct Smt2Ctx {
     solver: BvSolver,
     /// Declared free variables (name -> TermVal) preserved for model extraction.
     declared: Vec<(String, TermVal)>,
     /// Global term environment (declared consts + 0-arg define-funs).
-    globals: HashMap<&'a str, TermVal>,
+    globals: HashMap<String, TermVal>,
     /// Parameterized define-fun macros.
-    macros: HashMap<&'a str, MacroDef<'a>>,
+    macros: HashMap<String, MacroDef>,
     /// Lexical `let` / macro-parameter scopes.
-    scopes: Vec<HashMap<&'a str, TermVal>>,
+    scopes: Vec<HashMap<String, TermVal>>,
     assertions: Vec<Signal>,
+    /// Exact mod-2^w commutative-ring normalizer + carry-chain tracker (width <= 256).
+    ring: RingTable,
+    bv_meta: HashMap<Vec<Signal>, BvMeta>,
+    /// Precondition-derived unsigned variable intervals (only used in one-shot `solve_smt2`).
+    var_bounds: HashMap<String, UInterval>,
+    /// Set true while lowering top-level var-vs-const precondition assertions so SAT models
+    /// always keep those constraints enforced!
+    bypass_interval_cmp: bool,
 }
 
-impl<'a> Smt2Ctx<'a> {
+impl Smt2Ctx {
     fn new() -> Self {
         Self {
             solver: BvSolver::new(64),
@@ -291,6 +338,43 @@ impl<'a> Smt2Ctx<'a> {
             macros: HashMap::new(),
             scopes: Vec::new(),
             assertions: Vec::new(),
+            ring: RingTable::new(),
+            bv_meta: HashMap::new(),
+            var_bounds: HashMap::new(),
+            bypass_interval_cmp: false,
+        }
+    }
+
+    fn get_meta(&mut self, bv: &Bv) -> BvMeta {
+        let w = bv.width();
+        if w > 256 {
+            return BvMeta::none();
+        }
+        if let Some(m) = self.bv_meta.get(&bv.bits) {
+            return m.clone();
+        }
+        if let Some(cbits) = bv.as_const_bits() {
+            if let Some(v) = U256::from_bool_bits(&cbits) {
+                return BvMeta {
+                    interval: Some(UInterval::exact(v)),
+                    poly: Some(RingPoly::constant(w, v)),
+                    slice_of: None,
+                    src_id: None,
+                };
+            }
+        }
+        let aid = self.ring.atom_for(bv);
+        BvMeta {
+            interval: Some(UInterval::full(w)),
+            poly: Some(RingPoly::atom(w, aid)),
+            slice_of: None,
+            src_id: None,
+        }
+    }
+
+    fn record_meta(&mut self, bv: &Bv, meta: BvMeta) {
+        if bv.width() <= 256 && (meta.poly.is_some() || meta.interval.is_some() || meta.slice_of.is_some()) {
+            self.bv_meta.insert(bv.bits.clone(), meta);
         }
     }
 
@@ -303,7 +387,7 @@ impl<'a> Smt2Ctx<'a> {
         self.globals.get(name).cloned()
     }
 
-    fn parse_sort(&self, sexp: &Sexp<'a>) -> Result<DeclSort, LowerError> {
+    fn parse_sort(&self, sexp: &Sexp<'_>) -> Result<DeclSort, LowerError> {
         match sexp {
             Sexp::Atom("Bool") | Sexp::Quoted("Bool") => Ok(DeclSort::Bool),
             Sexp::List(items) if items.len() == 3 && items[0].sym() == Some("_") && items[1].sym() == Some("BitVec") => {
@@ -328,7 +412,7 @@ impl<'a> Smt2Ctx<'a> {
         }
     }
 
-    fn declare_var(&mut self, name: &'a str, sort: DeclSort) {
+    fn declare_var(&mut self, name: &str, sort: DeclSort) -> Option<TermVal> {
         let val = match sort {
             DeclSort::Bool => TermVal::Bool(self.solver.circuit.new_input()),
             DeclSort::BitVec(w) => {
@@ -336,14 +420,32 @@ impl<'a> Smt2Ctx<'a> {
                 for _ in 0..w {
                     bits.push(self.solver.circuit.new_input());
                 }
-                TermVal::Bv(Bv { bits })
+                let bv = Bv { bits };
+                if w <= 256 {
+                    let iv = self
+                        .var_bounds
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| UInterval::full(w));
+                    let aid = self.ring.atom_for(&bv);
+                    self.record_meta(
+                        &bv,
+                        BvMeta {
+                            interval: Some(iv),
+                            poly: Some(RingPoly::atom(w, aid)),
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+                TermVal::Bv(bv)
             }
         };
         self.declared.push((name.to_string(), val.clone()));
-        self.globals.insert(name, val);
+        self.globals.insert(name.to_string(), val)
     }
 
-    fn lower_term(&mut self, sexp: &'a Sexp<'a>) -> Result<TermVal, LowerError> {
+    fn lower_term(&mut self, sexp: &Sexp<'_>) -> Result<TermVal, LowerError> {
         match sexp {
             Sexp::Atom("true") => Ok(TermVal::Bool(Signal::TRUE)),
             Sexp::Atom("false") => Ok(TermVal::Bool(Signal::FALSE)),
@@ -401,7 +503,7 @@ impl<'a> Smt2Ctx<'a> {
                             .ok_or_else(|| "let binding name must be symbol".to_string())?;
                         // Evaluate in outer scope per SMT-LIB2 parallel let semantics!
                         let val = self.lower_term(&pair[1])?;
-                        frame.insert(vname, val);
+                        frame.insert(vname.to_string(), val);
                     }
                     self.scopes.push(frame);
                     let res = self.lower_term(&items[2]);
@@ -434,22 +536,21 @@ impl<'a> Smt2Ctx<'a> {
                 let args = &items[1..];
 
                 // Parameterized macro call?
-                if let Some(m) = self.macros.get(head) {
-                    let params = m.params.clone();
-                    let body = m.body;
-                    if params.len() != args.len() {
+                if let Some(m) = self.macros.get(head).cloned() {
+                    if m.params.len() != args.len() {
                         return Err(LowerError::Parse(format!(
                             "macro '{head}' expects {} args, got {}",
-                            params.len(),
+                            m.params.len(),
                             args.len()
                         )));
                     }
-                    let mut frame = HashMap::with_capacity(params.len());
-                    for (p, a) in params.into_iter().zip(args.iter()) {
+                    let mut frame = HashMap::with_capacity(m.params.len());
+                    for (p, a) in m.params.into_iter().zip(args.iter()) {
                         frame.insert(p, self.lower_term(a)?);
                     }
                     self.scopes.push(frame);
-                    let res = self.lower_term(body);
+                    let body_sexp = m.body.to_sexp();
+                    let res = self.lower_term(&body_sexp);
                     self.scopes.pop();
                     return res;
                 }
@@ -463,7 +564,7 @@ impl<'a> Smt2Ctx<'a> {
         &mut self,
         op: &str,
         params: &[usize],
-        args: &'a [Sexp<'a>],
+        args: &[Sexp<'_>],
     ) -> Result<TermVal, LowerError> {
         if args.len() != 1 {
             return Err(LowerError::Parse(format!(
@@ -481,13 +582,58 @@ impl<'a> Smt2Ctx<'a> {
                         bv.width()
                     )));
                 }
-                Ok(TermVal::Bv(bv.extract(params[0], params[1])))
+                let hi = params[0];
+                let lo = params[1];
+                let out_bv = bv.extract(hi, lo);
+                if bv.width() <= 256 {
+                    let mut src_meta = self.get_meta(bv);
+                    let src_id = match src_meta.src_id {
+                        Some(id) => id,
+                        None => {
+                            let id = self.ring.register_source(
+                                bv,
+                                src_meta.poly.clone(),
+                                src_meta.interval,
+                            );
+                            src_meta.src_id = Some(id);
+                            self.record_meta(bv, src_meta.clone());
+                            id
+                        }
+                    };
+                    let out_w = hi - lo + 1;
+                    let interval = src_meta.interval.map(|iv| {
+                        let shifted = UInterval::lshr_const(iv, lo);
+                        if hi + 1 == bv.width() || shifted.hi <= U256::mask(out_w) {
+                            shifted
+                        } else {
+                            UInterval::full(out_w)
+                        }
+                    });
+                    let aid = self.ring.atom_for(&out_bv);
+                    self.record_meta(
+                        &out_bv,
+                        BvMeta {
+                            interval,
+                            poly: Some(RingPoly::atom(out_w, aid)),
+                            slice_of: Some((src_id, bv.width(), hi, lo)),
+                            src_id: None,
+                        },
+                    );
+                }
+                Ok(TermVal::Bv(out_bv))
             }
             "zero_extend" => {
                 if params.len() != 1 {
                     return Err(LowerError::Parse("zero_extend expects 1 param".to_string()));
                 }
-                Ok(TermVal::Bv(bv.zero_ext(params[0])))
+                let pad = params[0];
+                let out_bv = bv.zero_ext(pad);
+                if out_bv.width() <= 256 {
+                    let src_meta = self.get_meta(bv);
+                    let zmeta = self.ring.zext_meta(bv, &src_meta, pad);
+                    self.record_meta(&out_bv, zmeta);
+                }
+                Ok(TermVal::Bv(out_bv))
             }
             "sign_extend" => {
                 if params.len() != 1 {
@@ -519,7 +665,7 @@ impl<'a> Smt2Ctx<'a> {
         }
     }
 
-    fn lower_op(&mut self, op: &str, args: &'a [Sexp<'a>]) -> Result<TermVal, LowerError> {
+    fn lower_op(&mut self, op: &str, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
         match op {
             // --- Boolean operators ---
             "not" => {
@@ -614,7 +760,32 @@ impl<'a> Smt2Ctx<'a> {
                         if tb.width() != eb.width() {
                             return Err(LowerError::Parse("ite branch width mismatch".to_string()));
                         }
-                        Ok(TermVal::Bv(self.solver.bv_ite(c, &tb, &eb)))
+                        if c == Signal::TRUE {
+                            return Ok(TermVal::Bv(tb));
+                        }
+                        if c == Signal::FALSE {
+                            return Ok(TermVal::Bv(eb));
+                        }
+                        let res = self.solver.bv_ite(c, &tb, &eb);
+                        if res.width() <= 256 {
+                            let mt = self.get_meta(&tb);
+                            let me = self.get_meta(&eb);
+                            let interval = match (mt.interval, me.interval) {
+                                (Some(it), Some(ie)) => Some(UInterval::join(it, ie)),
+                                _ => None,
+                            };
+                            let aid = self.ring.atom_for(&res);
+                            self.record_meta(
+                                &res,
+                                BvMeta {
+                                    interval,
+                                    poly: Some(RingPoly::atom(res.width(), aid)),
+                                    slice_of: None,
+                                    src_id: None,
+                                },
+                            );
+                        }
+                        Ok(TermVal::Bv(res))
                     }
                     _ => Err(LowerError::Parse("ite branch sort mismatch".to_string())),
                 }
@@ -633,16 +804,72 @@ impl<'a> Smt2Ctx<'a> {
                     return Err(LowerError::Parse("bvneg expects 1 arg".to_string()));
                 }
                 let a = self.lower_term(&args[0])?;
-                let res = self.solver.bv_neg(a.as_bv()?);
+                let ab = a.as_bv()?;
+                let res = self.solver.bv_neg(ab);
+                if res.width() <= 256 {
+                    let ma = self.get_meta(ab);
+                    let poly = ma.poly.map(|p| p.neg());
+                    self.record_meta(
+                        &res,
+                        BvMeta {
+                            interval: Some(UInterval::full(res.width())),
+                            poly,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
                 Ok(TermVal::Bv(res))
             }
 
-            // --- Associative / Binary BV operators ---
-            "bvadd" => self.fold_bv(args, |s, a, b| s.bv_add_carry(a, b, Signal::FALSE).0),
-            "bvsub" => self.fold_bv(args, |s, a, b| s.bv_sub_borrow(a, b).0),
-            "bvmul" => self.fold_bv(args, |s, a, b| s.bv_mul(a, b)),
-            "bvand" => self.fold_bv(args, |s, a, b| s.bv_and(a, b)),
-            "bvor" => self.fold_bv(args, |s, a, b| s.bv_or(a, b)),
+            // --- Associative / Binary BV operators with Ring + Interval tracking ---
+            "bvadd" => self.fold_bv_meta(args, |s, a, b| s.bv_add_carry(a, b, Signal::FALSE).0, |ma, mb, w| {
+                let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::add(ia, ib, w),
+                    _ => (UInterval::full(w), false),
+                };
+                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                    (Some(pa), Some(pb)) => pa.add(pb, no_ovf),
+                    _ => None,
+                };
+                BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None }
+            }),
+            "bvsub" => self.fold_bv_meta(args, |s, a, b| s.bv_sub_borrow(a, b).0, |ma, mb, w| {
+                let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::sub(ia, ib, w),
+                    _ => (UInterval::full(w), false),
+                };
+                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                    (Some(pa), Some(pb)) => pa.sub(pb, no_ovf),
+                    _ => None,
+                };
+                BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None }
+            }),
+            "bvmul" => self.fold_bv_meta(args, |s, a, b| s.bv_mul(a, b), |ma, mb, w| {
+                let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::mul(ia, ib, w),
+                    _ => (UInterval::full(w), false),
+                };
+                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                    (Some(pa), Some(pb)) => pa.mul(pb, no_ovf),
+                    _ => None,
+                };
+                BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None }
+            }),
+            "bvand" => self.fold_bv_meta(args, |s, a, b| s.bv_and(a, b), |ma, mb, w| {
+                let iv = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::bitand(ia, ib),
+                    _ => UInterval::full(w),
+                };
+                BvMeta { interval: Some(iv), poly: None, slice_of: None, src_id: None }
+            }),
+            "bvor" => self.fold_bv_meta(args, |s, a, b| s.bv_or(a, b), |ma, mb, w| {
+                let iv = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::bitor(ia, ib, w),
+                    _ => UInterval::full(w),
+                };
+                BvMeta { interval: Some(iv), poly: None, slice_of: None, src_id: None }
+            }),
             "bvxor" => self.fold_bv(args, |s, a, b| s.bv_xor(a, b)),
             "bvnand" => self.bin_bv(args, |s, a, b| s.bv_and(a, b).bit_not()),
             "bvnor" => self.bin_bv(args, |s, a, b| s.bv_or(a, b).bit_not()),
@@ -652,8 +879,69 @@ impl<'a> Smt2Ctx<'a> {
             "bvsdiv" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).0),
             "bvsrem" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).1),
             // Strict SMT-LIB2 shift semantics (`shift >= width => 0 / sign-fill`)!
-            "bvshl" => self.bin_bv(args, |s, a, b| s.bv_shl_smt2(a, b)),
-            "bvlshr" => self.bin_bv(args, |s, a, b| s.bv_lshr_smt2(a, b)),
+            "bvshl" => {
+                if args.len() != 2 {
+                    return Err(LowerError::Parse("bvshl expects 2 args".to_string()));
+                }
+                let a = self.lower_term(&args[0])?;
+                let b = self.lower_term(&args[1])?;
+                let ab = a.as_bv()?;
+                let bb = b.as_bv()?;
+                if ab.width() != bb.width() {
+                    return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+                }
+                let res = self.solver.bv_shl_smt2(ab, bb);
+                if res.width() <= 256 {
+                    if let Some(sh) = bb.as_const() {
+                        let sh_usize = sh.min(res.width() as u64) as usize;
+                        let ma = self.get_meta(ab);
+                        let (iv, no_ovf) = match ma.interval {
+                            Some(ia) => UInterval::shl_const(ia, sh_usize, res.width()),
+                            None => (UInterval::full(res.width()), false),
+                        };
+                        let poly = ma.poly.map(|p| p.shl_const(sh_usize, no_ovf));
+                        self.record_meta(
+                            &res,
+                            BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None },
+                        );
+                    }
+                }
+                Ok(TermVal::Bv(res))
+            }
+            "bvlshr" => {
+                if args.len() != 2 {
+                    return Err(LowerError::Parse("bvlshr expects 2 args".to_string()));
+                }
+                let a = self.lower_term(&args[0])?;
+                let b = self.lower_term(&args[1])?;
+                let ab = a.as_bv()?;
+                let bb = b.as_bv()?;
+                if ab.width() != bb.width() {
+                    return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+                }
+                let res = self.solver.bv_lshr_smt2(ab, bb);
+                if res.width() <= 256 {
+                    if let Some(sh) = bb.as_const() {
+                        let sh_usize = sh.min(res.width() as u64) as usize;
+                        let ma = self.get_meta(ab);
+                        let iv = ma
+                            .interval
+                            .map(|ia| UInterval::lshr_const(ia, sh_usize))
+                            .unwrap_or_else(|| UInterval::full(res.width()));
+                        let aid = self.ring.atom_for(&res);
+                        self.record_meta(
+                            &res,
+                            BvMeta {
+                                interval: Some(iv),
+                                poly: Some(RingPoly::atom(res.width(), aid)),
+                                slice_of: None,
+                                src_id: None,
+                            },
+                        );
+                    }
+                }
+                Ok(TermVal::Bv(res))
+            }
             "bvashr" => self.bin_bv(args, |s, a, b| s.bv_ashr_smt2(a, b)),
 
             "bvcomp" => {
@@ -662,7 +950,7 @@ impl<'a> Smt2Ctx<'a> {
                 }
                 let a = self.lower_term(&args[0])?;
                 let b = self.lower_term(&args[1])?;
-                let eq = self.solver.bv_eq(a.as_bv()?, b.as_bv()?);
+                let eq = self.terms_eq(&a, &b)?;
                 Ok(TermVal::Bv(Bv { bits: vec![eq] }))
             }
             "concat" => {
@@ -672,16 +960,24 @@ impl<'a> Smt2Ctx<'a> {
                 let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
                 for a in &args[1..] {
                     let rhs = self.lower_term(a)?;
-                    acc = Bv::concat(&acc, rhs.as_bv()?);
+                    let rb = rhs.as_bv()?;
+                    let next = Bv::concat(&acc, rb);
+                    if next.width() <= 256 {
+                        let ma = self.get_meta(&acc);
+                        let mb = self.get_meta(rb);
+                        let cm = self.ring.concat_meta(&acc, &ma, rb, &mb, &next);
+                        self.record_meta(&next, cm);
+                    }
+                    acc = next;
                 }
                 Ok(TermVal::Bv(acc))
             }
 
-            // --- BV Comparisons ---
-            "bvult" => self.cmp_bv(args, |s, a, b| s.bv_ult(a, b)),
-            "bvule" => self.cmp_bv(args, |s, a, b| s.bv_ule(a, b)),
-            "bvugt" => self.cmp_bv(args, |s, a, b| s.bv_ugt(a, b)),
-            "bvuge" => self.cmp_bv(args, |s, a, b| s.bv_uge(a, b)),
+            // --- BV Comparisons (with Family-5 unsigned interval & overflow-free ring shortcuts!) ---
+            "bvult" => self.cmp_bv_unsigned(args, UnsignedCmp::Ult),
+            "bvule" => self.cmp_bv_unsigned(args, UnsignedCmp::Ule),
+            "bvugt" => self.cmp_bv_unsigned(args, UnsignedCmp::Ugt),
+            "bvuge" => self.cmp_bv_unsigned(args, UnsignedCmp::Uge),
             "bvslt" => self.cmp_bv(args, |s, a, b| s.bv_slt(a, b)),
             "bvsle" => self.cmp_bv(args, |s, a, b| s.bv_sle(a, b)),
             "bvsgt" => self.cmp_bv(args, |s, a, b| s.bv_sgt(a, b)),
@@ -707,15 +1003,147 @@ impl<'a> Smt2Ctx<'a> {
                         bb.width()
                     )));
                 }
+                if ba.bits == bb.bits {
+                    return Ok(Signal::TRUE);
+                }
+                if ba.width() <= 256 {
+                    let ma = self.get_meta(ba);
+                    let mb = self.get_meta(bb);
+                    // Exact mod-2^w ring polynomial identity / non-equality shortcut!
+                    if let (Some(pa), Some(pb)) = (ma.poly.as_ref(), mb.poly.as_ref()) {
+                        if let Some(diff) = pa.diff_const(pb) {
+                            return Ok(Signal::from_bool(diff.is_zero()));
+                        }
+                    }
+                    if !self.bypass_interval_cmp {
+                        if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                            if let Some(eq) = UInterval::provably_eq(ia, ib) {
+                                return Ok(Signal::from_bool(eq));
+                            }
+                        }
+                    }
+                }
                 Ok(self.solver.bv_eq(ba, bb))
             }
             _ => Err(LowerError::Parse("equality sort mismatch".to_string())),
         }
     }
 
+    fn fold_bv_meta(
+        &mut self,
+        args: &[Sexp<'_>],
+        f: fn(&mut BvSolver, &Bv, &Bv) -> Bv,
+        m_fn: fn(&BvMeta, &BvMeta, usize) -> BvMeta,
+    ) -> Result<TermVal, LowerError> {
+        if args.len() < 2 {
+            return Err(LowerError::Parse("BV op expects >= 2 args".to_string()));
+        }
+        let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
+        for a in &args[1..] {
+            let rhs = self.lower_term(a)?;
+            let rb = rhs.as_bv()?;
+            if acc.width() != rb.width() {
+                return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+            }
+            let w = acc.width();
+            let next = f(&mut self.solver, &acc, rb);
+            if w <= 256 {
+                let ma = self.get_meta(&acc);
+                let mb = self.get_meta(rb);
+                let mut m = m_fn(&ma, &mb, w);
+                if m.poly.is_none() {
+                    let aid = self.ring.atom_for(&next);
+                    m.poly = Some(RingPoly::atom(w, aid));
+                }
+                self.record_meta(&next, m);
+            }
+            acc = next;
+        }
+        Ok(TermVal::Bv(acc))
+    }
+
+    fn cmp_bv_unsigned(&mut self, args: &[Sexp<'_>], kind: UnsignedCmp) -> Result<TermVal, LowerError> {
+        if args.len() != 2 {
+            return Err(LowerError::Parse("BV comparison expects 2 args".to_string()));
+        }
+        let a = self.lower_term(&args[0])?;
+        let b = self.lower_term(&args[1])?;
+        let ab = a.as_bv()?;
+        let bb = b.as_bv()?;
+        if ab.width() != bb.width() {
+            return Err(LowerError::Parse("BV comparison width mismatch".to_string()));
+        }
+        if !self.bypass_interval_cmp && ab.width() <= 256 {
+            let ma = self.get_meta(ab);
+            let mb = self.get_meta(bb);
+            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                let decided = match kind {
+                    UnsignedCmp::Ult => UInterval::provably_ult(ia, ib),
+                    UnsignedCmp::Ule => UInterval::provably_ule(ia, ib),
+                    UnsignedCmp::Ugt => UInterval::provably_ult(ib, ia),
+                    UnsignedCmp::Uge => UInterval::provably_ule(ib, ia),
+                };
+                if let Some(val) = decided {
+                    return Ok(TermVal::Bool(Signal::from_bool(val)));
+                }
+            }
+            // Exact overflow-free polynomial dominance (discharges `bvult(base + len, base)` in O(1)!):
+            if let (Some(pa), Some(pb)) = (ma.poly.as_ref(), mb.poly.as_ref()) {
+                let decided = match kind {
+                    UnsignedCmp::Ult => {
+                        if pa.provably_uge(pb) {
+                            Some(false)
+                        } else if pb.provably_ugt(pa) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Ule => {
+                        if pb.provably_uge(pa) {
+                            Some(true)
+                        } else if pa.provably_ugt(pb) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Ugt => {
+                        if pb.provably_uge(pa) {
+                            Some(false)
+                        } else if pa.provably_ugt(pb) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Uge => {
+                        if pa.provably_uge(pb) {
+                            Some(true)
+                        } else if pb.provably_ugt(pa) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(val) = decided {
+                    return Ok(TermVal::Bool(Signal::from_bool(val)));
+                }
+            }
+        }
+        let sig = match kind {
+            UnsignedCmp::Ult => self.solver.bv_ult(ab, bb),
+            UnsignedCmp::Ule => self.solver.bv_ule(ab, bb),
+            UnsignedCmp::Ugt => self.solver.bv_ugt(ab, bb),
+            UnsignedCmp::Uge => self.solver.bv_uge(ab, bb),
+        };
+        Ok(TermVal::Bool(sig))
+    }
+
     fn fold_bv(
         &mut self,
-        args: &'a [Sexp<'a>],
+        args: &[Sexp<'_>],
         f: fn(&mut BvSolver, &Bv, &Bv) -> Bv,
     ) -> Result<TermVal, LowerError> {
         if args.len() < 2 {
@@ -735,7 +1163,7 @@ impl<'a> Smt2Ctx<'a> {
 
     fn bin_bv(
         &mut self,
-        args: &'a [Sexp<'a>],
+        args: &[Sexp<'_>],
         f: fn(&mut BvSolver, &Bv, &Bv) -> Bv,
     ) -> Result<TermVal, LowerError> {
         if args.len() != 2 {
@@ -753,7 +1181,7 @@ impl<'a> Smt2Ctx<'a> {
 
     fn cmp_bv(
         &mut self,
-        args: &'a [Sexp<'a>],
+        args: &[Sexp<'_>],
         f: fn(&mut BvSolver, &Bv, &Bv) -> Signal,
     ) -> Result<TermVal, LowerError> {
         if args.len() != 2 {
@@ -854,6 +1282,37 @@ pub fn solve_smt2_full(
 
     let commands = parse_commands(smt2)?;
 
+    // If the script uses incremental `(push)` / `(pop)` scopes, execute via `Smt2Session`!
+    let has_push_pop = commands.iter().any(|c| {
+        matches!(
+            c.as_list().and_then(|l| l.first()).and_then(Sexp::sym),
+            Some("push" | "pop")
+        )
+    });
+    if has_push_pop {
+        let mut sess = Smt2Session::new();
+        let results = sess.exec_commands(&commands, timeout_ms, produce_model)?;
+        let last = results.into_iter().last().unwrap_or(SessionCheckResult {
+            status: SolveStatus::Sat,
+            elapsed_us: t0.elapsed().as_micros(),
+            model: BTreeMap::new(),
+            reason: None,
+        });
+        return Ok(Smt2SolveResult {
+            status: last.status,
+            elapsed_us: t0.elapsed().as_micros(),
+            model: last.model,
+            fraig_merges: 0,
+            fraig_const_merges: 0,
+            fraig_sat_checks: 0,
+            aig_nodes: sess.aig_nodes(),
+            dead_defs_sliced: 0,
+            cuts: Vec::new(),
+            cut_plan: Vec::new(),
+            reason: last.reason,
+        });
+    }
+
     // --- Pre-pass: Backward AST COI slicing over 0-arg `define-fun`s & macro defs ---
     // Slices dead x86 status flags (CF/OF/ZF/SF/PF/AF) and unreferenced upper lanes BEFORE
     // a single AIG gate is allocated!
@@ -876,12 +1335,15 @@ pub fn solve_smt2_full(
         HashSet::new()
     };
 
+    let (var_bounds, bound_assert_idxs, bounds_unsat) = extract_precondition_var_bounds(active_cmds);
+
     let mut ctx = Smt2Ctx::new();
+    ctx.var_bounds = var_bounds;
     let mut saw_check_sat = false;
     let mut dead_defs_sliced = 0usize;
     let mut named_defs: Vec<NamedDef> = Vec::new();
 
-    for cmd in active_cmds {
+    for (cmd_idx, cmd) in active_cmds.iter().enumerate() {
         let Some(items) = cmd.as_list() else {
             continue;
         };
@@ -900,7 +1362,9 @@ pub fn solve_smt2_full(
                     .sym()
                     .ok_or_else(|| "declare-const name must be symbol".to_string())?;
                 match ctx.parse_sort(&items[2]) {
-                    Ok(sort) => ctx.declare_var(name, sort),
+                    Ok(sort) => {
+                        ctx.declare_var(name, sort);
+                    }
                     Err(LowerError::Unsupported(u)) => {
                         return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
@@ -929,7 +1393,9 @@ pub fn solve_smt2_full(
                     ));
                 }
                 match ctx.parse_sort(&items[3]) {
-                    Ok(sort) => ctx.declare_var(name, sort),
+                    Ok(sort) => {
+                        ctx.declare_var(name, sort);
+                    }
                     Err(LowerError::Unsupported(u)) => {
                         return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
                     }
@@ -984,7 +1450,7 @@ pub fn solve_smt2_full(
                                     });
                                 }
                             }
-                            ctx.globals.insert(name, val);
+                            ctx.globals.insert(name.to_string(), val);
                         }
                         Err(LowerError::Unsupported(u)) => {
                             return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
@@ -1003,14 +1469,15 @@ pub fn solve_smt2_full(
                         pnames.push(
                             pair[0]
                                 .sym()
-                                .ok_or_else(|| "define-fun param name must be symbol".to_string())?,
+                                .ok_or_else(|| "define-fun param name must be symbol".to_string())?
+                                .to_string(),
                         );
                     }
                     ctx.macros.insert(
-                        name,
+                        name.to_string(),
                         MacroDef {
                             params: pnames,
-                            body: &items[4],
+                            body: OwnedSexp::from_sexp(&items[4]),
                         },
                     );
                 }
@@ -1019,7 +1486,13 @@ pub fn solve_smt2_full(
                 if items.len() != 2 {
                     return Err("assert expects 1 arg".to_string());
                 }
-                match ctx.lower_term(&items[1]) {
+                let prev_bypass = ctx.bypass_interval_cmp;
+                if bound_assert_idxs.contains(&cmd_idx) {
+                    ctx.bypass_interval_cmp = true;
+                }
+                let lowered = ctx.lower_term(&items[1]);
+                ctx.bypass_interval_cmp = prev_bypass;
+                match lowered {
                     Ok(val) => {
                         let sig = val.as_bool()?;
                         ctx.assertions.push(sig);
@@ -1055,6 +1528,7 @@ pub fn solve_smt2_full(
                     aig_nodes: ctx.solver.circuit.num_nodes(),
                     dead_defs_sliced,
                     cuts: Vec::new(),
+                    cut_plan: Vec::new(),
                     reason: Some("timeout during parsing/lowering".to_string()),
                 });
             }
@@ -1063,6 +1537,21 @@ pub fn solve_smt2_full(
 
     let _ = saw_check_sat;
     let aig_nodes = ctx.solver.circuit.num_nodes();
+    if bounds_unsat {
+        return Ok(Smt2SolveResult {
+            status: SolveStatus::Unsat,
+            elapsed_us: t0.elapsed().as_micros(),
+            model: BTreeMap::new(),
+            fraig_merges: 0,
+            fraig_const_merges: 0,
+            fraig_sat_checks: 0,
+            aig_nodes,
+            dead_defs_sliced,
+            cuts: Vec::new(),
+            cut_plan: Vec::new(),
+            reason: None,
+        });
+    }
     let res = coi_partition_and_solve_mt(
         &ctx.solver.circuit,
         &ctx.assertions,
@@ -1077,10 +1566,13 @@ pub fn solve_smt2_full(
         BTreeMap::new()
     };
 
-    let cuts = if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2 {
-        discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs)
+    let (cuts, cut_plan) = if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2
+    {
+        let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
+        let plan = build_cut_plan(active_cmds, &c);
+        (c, plan)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     Ok(Smt2SolveResult {
@@ -1093,12 +1585,187 @@ pub fn solve_smt2_full(
         aig_nodes,
         dead_defs_sliced,
         cuts,
+        cut_plan,
         reason: if res.status == SolveStatus::Unknown {
             Some("timeout".to_string())
         } else {
             None
         },
     })
+}
+
+/// Extract exact unsigned intervals `[lo, hi]` for declared `BitVec(w <= 256)` variables
+/// from top-level `(assert (bvule/bvult/bvuge/bvugt/= var const))` preconditions (and `(and ...)`).
+/// Returns `(var_bounds, contributing_cmd_indices, contradictory_bounds)`.
+fn extract_precondition_var_bounds(
+    commands: &[Sexp<'_>],
+) -> (HashMap<String, UInterval>, HashSet<usize>, bool) {
+    let mut var_widths: HashMap<&str, usize> = HashMap::new();
+    for cmd in commands {
+        let Some(items) = cmd.as_list() else { continue };
+        match items.first().and_then(Sexp::sym) {
+            Some("declare-const") if items.len() == 3 => {
+                if let (Some(name), Some(w)) = (items[1].sym(), parse_bv_sort_width(&items[2])) {
+                    if w <= 256 {
+                        var_widths.insert(name, w);
+                    }
+                }
+            }
+            Some("declare-fun") if items.len() == 4 => {
+                if items[2].as_list().is_some_and(|a| a.is_empty()) {
+                    if let (Some(name), Some(w)) = (items[1].sym(), parse_bv_sort_width(&items[3]))
+                    {
+                        if w <= 256 {
+                            var_widths.insert(name, w);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut bounds: HashMap<String, UInterval> = HashMap::new();
+    let mut contributing: HashSet<usize> = HashSet::new();
+    let mut unsat = false;
+
+    for (cmd_idx, cmd) in commands.iter().enumerate() {
+        let Some(items) = cmd.as_list() else { continue };
+        if items.first().and_then(Sexp::sym) != Some("assert") || items.len() != 2 {
+            continue;
+        }
+        let mut stack = vec![&items[1]];
+        while let Some(expr) = stack.pop() {
+            let Some(list) = expr.as_list() else { continue };
+            let Some(head) = list.first().and_then(Sexp::sym) else {
+                continue;
+            };
+            if head == "and" {
+                for sub in &list[1..] {
+                    stack.push(sub);
+                }
+                continue;
+            }
+            if list.len() != 3 {
+                continue;
+            }
+            let cmp = match head {
+                "bvule" | "bvult" | "bvuge" | "bvugt" | "=" => head,
+                _ => continue,
+            };
+            let (var_name, cval, cw, swapped) =
+                if let (Some(vn), Some((cv, cw))) = (list[1].sym(), parse_bv_const_u256(&list[2])) {
+                    (vn, cv, cw, false)
+                } else if let (Some((cv, cw)), Some(vn)) =
+                    (parse_bv_const_u256(&list[1]), list[2].sym())
+                {
+                    (vn, cv, cw, true)
+                } else {
+                    continue;
+                };
+            let Some(&vw) = var_widths.get(var_name) else {
+                continue;
+            };
+            if vw != cw {
+                continue;
+            }
+            let mask = U256::mask(vw);
+            let eff_cmp = match (cmp, swapped) {
+                ("bvule", true) => "bvuge",
+                ("bvult", true) => "bvugt",
+                ("bvuge", true) => "bvule",
+                ("bvugt", true) => "bvult",
+                (other, _) => other,
+            };
+            let iv = bounds
+                .entry(var_name.to_string())
+                .or_insert_with(|| UInterval::full(vw));
+            contributing.insert(cmd_idx);
+            match eff_cmp {
+                "=" => {
+                    if cval < iv.lo || cval > iv.hi {
+                        unsat = true;
+                    } else {
+                        iv.lo = cval;
+                        iv.hi = cval;
+                    }
+                }
+                "bvule" => {
+                    iv.hi = iv.hi.min(cval);
+                    if iv.lo > iv.hi {
+                        unsat = true;
+                    }
+                }
+                "bvult" => {
+                    if cval.is_zero() {
+                        unsat = true;
+                    } else {
+                        iv.hi = iv.hi.min(cval.wrapping_sub(U256::ONE));
+                        if iv.lo > iv.hi {
+                            unsat = true;
+                        }
+                    }
+                }
+                "bvuge" => {
+                    iv.lo = iv.lo.max(cval);
+                    if iv.lo > iv.hi {
+                        unsat = true;
+                    }
+                }
+                "bvugt" => {
+                    if cval >= mask {
+                        unsat = true;
+                    } else {
+                        iv.lo = iv.lo.max(cval.wrapping_add(U256::ONE));
+                        if iv.lo > iv.hi {
+                            unsat = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (bounds, contributing, unsat)
+}
+
+fn parse_bv_sort_width(sexp: &Sexp<'_>) -> Option<usize> {
+    let items = sexp.as_list()?;
+    if items.len() == 3 && items[0].sym() == Some("_") && items[1].sym() == Some("BitVec") {
+        items[2].sym()?.parse::<usize>().ok().filter(|&w| w >= 1)
+    } else {
+        None
+    }
+}
+
+fn parse_bv_const_u256(sexp: &Sexp<'_>) -> Option<(U256, usize)> {
+    match sexp {
+        Sexp::Atom(s) if s.starts_with("#x") => {
+            let bv = Bv::from_hex_str(&s[2..]).ok()?;
+            let cbits = bv.as_const_bits()?;
+            Some((U256::from_bool_bits(&cbits)?, bv.width()))
+        }
+        Sexp::Atom(s) if s.starts_with("#b") => {
+            let bv = Bv::from_bin_str(&s[2..]).ok()?;
+            let cbits = bv.as_const_bits()?;
+            Some((U256::from_bool_bits(&cbits)?, bv.width()))
+        }
+        Sexp::List(items) if items.len() == 3 && items[0].sym() == Some("_") => {
+            let dec = items[1].sym()?.strip_prefix("bv")?;
+            if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let w: usize = items[2].sym()?.parse().ok()?;
+            if w == 0 || w > 256 {
+                return None;
+            }
+            let bv = Bv::from_decimal_str(dec, w).ok()?;
+            let cbits = bv.as_const_bits()?;
+            Some((U256::from_bool_bits(&cbits)?, w))
+        }
+        _ => None,
+    }
 }
 
 struct NamedDef {
@@ -1320,9 +1987,402 @@ fn terms_structurally_equal(a: &TermVal, b: &TermVal) -> bool {
     }
 }
 
+/// Build a pruned, self-contained, symbol-substituted SMT-LIB2 cut plan `[lemma_0, ..., reduced_goal]`
+/// from bottom-up untrusted cuts `cuts`.
+///
+/// Each emitted SMT-LIB2 script contains ONLY the minimal backward COI of its target `(lhs, rhs)`
+/// with all earlier proved `rhs -> lhs` substitutions already applied, and any cut whose bodies
+/// become syntactically identical after earlier substitutions is pruned for free!
+/// Because every script is self-contained, an independent solver (Bitwuzla / Yices2) can verify
+/// all scripts in parallel with zero trust in `pare-bv-sat`.
+fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
+    if cuts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut decl_order: Vec<String> = Vec::new();
+    let mut decl_cmds: HashMap<String, String> = HashMap::new();
+    let mut macro_cmds: HashMap<String, (String, OwnedSexp)> = HashMap::new();
+    let mut def_order: Vec<String> = Vec::new();
+    let mut defs: HashMap<String, (OwnedSexp, OwnedSexp)> = HashMap::new();
+    let mut pre_asserts: Vec<OwnedSexp> = Vec::new();
+    let mut goal_asserts: Vec<OwnedSexp> = Vec::new();
+
+    for cmd in active_cmds {
+        let Some(items) = cmd.as_list() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(Sexp::sym) else {
+            continue;
+        };
+        match head {
+            "declare-const" if items.len() == 3 => {
+                if let Some(name) = items[1].sym() {
+                    let s = name.to_string();
+                    let owned = OwnedSexp::from_sexp(cmd);
+                    decl_order.push(s.clone());
+                    decl_cmds.insert(s, owned_sexp_to_smt2(&owned));
+                }
+            }
+            "declare-fun" if items.len() == 4 => {
+                if let Some(name) = items[1].sym() {
+                    let s = name.to_string();
+                    let owned = OwnedSexp::from_sexp(cmd);
+                    decl_order.push(s.clone());
+                    decl_cmds.insert(s, owned_sexp_to_smt2(&owned));
+                }
+            }
+            "define-fun" if items.len() == 5 => {
+                if let (Some(name), Some(params)) = (items[1].sym(), items[2].as_list()) {
+                    let s = name.to_string();
+                    if params.is_empty() {
+                        def_order.push(s.clone());
+                        defs.insert(
+                            s,
+                            (
+                                OwnedSexp::from_sexp(&items[3]),
+                                OwnedSexp::from_sexp(&items[4]),
+                            ),
+                        );
+                    } else {
+                        let owned = OwnedSexp::from_sexp(cmd);
+                        macro_cmds.insert(
+                            s,
+                            (owned_sexp_to_smt2(&owned), OwnedSexp::from_sexp(&items[4])),
+                        );
+                    }
+                }
+            }
+            "assert" if items.len() == 2 => {
+                let expr = OwnedSexp::from_sexp(&items[1]);
+                let is_goal = match &expr {
+                    OwnedSexp::List(v) => match v.first().and_then(owned_sym) {
+                        Some("distinct") => true,
+                        Some("not") if v.len() == 2 => matches!(
+                            &v[1],
+                            OwnedSexp::List(iv) if iv.first().and_then(owned_sym) == Some("=")
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if is_goal {
+                    goal_asserts.push(expr);
+                } else {
+                    pre_asserts.push(expr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if goal_asserts.is_empty() {
+        std::mem::swap(&mut goal_asserts, &mut pre_asserts);
+    }
+
+    let mut subst: HashMap<String, String> = HashMap::new();
+    let mut plan: Vec<String> = Vec::new();
+    let empty_bound: HashSet<&str> = HashSet::new();
+
+    for cut in cuts {
+        let l = resolve_subst(&subst, &cut.lhs).to_string();
+        let r = resolve_subst(&subst, &cut.rhs).to_string();
+        if l == r {
+            continue;
+        }
+        let (Some((_, body_l)), Some((_, body_r))) = (defs.get(&l), defs.get(&r)) else {
+            continue;
+        };
+        let rew_l = subst_owned(body_l, &subst, &empty_bound);
+        let rew_r = subst_owned(body_r, &subst, &empty_bound);
+        if rew_l == rew_r {
+            // Syntactically identical after earlier cuts — prune redundant lemma for free!
+            subst.insert(r, l);
+            continue;
+        }
+
+        // Emit minimal self-contained SMT-LIB2 sub-lemma for `(distinct l r)` under current `subst`.
+        let goal = OwnedSexp::List(vec![
+            OwnedSexp::Atom("distinct".to_string()),
+            sym_to_owned_sexp(&l),
+            sym_to_owned_sexp(&r),
+        ]);
+        let script = emit_minimal_smt2(
+            &decl_order,
+            &decl_cmds,
+            &macro_cmds,
+            &def_order,
+            &defs,
+            &subst,
+            &pre_asserts,
+            &[goal],
+        );
+        plan.push(script);
+        subst.insert(r, l);
+    }
+
+    if plan.is_empty() {
+        return Vec::new();
+    }
+
+    // Final reduced goal with ALL cut substitutions applied!
+    let reduced_goals: Vec<OwnedSexp> = goal_asserts
+        .iter()
+        .map(|g| subst_owned(g, &subst, &empty_bound))
+        .collect();
+    let final_script = emit_minimal_smt2(
+        &decl_order,
+        &decl_cmds,
+        &macro_cmds,
+        &def_order,
+        &defs,
+        &subst,
+        &pre_asserts,
+        &reduced_goals,
+    );
+    plan.push(final_script);
+    plan
+}
+
+fn owned_sym(s: &OwnedSexp) -> Option<&str> {
+    match s {
+        OwnedSexp::Atom(a) | OwnedSexp::Quoted(a) => Some(a.as_str()),
+        OwnedSexp::List(_) => None,
+    }
+}
+
+fn is_bare_smt2_sym(s: &str) -> bool {
+    !s.is_empty()
+        && !s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'+' | b'*' | b'/' | b'~' | b'!' | b'@' | b'$'
+                        | b'%' | b'^' | b'&' | b'<' | b'>' | b'=' | b'?'
+                )
+        })
+}
+
+fn sym_to_owned_sexp(s: &str) -> OwnedSexp {
+    if is_bare_smt2_sym(s) {
+        OwnedSexp::Atom(s.to_string())
+    } else {
+        OwnedSexp::Quoted(s.to_string())
+    }
+}
+
+fn owned_sexp_to_smt2(s: &OwnedSexp) -> String {
+    let mut out = String::new();
+    write_owned_sexp(s, &mut out);
+    out
+}
+
+fn write_owned_sexp(s: &OwnedSexp, out: &mut String) {
+    match s {
+        OwnedSexp::Atom(a) => out.push_str(a),
+        OwnedSexp::Quoted(q) => {
+            out.push('|');
+            out.push_str(q);
+            out.push('|');
+        }
+        OwnedSexp::List(v) => {
+            out.push('(');
+            for (i, item) in v.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_owned_sexp(item, out);
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn resolve_subst<'a>(subst: &'a HashMap<String, String>, mut name: &'a str) -> &'a str {
+    while let Some(next) = subst.get(name) {
+        if next.as_str() == name {
+            break;
+        }
+        name = next.as_str();
+    }
+    name
+}
+
+fn subst_owned(
+    node: &OwnedSexp,
+    subst: &HashMap<String, String>,
+    bound: &HashSet<&str>,
+) -> OwnedSexp {
+    match node {
+        OwnedSexp::Atom(s) | OwnedSexp::Quoted(s) => {
+            if bound.contains(s.as_str()) {
+                node.clone()
+            } else {
+                let r = resolve_subst(subst, s.as_str());
+                if r == s.as_str() {
+                    node.clone()
+                } else {
+                    sym_to_owned_sexp(r)
+                }
+            }
+        }
+        OwnedSexp::List(items) => {
+            if items.len() == 3 && owned_sym(&items[0]) == Some("let") {
+                if let OwnedSexp::List(bindings) = &items[1] {
+                    let mut new_binds = Vec::with_capacity(bindings.len());
+                    let mut inner_bound = bound.clone();
+                    for b in bindings {
+                        if let OwnedSexp::List(pair) = b {
+                            if pair.len() == 2 {
+                                let new_rhs = subst_owned(&pair[1], subst, bound);
+                                if let Some(vname) = owned_sym(&pair[0]) {
+                                    inner_bound.insert(vname);
+                                }
+                                new_binds.push(OwnedSexp::List(vec![pair[0].clone(), new_rhs]));
+                                continue;
+                            }
+                        }
+                        new_binds.push(subst_owned(b, subst, bound));
+                    }
+                    let new_body = subst_owned(&items[2], subst, &inner_bound);
+                    return OwnedSexp::List(vec![
+                        items[0].clone(),
+                        OwnedSexp::List(new_binds),
+                        new_body,
+                    ]);
+                }
+            }
+            OwnedSexp::List(
+                items
+                    .iter()
+                    .map(|c| subst_owned(c, subst, bound))
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn collect_owned_syms<'a>(node: &'a OwnedSexp, out: &mut Vec<&'a str>) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            OwnedSexp::Atom(s) | OwnedSexp::Quoted(s) => out.push(s.as_str()),
+            OwnedSexp::List(v) => {
+                for item in v {
+                    stack.push(item);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_minimal_smt2(
+    decl_order: &[String],
+    decl_cmds: &HashMap<String, String>,
+    macro_cmds: &HashMap<String, (String, OwnedSexp)>,
+    def_order: &[String],
+    defs: &HashMap<String, (OwnedSexp, OwnedSexp)>,
+    subst: &HashMap<String, String>,
+    pre_asserts: &[OwnedSexp],
+    goals: &[OwnedSexp],
+) -> String {
+    let empty_bound: HashSet<&str> = HashSet::new();
+    let rew_pre: Vec<OwnedSexp> = pre_asserts
+        .iter()
+        .map(|p| subst_owned(p, subst, &empty_bound))
+        .collect();
+
+    // Compute minimal rewritten bodies on demand via backward reachability.
+    let mut rew_cache: HashMap<String, OwnedSexp> = HashMap::new();
+    let mut worklist: Vec<String> = Vec::new();
+    let mut seed_syms = Vec::new();
+    for g in goals {
+        collect_owned_syms(g, &mut seed_syms);
+    }
+    for p in &rew_pre {
+        collect_owned_syms(p, &mut seed_syms);
+    }
+    for s in seed_syms {
+        worklist.push(s.to_string());
+    }
+
+    let mut live_decls: HashSet<String> = HashSet::new();
+    let mut live_macros: HashSet<String> = HashSet::new();
+    let mut live_defs: HashSet<String> = HashSet::new();
+
+    while let Some(sym) = worklist.pop() {
+        if decl_cmds.contains_key(&sym) {
+            live_decls.insert(sym);
+            continue;
+        }
+        if let Some((_, mbody)) = macro_cmds.get(&sym) {
+            if live_macros.insert(sym) {
+                let mut syms = Vec::new();
+                collect_owned_syms(mbody, &mut syms);
+                for s in syms {
+                    worklist.push(s.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((_, body)) = defs.get(&sym) {
+            if live_defs.insert(sym.clone()) {
+                let rew = subst_owned(body, subst, &empty_bound);
+                let mut syms = Vec::new();
+                collect_owned_syms(&rew, &mut syms);
+                for s in syms {
+                    worklist.push(s.to_string());
+                }
+                rew_cache.insert(sym, rew);
+            }
+        }
+    }
+
+    let mut out = String::from("(set-logic QF_BV)\n");
+    for d in decl_order {
+        if live_decls.contains(d) {
+            out.push_str(&decl_cmds[d]);
+            out.push('\n');
+        }
+    }
+    for (mname, (mcmd, _)) in macro_cmds {
+        if live_macros.contains(mname) {
+            out.push_str(mcmd);
+            out.push('\n');
+        }
+    }
+    for name in def_order {
+        if live_defs.contains(name) {
+            let (sort, _) = &defs[name];
+            let rew = &rew_cache[name];
+            out.push_str("(define-fun ");
+            write_owned_sexp(&sym_to_owned_sexp(name), &mut out);
+            out.push_str(" () ");
+            write_owned_sexp(sort, &mut out);
+            out.push(' ');
+            write_owned_sexp(rew, &mut out);
+            out.push_str(")\n");
+        }
+    }
+    for p in &rew_pre {
+        out.push_str("(assert ");
+        write_owned_sexp(p, &mut out);
+        out.push_str(")\n");
+    }
+    for g in goals {
+        out.push_str("(assert ");
+        write_owned_sexp(g, &mut out);
+        out.push_str(")\n");
+    }
+    out.push_str("(check-sat)\n");
+    out
+}
+
 fn unsupported_result(
     t0: Instant,
-    ctx: &Smt2Ctx<'_>,
+    ctx: &Smt2Ctx,
     dead_defs_sliced: usize,
     reason: String,
 ) -> Smt2SolveResult {
@@ -1336,6 +2396,452 @@ fn unsupported_result(
         aig_nodes: ctx.solver.circuit.num_nodes(),
         dead_defs_sliced,
         cuts: Vec::new(),
+        cut_plan: Vec::new(),
         reason: Some(reason),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Persistent SMT-LIB2 Session (`push` / `pop` / `check_batch`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SessionCheckResult {
+    pub status: SolveStatus,
+    pub elapsed_us: u128,
+    pub model: BTreeMap<String, ModelVal>,
+    pub reason: Option<String>,
+}
+
+struct SessionFrame {
+    act_lit: Lit,
+    saved_globals: Vec<(String, Option<TermVal>)>,
+    saved_declared_len: usize,
+    saved_macros: Vec<(String, Option<MacroDef>)>,
+    trivially_unsat: bool,
+}
+
+/// Persistent incremental `QF_BV` session that parses and bit-blasts a shared base DAG
+/// once and serves hundreds/thousands of `(push)` / `(assert)` / `(check-sat)` / `(pop)`
+/// queries reusing the same AXIG, Tseitin variables, and learned CDCL conflict clauses.
+pub struct Smt2Session {
+    ctx: Smt2Ctx,
+    frames: Vec<SessionFrame>,
+    base_unsat: bool,
+    unsupported_reason: Option<String>,
+}
+
+impl Smt2Session {
+    pub fn new() -> Self {
+        Self {
+            ctx: Smt2Ctx::new(),
+            frames: Vec::new(),
+            base_unsat: false,
+            unsupported_reason: None,
+        }
+    }
+
+    pub fn aig_nodes(&self) -> usize {
+        self.ctx.solver.circuit.num_nodes()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn push(&mut self, levels: usize) {
+        for _ in 0..levels {
+            let act_lit = Lit::pos(self.ctx.solver.sat.new_var());
+            self.frames.push(SessionFrame {
+                act_lit,
+                saved_globals: Vec::new(),
+                saved_declared_len: self.ctx.declared.len(),
+                saved_macros: Vec::new(),
+                trivially_unsat: false,
+            });
+        }
+    }
+
+    pub fn pop(&mut self, levels: usize) -> Result<(), String> {
+        if levels > self.frames.len() {
+            return Err(format!(
+                "cannot pop {levels} frame(s): current stack depth is {}",
+                self.frames.len()
+            ));
+        }
+        for _ in 0..levels {
+            let frame = self.frames.pop().unwrap();
+            // Permanently disable all guarded clauses belonging to this popped frame.
+            self.ctx.solver.sat.add_unit(frame.act_lit.neg());
+            self.ctx.declared.truncate(frame.saved_declared_len);
+            for (k, prev) in frame.saved_globals.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        self.ctx.globals.insert(k, v);
+                    }
+                    None => {
+                        self.ctx.globals.remove(&k);
+                    }
+                }
+            }
+            for (k, prev) in frame.saved_macros.into_iter().rev() {
+                match prev {
+                    Some(m) => {
+                        self.ctx.macros.insert(k, m);
+                    }
+                    None => {
+                        self.ctx.macros.remove(&k);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_signal(&mut self, sig: Signal) {
+        if sig == Signal::TRUE {
+            return;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            if sig == Signal::FALSE {
+                frame.trivially_unsat = true;
+            } else {
+                let lit = self.ctx.solver.lowerer.lower(
+                    &self.ctx.solver.circuit,
+                    &mut self.ctx.solver.sat,
+                    sig,
+                );
+                self.ctx.solver.sat.add_clause(&[frame.act_lit.neg(), lit]);
+            }
+        } else if sig == Signal::FALSE {
+            self.base_unsat = true;
+        } else {
+            let lit = self.ctx.solver.lowerer.lower(
+                &self.ctx.solver.circuit,
+                &mut self.ctx.solver.sat,
+                sig,
+            );
+            self.ctx.solver.sat.add_unit(lit);
+        }
+    }
+
+    pub fn check_sat(&mut self, timeout_ms: u64, produce_model: bool) -> SessionCheckResult {
+        let t0 = Instant::now();
+        if let Some(ref reason) = self.unsupported_reason {
+            return SessionCheckResult {
+                status: SolveStatus::Unknown,
+                elapsed_us: t0.elapsed().as_micros(),
+                model: BTreeMap::new(),
+                reason: Some(reason.clone()),
+            };
+        }
+        if self.base_unsat || self.frames.iter().any(|f| f.trivially_unsat) {
+            return SessionCheckResult {
+                status: SolveStatus::Unsat,
+                elapsed_us: t0.elapsed().as_micros(),
+                model: BTreeMap::new(),
+                reason: None,
+            };
+        }
+        let deadline = if timeout_ms > 0 {
+            Some(t0 + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        let assumps: Vec<Lit> = self.frames.iter().map(|f| f.act_lit).collect();
+        let status = self
+            .ctx
+            .solver
+            .sat
+            .solve_with_assumptions_deadline(&assumps, None, deadline);
+        let model = if produce_model && status == SolveStatus::Sat {
+            self.extract_session_model()
+        } else {
+            BTreeMap::new()
+        };
+        SessionCheckResult {
+            status,
+            elapsed_us: t0.elapsed().as_micros(),
+            model,
+            reason: if status == SolveStatus::Unknown {
+                Some("timeout".to_string())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn extract_session_model(&self) -> BTreeMap<String, ModelVal> {
+        let mut out = BTreeMap::new();
+        let eval_sig = |sig: Signal| -> bool {
+            if let Some(b) = sig.const_bool() {
+                return b;
+            }
+            if let Some(lit) = self.ctx.solver.lowerer.try_cached_lit(sig) {
+                return self.ctx.solver.sat.lit_val(lit) == 1;
+            }
+            false
+        };
+        for (name, val) in &self.ctx.declared {
+            match val {
+                TermVal::Bool(s) => {
+                    out.insert(name.clone(), ModelVal::Bool(eval_sig(*s)));
+                }
+                TermVal::Bv(bv) => {
+                    let bits: Vec<bool> = bv.bits.iter().map(|&s| eval_sig(s)).collect();
+                    out.insert(name.clone(), ModelVal::BvHex(bits_to_hex_string(&bits)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Execute an SMT-LIB2 snippet against this live session, returning one result per `(check-sat)`.
+    pub fn exec_smt2(
+        &mut self,
+        smt2: &str,
+        timeout_ms: u64,
+        produce_model: bool,
+    ) -> Result<Vec<SessionCheckResult>, String> {
+        let commands = parse_commands(smt2)?;
+        self.exec_commands(&commands, timeout_ms, produce_model)
+    }
+
+    fn exec_commands(
+        &mut self,
+        commands: &[Sexp<'_>],
+        timeout_ms: u64,
+        produce_model: bool,
+    ) -> Result<Vec<SessionCheckResult>, String> {
+        let mut results = Vec::new();
+        for cmd in commands {
+            let Some(items) = cmd.as_list() else {
+                continue;
+            };
+            let Some(head) = items.first().and_then(Sexp::sym) else {
+                continue;
+            };
+            match head {
+                "set-logic" | "set-option" | "set-info" | "get-model" | "get-value" | "exit" => {}
+                "push" => {
+                    let n = match items.get(1).and_then(Sexp::sym) {
+                        Some(s) => s
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid push count '{s}'"))?,
+                        None => 1,
+                    };
+                    self.push(n);
+                }
+                "pop" => {
+                    let n = match items.get(1).and_then(Sexp::sym) {
+                        Some(s) => s
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid pop count '{s}'"))?,
+                        None => 1,
+                    };
+                    self.pop(n)?;
+                }
+                "declare-const" => {
+                    if items.len() != 3 {
+                        return Err("declare-const expects 2 args".to_string());
+                    }
+                    let name = items[1]
+                        .sym()
+                        .ok_or_else(|| "declare-const name must be symbol".to_string())?;
+                    match self.ctx.parse_sort(&items[2]) {
+                        Ok(sort) => {
+                            let prev = self.ctx.declare_var(name, sort);
+                            if let Some(f) = self.frames.last_mut() {
+                                f.saved_globals.push((name.to_string(), prev));
+                            }
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            self.unsupported_reason = Some(u.0);
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
+                    }
+                }
+                "declare-fun" => {
+                    if items.len() != 4 {
+                        return Err("declare-fun expects 3 args".to_string());
+                    }
+                    let name = items[1]
+                        .sym()
+                        .ok_or_else(|| "declare-fun name must be symbol".to_string())?;
+                    let arg_sorts = items[2]
+                        .as_list()
+                        .ok_or_else(|| "declare-fun arg sorts must be list".to_string())?;
+                    if !arg_sorts.is_empty() {
+                        self.unsupported_reason = Some(format!(
+                            "uninterpreted function '{name}' with arity {} not supported",
+                            arg_sorts.len()
+                        ));
+                        continue;
+                    }
+                    match self.ctx.parse_sort(&items[3]) {
+                        Ok(sort) => {
+                            let prev = self.ctx.declare_var(name, sort);
+                            if let Some(f) = self.frames.last_mut() {
+                                f.saved_globals.push((name.to_string(), prev));
+                            }
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            self.unsupported_reason = Some(u.0);
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
+                    }
+                }
+                "define-fun" => {
+                    if items.len() != 5 {
+                        return Err("define-fun expects 4 args".to_string());
+                    }
+                    let name = items[1]
+                        .sym()
+                        .ok_or_else(|| "define-fun name must be symbol".to_string())?;
+                    let params_list = items[2]
+                        .as_list()
+                        .ok_or_else(|| "define-fun params must be list".to_string())?;
+                    match self.ctx.parse_sort(&items[3]) {
+                        Ok(_) => {}
+                        Err(LowerError::Unsupported(u)) => {
+                            self.unsupported_reason = Some(u.0);
+                            continue;
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
+                    }
+                    if params_list.is_empty() {
+                        if self.unsupported_reason.is_some() {
+                            continue;
+                        }
+                        match self.ctx.lower_term(&items[4]) {
+                            Ok(val) => {
+                                let prev = self.ctx.globals.insert(name.to_string(), val);
+                                if let Some(f) = self.frames.last_mut() {
+                                    f.saved_globals.push((name.to_string(), prev));
+                                }
+                            }
+                            Err(LowerError::Unsupported(u)) => {
+                                self.unsupported_reason = Some(u.0);
+                            }
+                            Err(LowerError::Parse(e)) => return Err(e),
+                        }
+                    } else {
+                        let mut pnames = Vec::with_capacity(params_list.len());
+                        for p in params_list {
+                            let pair = p
+                                .as_list()
+                                .ok_or_else(|| "define-fun param must be (name sort)".to_string())?;
+                            if pair.len() != 2 {
+                                return Err("define-fun param must have 2 elements".to_string());
+                            }
+                            pnames.push(
+                                pair[0]
+                                    .sym()
+                                    .ok_or_else(|| {
+                                        "define-fun param name must be symbol".to_string()
+                                    })?
+                                    .to_string(),
+                            );
+                        }
+                        let prev = self.ctx.macros.insert(
+                            name.to_string(),
+                            MacroDef {
+                                params: pnames,
+                                body: OwnedSexp::from_sexp(&items[4]),
+                            },
+                        );
+                        if let Some(f) = self.frames.last_mut() {
+                            f.saved_macros.push((name.to_string(), prev));
+                        }
+                    }
+                }
+                "assert" => {
+                    if items.len() != 2 {
+                        return Err("assert expects 1 arg".to_string());
+                    }
+                    if self.unsupported_reason.is_some() {
+                        continue;
+                    }
+                    match self.ctx.lower_term(&items[1]) {
+                        Ok(val) => {
+                            let sig = val.as_bool()?;
+                            self.assert_signal(sig);
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            self.unsupported_reason = Some(u.0);
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
+                    }
+                }
+                "check-sat" => {
+                    results.push(self.check_sat(timeout_ms, produce_model));
+                }
+                other => {
+                    self.unsupported_reason = Some(format!("unsupported SMT-LIB2 command '{other}'"));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Fast batch path for high-query-count loops (e.g. `walker compact` 2,048 queries on one DAG):
+    /// pushes a temporary frame, asserts each query expression, solves incrementally reusing
+    /// learned CDCL clauses, and pops cleanly.
+    pub fn check_batch(
+        &mut self,
+        queries: &[String],
+        timeout_ms: u64,
+        produce_model: bool,
+    ) -> Result<Vec<SessionCheckResult>, String> {
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            self.push(1);
+            let parsed = parse_commands(q)?;
+            let mut ran_check = false;
+            for node in &parsed {
+                let is_cmd = node
+                    .as_list()
+                    .and_then(|l| l.first())
+                    .and_then(Sexp::sym)
+                    .is_some_and(|h| {
+                        matches!(
+                            h,
+                            "assert" | "define-fun" | "declare-const" | "declare-fun" | "check-sat"
+                        )
+                    });
+                if is_cmd {
+                    let res = self.exec_commands(std::slice::from_ref(node), timeout_ms, produce_model)?;
+                    if let Some(last) = res.into_iter().last() {
+                        out.push(last);
+                        ran_check = true;
+                    }
+                } else if self.unsupported_reason.is_none() {
+                    match self.ctx.lower_term(node) {
+                        Ok(val) => {
+                            let sig = val.as_bool()?;
+                            self.assert_signal(sig);
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            self.unsupported_reason = Some(u.0);
+                        }
+                        Err(LowerError::Parse(e)) => {
+                            let _ = self.pop(1);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if !ran_check {
+                out.push(self.check_sat(timeout_ms, produce_model));
+            }
+            self.pop(1)?;
+        }
+        Ok(out)
+    }
+}
+
+impl Default for Smt2Session {
+    fn default() -> Self {
+        Self::new()
     }
 }

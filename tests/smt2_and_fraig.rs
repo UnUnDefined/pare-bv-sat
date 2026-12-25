@@ -768,6 +768,228 @@ fn smt2_untrusted_cut_lemmas_emitted_bottom_up_and_sound() {
         pare_bv_sat::smt2_parser::solve_smt2_full(&full_smt, 5000, false, true, true, 1).unwrap();
     assert_eq!(seq_res.status, SolveStatus::Unsat);
     assert_eq!(seq_res.cuts.len(), res.cuts.len());
+    // Also verify the pruned symbol-substituted cut_plan!
+    assert!(
+        !res.cut_plan.is_empty(),
+        "expected non-empty cut_plan for 2-stage 256-bit SIMD miter"
+    );
+    for (idx, sub_smt) in res.cut_plan.iter().enumerate() {
+        let sub_res = solve_smt2(sub_smt, 5000, false, true).unwrap();
+        assert_eq!(
+            sub_res.status,
+            SolveStatus::Unsat,
+            "cut_plan step {idx} failed:\n{sub_smt}"
+        );
+    }
 }
+
+#[test]
+fn smt2_incremental_session_push_pop_and_walker_batch() {
+    use pare_bv_sat::smt2_parser::Smt2Session;
+
+    let base = r#"
+(set-logic QF_AUFBV)
+(declare-fun |x| () (_ BitVec 32))
+(declare-fun |y| () (_ BitVec 32))
+(define-fun s () (_ BitVec 32) (bvadd |x| |y|))
+(assert (bvule |x| (_ bv100 32)))
+(assert (bvule |y| (_ bv100 32)))
+"#;
+    let mut sess = Smt2Session::new();
+    sess.exec_smt2(base, 5000, false).unwrap();
+    assert_eq!(sess.depth(), 0);
+
+    // Push frame 1: impossible sum > 200 -> UNSAT
+    let r1 = sess
+        .exec_smt2("(push 1)(assert (bvugt s (_ bv200 32)))(check-sat)(pop 1)", 5000, false)
+        .unwrap();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].status, SolveStatus::Unsat);
+    assert_eq!(sess.depth(), 0);
+
+    // Push frame 2: feasible sum == 150 -> SAT with valid model x + y == 150, x <= 100, y <= 100!
+    let r2 = sess
+        .exec_smt2("(push 1)(assert (= s (_ bv150 32)))(check-sat)(pop 1)", 5000, true)
+        .unwrap();
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0].status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hx) = r2[0].model["x"] else { panic!("missing x") };
+    let ModelVal::BvHex(ref hy) = r2[0].model["y"] else { panic!("missing y") };
+    let vx = u32::from_str_radix(&hx[2..], 16).unwrap();
+    let vy = u32::from_str_radix(&hy[2..], 16).unwrap();
+    assert!(vx <= 100 && vy <= 100 && vx.wrapping_add(vy) == 150);
+
+    // Walker-compact-style batch: 256 small queries on the same shared base DAG!
+    let queries: Vec<String> = (0u32..256)
+        .map(|k| format!("(= s (_ bv{k} 32))"))
+        .collect();
+    let batch = sess.check_batch(&queries, 5000, false).unwrap();
+    assert_eq!(batch.len(), 256);
+    for (k, r) in batch.iter().enumerate() {
+        let expected = if k <= 200 {
+            SolveStatus::Sat
+        } else {
+            SolveStatus::Unsat
+        };
+        assert_eq!(r.status, expected, "batch query k={k} mismatch");
+    }
+
+    // Also verify push/pop inside a single `solve_smt2` script!
+    let inline_pp = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 16))
+(push 1)
+(assert (= a (_ bv5 16)))
+(assert (= a (_ bv6 16)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= a (_ bv7 16)))
+(check-sat)
+(pop 1)
+"#;
+    let res_pp = solve_smt2(inline_pp, 5000, true, true).unwrap();
+    assert_eq!(res_pp.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref ha) = res_pp.model["a"] else { panic!("missing a") };
+    assert_eq!(u16::from_str_radix(&ha[2..], 16).unwrap(), 7);
+}
+
+#[test]
+fn smt2_ring_poly_and_multilimb_mulx_adcx_adox_128bit() {
+    // 1. 64-bit nonlinear distributive polynomial identity (`L2_bvmul` style):
+    //    `(a + b) * (c + d) == a*c + a*d + b*c + b*d` (mod 2^64) -> instant UNSAT via RingPoly!
+    let q_poly = r#"
+(set-logic QF_BV)
+(declare-fun |a| () (_ BitVec 64))
+(declare-fun |b| () (_ BitVec 64))
+(declare-fun |c| () (_ BitVec 64))
+(declare-fun |d| () (_ BitVec 64))
+(define-fun lhs () (_ BitVec 64) (bvmul (bvadd |a| |b|) (bvadd |c| |d|)))
+(define-fun rhs () (_ BitVec 64)
+  (bvadd (bvmul |a| |c|) (bvadd (bvmul |a| |d|) (bvadd (bvmul |b| |c|) (bvmul |b| |d|)))))
+(assert (distinct lhs rhs))
+(check-sat)
+"#;
+    let r_poly = solve_smt2(q_poly, 5000, false, true).unwrap();
+    assert_eq!(r_poly.status, SolveStatus::Unsat);
+    assert!(
+        r_poly.elapsed_us < 100_000,
+        "expected 64-bit polynomial collapse < 100ms, got {} us",
+        r_poly.elapsed_us
+    );
+
+    // 2. 128-bit x86 MULX + ADCX + ADOX 2-limb multiplication equivalence:
+    //    `old` = schoolbook 64-bit limbs `concat(P0[127:64] + a0*b1 + a1*b0, P0[63:0])`
+    //    `new` = full 128-bit product `concat(a1, a0) * concat(b1, b0)`
+    //    Both collapse to the IDENTICAL 128-bit RingPoly via carry-chain recombination!
+    let q_mulx = r#"
+(set-logic QF_BV)
+(declare-fun |a0| () (_ BitVec 64))
+(declare-fun |a1| () (_ BitVec 64))
+(declare-fun |b0| () (_ BitVec 64))
+(declare-fun |b1| () (_ BitVec 64))
+(define-fun p0 () (_ BitVec 128) (bvmul ((_ zero_extend 64) |a0|) ((_ zero_extend 64) |b0|)))
+(define-fun p0_lo () (_ BitVec 64) ((_ extract 63 0) p0))
+(define-fun p0_hi () (_ BitVec 64) ((_ extract 127 64) p0))
+(define-fun hi_limb () (_ BitVec 64) (bvadd p0_hi (bvadd (bvmul |a0| |b1|) (bvmul |a1| |b0|))))
+(define-fun old_128 () (_ BitVec 128) (concat hi_limb p0_lo))
+(define-fun new_128 () (_ BitVec 128) (bvmul (concat |a1| |a0|) (concat |b1| |b0|)))
+(assert (distinct old_128 new_128))
+(check-sat)
+"#;
+    let r_mulx = solve_smt2(q_mulx, 5000, false, true).unwrap();
+    assert_eq!(r_mulx.status, SolveStatus::Unsat);
+    assert!(
+        r_mulx.elapsed_us < 200_000,
+        "expected 128-bit MULX/ADCX carry-chain collapse < 200ms, got {} us",
+        r_mulx.elapsed_us
+    );
+
+    // 3. 128-bit 2-limb ADCX addition with carry-bit `S = zext1(a0) + zext1(b0)`:
+    //    `concat(a1 + b1 + zext63(S[64:64]), S[63:0]) == concat(a1, a0) + concat(b1, b0)`
+    //    PLUS adversarial mutant (dropping the carry!) MUST return SAT!
+    let q_adcx = r#"
+(set-logic QF_BV)
+(declare-fun |a0| () (_ BitVec 64))
+(declare-fun |a1| () (_ BitVec 64))
+(declare-fun |b0| () (_ BitVec 64))
+(declare-fun |b1| () (_ BitVec 64))
+(define-fun s65 () (_ BitVec 65) (bvadd ((_ zero_extend 1) |a0|) ((_ zero_extend 1) |b0|)))
+(define-fun lo () (_ BitVec 64) ((_ extract 63 0) s65))
+(define-fun cf () (_ BitVec 64) ((_ zero_extend 63) ((_ extract 64 64) s65)))
+(define-fun hi () (_ BitVec 64) (bvadd (bvadd |a1| |b1|) cf))
+(assert (distinct (concat hi lo) (bvadd (concat |a1| |a0|) (concat |b1| |b0|))))
+(check-sat)
+"#;
+    assert_eq!(
+        solve_smt2(q_adcx, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+
+    // Mutant: drop `cf` -> MUST be SAT!
+    let q_adcx_bug = q_adcx.replace("(bvadd (bvadd |a1| |b1|) cf)", "(bvadd |a1| |b1|)");
+    assert_eq!(
+        solve_smt2(&q_adcx_bug, 5000, false, true).unwrap().status,
+        SolveStatus::Sat
+    );
+}
+
+#[test]
+fn smt2_family5_pointer_bounds_no_wrap_and_sat_model_sound() {
+    // 1. Classic x86-64 page-safety / pointer no-wrap guard:
+    //    `base <= 0x00007ffffffff000 /\ len <= 0x1000` => `base + len` CANNOT wrap (`bvult(base+len, base)` is UNSAT!)
+    let q_nowrap = r#"
+(set-logic QF_BV)
+(declare-fun |base| () (_ BitVec 64))
+(declare-fun |len| () (_ BitVec 64))
+(assert (bvule |base| #x00007ffffffff000))
+(assert (bvule |len|  #x0000000000001000))
+(assert (bvult (bvadd |base| |len|) |base|))
+(check-sat)
+"#;
+    let r_nw = solve_smt2(q_nowrap, 5000, false, true).unwrap();
+    assert_eq!(r_nw.status, SolveStatus::Unsat);
+    assert!(
+        r_nw.elapsed_us < 20_000,
+        "expected Family-5 no-wrap guard < 20ms, got {} us",
+        r_nw.elapsed_us
+    );
+
+    // 2. Contradictory bounds -> instant UNSAT!
+    let q_contra = r#"
+(set-logic QF_BV)
+(declare-const p (_ BitVec 64))
+(assert (bvuge p (_ bv1000 64)))
+(assert (bvult p (_ bv500 64)))
+(check-sat)
+"#;
+    assert_eq!(
+        solve_smt2(q_contra, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+
+    // 3. CRITICAL SAT MODEL CHECK: ensure `bypass_interval_cmp` keeps bound preconditions
+    //    100% enforced on SAT queries so the returned model NEVER violates `base <= 0x100`!
+    let q_sat = r#"
+(set-logic QF_BV)
+(declare-fun |base| () (_ BitVec 64))
+(declare-fun |len| () (_ BitVec 64))
+(assert (bvule |base| (_ bv256 64)))
+(assert (bvule |len| (_ bv16 64)))
+(assert (= (bvadd |base| |len|) (_ bv261 64)))
+(check-sat)
+"#;
+    let r_sat = solve_smt2(q_sat, 5000, true, true).unwrap();
+    assert_eq!(r_sat.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hb) = r_sat.model["base"] else { panic!("missing base") };
+    let ModelVal::BvHex(ref hl) = r_sat.model["len"] else { panic!("missing len") };
+    let vb = u64::from_str_radix(&hb[2..], 16).unwrap();
+    let vl = u64::from_str_radix(&hl[2..], 16).unwrap();
+    assert!(
+        vb <= 256 && vl <= 16 && vb + vl == 261,
+        "SAT model violated Family-5 precondition bounds: base={vb}, len={vl}"
+    );
+}
+
 
 

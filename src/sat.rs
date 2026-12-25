@@ -191,6 +191,7 @@ pub struct SatSolver {
     level: Vec<u32>,
     reason: Vec<u32>,
     saved_phase: Vec<bool>,
+    best_phase: Vec<bool>,
     activity: Vec<f64>,
     seen: Vec<u32>,
     seen_stamp: u32,
@@ -202,6 +203,7 @@ pub struct SatSolver {
     trail: Vec<Lit>,
     trail_lim: Vec<usize>,
     qhead: usize,
+    best_trail_len: usize,
 
     // Clause database
     lit_pool: Vec<Lit>,
@@ -210,11 +212,14 @@ pub struct SatSolver {
     num_learnts_active: usize,
     max_learnts: f64,
 
-    // Activity decay
+    // Activity decay & Glucose LBD EMAs / Rephasing
     var_inc: f64,
     var_decay: f64,
     cla_inc: f32,
     cla_decay: f32,
+    lbd_fast_ema: f64,
+    lbd_slow_ema: f64,
+    rephase_count: u64,
 
     // Scratch buffers for analysis (zero per-conflict allocation)
     learnt_buf: Vec<Lit>,
@@ -235,6 +240,7 @@ impl SatSolver {
             level: Vec::new(),
             reason: Vec::new(),
             saved_phase: Vec::new(),
+            best_phase: Vec::new(),
             activity: Vec::new(),
             seen: Vec::new(),
             seen_stamp: 0,
@@ -244,6 +250,7 @@ impl SatSolver {
             trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
+            best_trail_len: 0,
             lit_pool: Vec::new(),
             clauses: Vec::new(),
             watches: Vec::new(),
@@ -253,6 +260,9 @@ impl SatSolver {
             var_decay: 0.95,
             cla_inc: 1.0,
             cla_decay: 0.999,
+            lbd_fast_ema: 0.0,
+            lbd_slow_ema: 0.0,
+            rephase_count: 0,
             learnt_buf: Vec::with_capacity(64),
             analyze_stack: Vec::with_capacity(64),
             min_temp: Vec::with_capacity(64),
@@ -288,6 +298,7 @@ impl SatSolver {
         self.level.push(0);
         self.reason.push(REASON_DECISION);
         self.saved_phase.push(false);
+        self.best_phase.push(false);
         self.activity.push(0.0);
         self.seen.push(0);
         self.level_mark.push(0);
@@ -901,6 +912,97 @@ impl SatSolver {
         self.solve_with_assumptions_deadline(assumptions, max_conflicts, None)
     }
 
+    /// Periodically rephase saved polarities (CaDiCaL/Kissat style) to escape bad phase basins.
+    fn rephase(&mut self) {
+        self.rephase_count += 1;
+        match self.rephase_count % 5 {
+            0 | 3 => {
+                // Target phase: copy best-seen trail phases!
+                self.saved_phase.copy_from_slice(&self.best_phase);
+            }
+            1 => {
+                for p in &mut self.saved_phase {
+                    *p = false;
+                }
+            }
+            2 => {
+                for p in &mut self.saved_phase {
+                    *p = true;
+                }
+            }
+            _ => {
+                for p in &mut self.saved_phase {
+                    *p = !*p;
+                }
+            }
+        }
+    }
+
+    /// DRAT-sound root-level failed-literal probing on top-activity unassigned variables.
+    /// Returns `false` if root-level UNSAT is derived!
+    fn probe_failed_literals(&mut self, max_candidates: usize) -> bool {
+        debug_assert_eq!(self.decision_level(), 0);
+        if !self.ok {
+            return false;
+        }
+        // Pick up to `max_candidates` highest-activity unassigned variables.
+        let mut cands: Vec<usize> = (0..self.num_vars)
+            .filter(|&v| self.assigns[v] == 0)
+            .collect();
+        if cands.is_empty() {
+            return true;
+        }
+        if cands.len() > max_candidates {
+            cands.select_nth_unstable_by(max_candidates, |&a, &b| {
+                self.activity[b]
+                    .partial_cmp(&self.activity[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            cands.truncate(max_candidates);
+        }
+
+        for v in cands {
+            if self.assigns[v] != 0 {
+                continue;
+            }
+            for sign in [false, true] {
+                if self.assigns[v] != 0 {
+                    break;
+                }
+                let probe_lit = if sign { Lit::pos(v) } else { Lit::neg_var(v) };
+                self.new_decision_level();
+                self.enqueue(probe_lit, REASON_DECISION);
+                let conflicted = self.propagate().is_some();
+                self.cancel_until(0);
+                if conflicted {
+                    // `probe_lit` directly causes a BCP conflict -> `!probe_lit` is a 1-step RUP unit!
+                    let forced = probe_lit.neg();
+                    if let Some(ref mut p) = self.proof {
+                        p.steps.push(ProofStep::Add(vec![forced]));
+                    }
+                    if self.lit_val(forced) == -1 {
+                        if let Some(ref mut p) = self.proof {
+                            p.steps.push(ProofStep::Add(Vec::new()));
+                        }
+                        self.ok = false;
+                        return false;
+                    }
+                    if self.lit_val(forced) == 0 {
+                        self.enqueue(forced, REASON_DECISION);
+                        if self.propagate().is_some() {
+                            if let Some(ref mut p) = self.proof {
+                                p.steps.push(ProofStep::Add(Vec::new()));
+                            }
+                            self.ok = false;
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Solve under optional assumption literals, conflict budget, and real wall-clock deadline.
     pub fn solve_with_assumptions_deadline(
         &mut self,
@@ -921,7 +1023,14 @@ impl SatSolver {
         let start_conflicts = self.stats.conflicts;
         let mut restart_idx = 0u64;
         let mut conflicts_since_restart = 0u64;
-        let mut restart_limit = luby(restart_idx) * 64;
+        let mut stable_restart_limit = luby(restart_idx) * 256;
+        let mut focused_mode = true;
+        let mut mode_switch_at = start_conflicts + 1_500;
+        let mut mode_span = 1_500u64;
+        let mut next_rephase = start_conflicts + 1_000;
+        let mut rephase_span = 1_000u64;
+        let mut next_probe = start_conflicts + 1_000;
+        self.best_trail_len = self.trail.len();
 
         loop {
             if let Some(conflict) = self.propagate() {
@@ -936,9 +1045,27 @@ impl SatSolver {
                     return SolveStatus::Unsat;
                 }
 
+                // Snapshot target phases whenever we reach a new longest conflict-free trail!
+                if self.trail.len() > self.best_trail_len {
+                    self.best_trail_len = self.trail.len();
+                    for &lit in &self.trail {
+                        self.best_phase[lit.var()] = !lit.is_neg();
+                    }
+                }
+
                 let (bt_level, lbd) = self.analyze(conflict);
                 let learnt = self.learnt_buf.clone();
                 self.stats.learnt_clauses += 1;
+
+                // Update Glucose fast/slow LBD EMAs.
+                let lbd_f = lbd as f64;
+                if self.lbd_slow_ema == 0.0 {
+                    self.lbd_fast_ema = lbd_f;
+                    self.lbd_slow_ema = lbd_f;
+                } else {
+                    self.lbd_fast_ema += (lbd_f - self.lbd_fast_ema) * (1.0 / 32.0);
+                    self.lbd_slow_ema += (lbd_f - self.lbd_slow_ema) * (1.0 / 100_000.0);
+                }
 
                 if let Some(ref mut p) = self.proof {
                     p.steps.push(ProofStep::Add(learnt.clone()));
@@ -986,13 +1113,45 @@ impl SatSolver {
                     }
                 }
             } else {
-                // No conflict: check restarts and DB reduction.
-                if conflicts_since_restart >= restart_limit {
+                // Alternate between focused (agile Glucose EMA restarts) and stable (Luby + target phases).
+                if self.stats.conflicts >= mode_switch_at {
+                    focused_mode = !focused_mode;
+                    mode_span = (mode_span.saturating_mul(3) / 2).min(40_000);
+                    mode_switch_at = self.stats.conflicts + mode_span;
+                    self.cancel_until(0);
+                }
+
+                let should_restart = if focused_mode {
+                    conflicts_since_restart >= 50 && self.lbd_fast_ema * 0.80 > self.lbd_slow_ema
+                } else {
+                    conflicts_since_restart >= stable_restart_limit
+                };
+                if should_restart {
                     self.stats.restarts += 1;
                     conflicts_since_restart = 0;
-                    restart_idx += 1;
-                    restart_limit = luby(restart_idx) * 64;
+                    if !focused_mode {
+                        restart_idx += 1;
+                        stable_restart_limit = luby(restart_idx) * 256;
+                    }
                     self.cancel_until(0);
+
+                    // Periodic target-phase rephasing at level 0.
+                    if self.stats.conflicts >= next_rephase {
+                        self.rephase();
+                        rephase_span = (rephase_span + 500).min(12_000);
+                        next_rephase = self.stats.conflicts + rephase_span;
+                    }
+
+                    // Periodic DRAT-sound failed-literal probing at level 0 (only when no assumptions).
+                    if assumptions.is_empty()
+                        && self.num_vars >= 128
+                        && self.stats.conflicts >= next_probe
+                    {
+                        next_probe = self.stats.conflicts + 12_000;
+                        if !self.probe_failed_literals(64) {
+                            return SolveStatus::Unsat;
+                        }
+                    }
                     continue;
                 }
 

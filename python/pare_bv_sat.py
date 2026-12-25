@@ -177,3 +177,48 @@ class PareBvSatClient:
         if max_threads is not None:
             req["max_threads"] = max_threads
         return self.call(req)
+
+    def session_open(self, base_smt2: str = "") -> int:
+        """Open a persistent incremental SMT-LIB2 session preloaded with `base_smt2`."""
+        return int(self.call({"cmd": "session_open", "smt2": base_smt2})["session_id"])
+
+    def session_exec(
+        self,
+        session_id: int,
+        smt2: str,
+        *,
+        timeout_ms: int = 5_000,
+        produce_model: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            {
+                "cmd": "session_exec",
+                "session_id": session_id,
+                "smt2": smt2,
+                "timeout_ms": timeout_ms,
+                "produce_model": produce_model,
+            }
+        )
+
+    def session_batch(
+        self,
+        session_id: int,
+        queries: list[str],
+        *,
+        timeout_ms: int = 5_000,
+        produce_model: bool = False,
+    ) -> dict[str, Any]:
+        """Run a batch of push/assert/check-sat/pop queries on one shared base DAG."""
+        return self.call(
+            {
+                "cmd": "session_batch",
+                "session_id": session_id,
+                "queries": queries,
+                "timeout_ms": timeout_ms,
+                "produce_model": produce_model,
+            }
+        )
+
+    def session_close(self, session_id: int) -> None:
+        self.call({"cmd": "session_close", "session_id": session_id})
+

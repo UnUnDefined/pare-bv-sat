@@ -9,4 +9,5 @@ pub mod ring;
 pub mod sat;
 pub mod smt2;
 pub mod smt2_parser;
+pub mod smt2_ring;
 pub mod superopt;
