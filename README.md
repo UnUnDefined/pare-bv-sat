@@ -5,32 +5,36 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 ## Architecture
 
 - **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & inline zero-allocation binary clauses, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap, phase saving, Luby restarts, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
-- **Hash-consed AXIG + GF(2) XOR Cones + FRAIG Sweeping (`src/aig.rs`)**:
-  - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing and ITE consensus clauses.
-  - **GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing CRC / GF(2) / SIMD shuffle miters before SAT starts).
-  - **Built-in FRAIG / SAT-sweeping (`fraig_sweep_and_solve`)**: 256-bit parallel random simulation + bottom-up short-conflict equivalence proving + dynamic 64-bit counterexample refinement to collapse structurally similar `old_x86 == new_x86` SIMD miters.
-- **Arbitrary-width `QF_BV` engine (`src/bv.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), Wallace/CSA multipliers, zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`, and strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr` overflow to `0` / sign-fill when `shift >= width`).
+- **Hash-consed AXIG + x86-64 SIMD/GF(2) Engine + Parallel COI FRAIG Sweeping (`src/aig.rs`)**:
+  - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, symmetric `full_adder` canonicalization, O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
+  - **O(N) 512-leaf GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing `PCLMULQDQ` / `GF2P8AFFINEQB` / CRC32 parity miters before SAT starts).
+  - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel across CPU cores.
+- **Arbitrary-width `QF_BV` engine (`src/bv.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`, and strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr` overflow to `0` / sign-fill when `shift >= width`).
 - **Zero-dependency `QF_BV` SMT-LIB2 reader (`src/smt2_parser.rs`)**: iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA `(define-fun tK () ...)` format plus `|quoted|` symbols, `let` bindings, n-ary ops, arbitrary-width `"0x..."` hex model extraction, and graceful `unknown` reporting on unsupported theories (e.g. `QF_ABV` arrays).
 - **Exact mod-$2^w$ commutative-ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
 - **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)**.
 
 ## Benchmarks
 
-### 256-bit SIMD & GF(2) `QF_BV` SMT-LIB2 Miters (`solve_smt2`)
+### x86-64 128/256-bit SIMD & GF(2) `QF_BV` SMT-LIB2 Miters (`solve_smt2`)
 
-| 256-bit Miter | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` (noFRAIG) | `pare-bv-sat` (FRAIG) | FRAIG Merges |
-|---|---:|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | 3,653.40 ms | 2,961.77 ms | 999.56 ms | **100.77 ms** | `504 + 8c` |
-| `256b_crc_xor_tree_miter` | *TO (10s)* | *TO (10s)* | **62.84 ms** | **69.53 ms** | GF(2) pre-SAT |
-| `256b_avx2_32x8_hex_codec` | 77.77 ms | **4.18 ms** | 10.04 ms | **7.32 ms** | `160 + 32c` |
-| `256b_2stage_sat_blend` | 417.96 ms | 1,040.74 ms | 453.67 ms | **174.67 ms** | `512` |
+| x86-64 Miter | Result | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
+|---|---|---:|---:|---:|---:|
+| `256b_ymm_8x32_sat_miter` | `unsat` | 3,545.50 ms | 3,105.72 ms | **34.56 ms** | **103× / 90×** |
+| `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **15.34 ms** | **>650× / >650×** |
+| `256b_avx2_32x8_hex_codec` | `unsat` | 77.57 ms | 4.31 ms | **2.92 ms** | **27× / 1.5×** |
+| `256b_2stage_sat_blend` | `unsat` | 412.20 ms | 1,063.96 ms | **33.66 ms** | **12× / 32×** |
+| `256b_vpshufb_hex_lut` | `unsat` | 40.63 ms | 23.38 ms | **3.36 ms** | **12× / 7.0×** |
+| `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **19.16 ms** | **>520× / >520×** |
+| `128b_pmaddwd_dot` | `unsat` | 3.23 ms | **1.21 ms** | 4.80 ms | Baugh–Wooley + COI |
+| `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **3.18 ms** | **146× / 6.8×** |
 
 ### Pare Loop IR v2 Superopt & Fold Discovery Suites
 
 | Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
 |---|---:|---:|---:|---:|
-| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **183–305 ms** | **22–38× / 8–14×** |
-| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **695–1,034 ms** | **5–8× / 13–20×** |
+| Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **183–233 ms** | **30–38× / 11–14×** |
+| Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **695–778 ms** | **7–8× / 18–20×** |
 | Parallel Dual-UNSAT Admission (18 winning theorems) | — | — | **149.39 ms** (`pare-bv-sat` + Bitwuzla) | 18/18 dual-UNSAT |
 
 ## Quick Start

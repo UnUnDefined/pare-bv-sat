@@ -317,3 +317,315 @@ fn smt2_respects_wall_clock_timeout() {
         "timeout_ms=120 took too long: {elapsed_ms} ms"
     );
 }
+
+#[test]
+fn x86_baugh_wooley_exhaustive_4bit_signed_and_mixed() {
+    // Exhaustively test every (a, b) in 0..16 x 0..16 for:
+    //  1) sign_extend(4->8, a) * sign_extend(4->8, b)  [PMADDWD style: iN * iN -> i2N]
+    //  2) zero_extend(4->8, a) * sign_extend(4->8, b)  [PMADDUBSW style: uN * iN -> i2N]
+    //  3) sign_extend(4->8, a) * zero_extend(4->8, b)  [symmetric mixed]
+    //  4) sign_extend(1->8, s) * sign_extend(4->8, b)  [ka == 1 edge case!]
+    for a in 0u8..16 {
+        let sa = if a >= 8 { (a as i16) - 16 } else { a as i16 };
+        let ua = a as i16;
+        let s1 = if (a & 1) != 0 { -1i16 } else { 0i16 };
+        for b in 0u8..16 {
+            let sb = if b >= 8 { (b as i16) - 16 } else { b as i16 };
+            let ub = b as i16;
+
+            let exp_ss = (sa * sb).rem_euclid(256) as u8;
+            let exp_us = (ua * sb).rem_euclid(256) as u8;
+            let exp_su = (sa * ub).rem_euclid(256) as u8;
+            let exp_1s = (s1 * sb).rem_euclid(256) as u8;
+
+            let smt = format!(
+                "(set-logic QF_BV)
+                 (declare-const a (_ BitVec 4))
+                 (declare-const b (_ BitVec 4))
+                 (assert (= a (_ bv{a} 4)))
+                 (assert (= b (_ bv{b} 4)))
+                 (define-fun sa () (_ BitVec 8) ((_ sign_extend 4) a))
+                 (define-fun ua () (_ BitVec 8) ((_ zero_extend 4) a))
+                 (define-fun sb () (_ BitVec 8) ((_ sign_extend 4) b))
+                 (define-fun ub () (_ BitVec 8) ((_ zero_extend 4) b))
+                 (define-fun s1 () (_ BitVec 8) ((_ sign_extend 7) ((_ extract 0 0) a)))
+                 (assert (or
+                   (distinct (bvmul sa sb) (_ bv{exp_ss} 8))
+                   (distinct (bvmul ua sb) (_ bv{exp_us} 8))
+                   (distinct (bvmul sa ub) (_ bv{exp_su} 8))
+                   (distinct (bvmul s1 sb) (_ bv{exp_1s} 8))))
+                 (check-sat)"
+            );
+            let res = solve_smt2(&smt, 5000, false, false).unwrap();
+            assert_eq!(
+                res.status,
+                SolveStatus::Unsat,
+                "Baugh-Wooley mismatch for a={a} (sa={sa}), b={b} (sb={sb})"
+            );
+        }
+    }
+
+    // Also prove full symbolic equivalence against raw two's-complement bit-blasting at 4->8 bits:
+    // `(sext(a) + sext(c)) * sext(b) == sext(a)*sext(b) + sext(c)*sext(b)` (symbolic inputs!)
+    let sym_smt = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 4))
+(declare-const b (_ BitVec 4))
+(declare-const c (_ BitVec 4))
+(define-fun sa () (_ BitVec 8) ((_ sign_extend 4) a))
+(define-fun sb () (_ BitVec 8) ((_ sign_extend 4) b))
+(define-fun sc () (_ BitVec 8) ((_ sign_extend 4) c))
+(define-fun ub () (_ BitVec 8) ((_ zero_extend 4) b))
+(assert (or
+  (distinct (bvmul (bvadd sa sc) sb) (bvadd (bvmul sa sb) (bvmul sc sb)))
+  (distinct (bvmul (bvadd sa sc) ub) (bvadd (bvmul sa ub) (bvmul sc ub)))))
+(check-sat)
+"#;
+    assert_eq!(
+        solve_smt2(sym_smt, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+}
+
+#[test]
+fn x86_pmaddwd_128bit_coi_and_baugh_wooley() {
+    // 128-bit x86 PMADDWD equivalence across 4 independent 32-bit lanes (each lane adds
+    // two i16*i16 -> i32 sign-extended products). Tests Baugh-Wooley + COI parallel lanes!
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str("(declare-fun |xmm_a| () (_ BitVec 128))\n");
+    smt.push_str("(declare-fun |xmm_b| () (_ BitVec 128))\n");
+    let mut old_lanes = Vec::new();
+    let mut new_lanes = Vec::new();
+    for lane in 0..4 {
+        let e0_lo = lane * 32;
+        let e0_hi = e0_lo + 15;
+        let e1_lo = e0_lo + 16;
+        let e1_hi = e0_lo + 31;
+        smt.push_str(&format!(
+            "(define-fun a{lane}_0 () (_ BitVec 32) ((_ sign_extend 16) ((_ extract {e0_hi} {e0_lo}) |xmm_a|)))\n\
+             (define-fun a{lane}_1 () (_ BitVec 32) ((_ sign_extend 16) ((_ extract {e1_hi} {e1_lo}) |xmm_a|)))\n\
+             (define-fun b{lane}_0 () (_ BitVec 32) ((_ sign_extend 16) ((_ extract {e0_hi} {e0_lo}) |xmm_b|)))\n\
+             (define-fun b{lane}_1 () (_ BitVec 32) ((_ sign_extend 16) ((_ extract {e1_hi} {e1_lo}) |xmm_b|)))\n\
+             (define-fun old_{lane} () (_ BitVec 32) (bvadd (bvmul a{lane}_0 b{lane}_0) (bvmul a{lane}_1 b{lane}_1)))\n\
+             (define-fun new_{lane} () (_ BitVec 32) (bvadd (bvmul b{lane}_1 a{lane}_1) (bvmul b{lane}_0 a{lane}_0)))\n"
+        ));
+        old_lanes.push(format!("old_{lane}"));
+        new_lanes.push(format!("new_{lane}"));
+    }
+    old_lanes.reverse();
+    new_lanes.reverse();
+    smt.push_str(&format!(
+        "(define-fun old_xmm () (_ BitVec 128) (concat {}))\n\
+         (define-fun new_xmm () (_ BitVec 128) (concat {}))\n\
+         (assert (distinct old_xmm new_xmm))\n(check-sat)\n",
+        old_lanes.join(" "),
+        new_lanes.join(" ")
+    ));
+    let res = solve_smt2(&smt, 5000, false, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+}
+
+#[test]
+fn x86_pshufb_4level_mux_cofactor_and_coi() {
+    // Models x86 PSHUFB 16-byte ASCII hex LUT (4-level nested ITE mux tree per byte)
+    // vs scalar branchy hex conversion `if n < 10 { n + '0' } else { n + 'a' - 10 }`!
+    let hex_bytes: [u8; 16] = *b"0123456789abcdef";
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str("(declare-fun |xmm_in| () (_ BitVec 128))\n");
+    let mut old_bytes = Vec::new();
+    let mut new_bytes = Vec::new();
+    for i in 0..16 {
+        let lo = i * 8;
+        let hi = lo + 7;
+        // Low nibble (0..15) per byte
+        smt.push_str(&format!(
+            "(define-fun nib{i} () (_ BitVec 8) (bvand ((_ extract {hi} {lo}) |xmm_in|) #x0f))\n"
+        ));
+        // Scalar branchy hex
+        smt.push_str(&format!(
+            "(define-fun old_b{i} () (_ BitVec 8) (ite (bvult nib{i} #x0a) (bvadd nib{i} #x30) (bvadd nib{i} #x57)))\n"
+        ));
+        // PSHUFB 4-level mux tree selecting on bits 0..3 of nib{i}
+        let mut level: Vec<String> = (0..16)
+            .map(|k| format!("(_ bv{} 8)", hex_bytes[k]))
+            .collect();
+        for bit in 0..4 {
+            let mut next = Vec::new();
+            smt.push_str(&format!(
+                "(define-fun sel{i}_{bit} () Bool (= ((_ extract {bit} {bit}) nib{i}) #b1))\n"
+            ));
+            for pair in 0..level.len() / 2 {
+                let nm = format!("mux{i}_{bit}_{pair}");
+                smt.push_str(&format!(
+                    "(define-fun {nm} () (_ BitVec 8) (ite sel{i}_{bit} {} {}))\n",
+                    level[pair * 2 + 1],
+                    level[pair * 2]
+                ));
+                next.push(nm);
+            }
+            level = next;
+        }
+        old_bytes.push(format!("old_b{i}"));
+        new_bytes.push(level[0].clone());
+    }
+    old_bytes.reverse();
+    new_bytes.reverse();
+    smt.push_str(&format!(
+        "(define-fun old_xmm () (_ BitVec 128) (concat {}))\n\
+         (define-fun new_xmm () (_ BitVec 128) (concat {}))\n\
+         (assert (distinct old_xmm new_xmm))\n(check-sat)\n",
+        old_bytes.join(" "),
+        new_bytes.join(" ")
+    ));
+    let res = solve_smt2(&smt, 5000, false, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+    assert!(
+        res.elapsed_us < 100_000,
+        "expected PSHUFB 16-byte mux LUT miter < 100ms, got {} us",
+        res.elapsed_us
+    );
+}
+
+#[test]
+fn x86_pclmul_gf2_512_leaf_xor_cone() {
+    // Chained GF(2) carry-less fold with 180 distinct XOR leaves (> old 128 limit, <= new 512 limit!)
+    // comparing left-associated chain vs reversed/shuffled balanced tree.
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    for i in 0..6 {
+        smt.push_str(&format!("(declare-fun |w{i}| () (_ BitVec 64))\n"));
+    }
+    let mut terms = Vec::new();
+    // 180 shifted terms over 6 64-bit registers
+    for i in 0..180 {
+        let reg = i % 6;
+        let sh = (i / 6) % 32;
+        let nm = format!("t{i}");
+        smt.push_str(&format!(
+            "(define-fun {nm} () (_ BitVec 64) (bvand (bvshl |w{reg}| (_ bv{sh} 64)) (bvlshr |w{}| (_ bv{} 64))))\n",
+            (reg + 1) % 6,
+            (sh + 3) % 32
+        ));
+        terms.push(nm);
+    }
+    smt.push_str("(define-fun o0 () (_ BitVec 64) t0)\n");
+    for i in 1..terms.len() {
+        smt.push_str(&format!(
+            "(define-fun o{i} () (_ BitVec 64) (bvxor o{} {}))\n",
+            i - 1,
+            terms[i]
+        ));
+    }
+    // Permuted balanced tree (gcd(17, 180) = 1 -> bijection!)
+    let mut cur: Vec<String> = (0..180).map(|i| terms[(i * 17 + 11) % 180].clone()).collect();
+    let mut r = 0;
+    while cur.len() > 1 {
+        let mut nxt = Vec::new();
+        for (idx, ch) in cur.chunks(2).enumerate() {
+            if ch.len() == 1 {
+                nxt.push(ch[0].clone());
+            } else {
+                let nm = format!("n{r}_{idx}");
+                smt.push_str(&format!(
+                    "(define-fun {nm} () (_ BitVec 64) (bvxor {} {}))\n",
+                    ch[0], ch[1]
+                ));
+                nxt.push(nm);
+            }
+        }
+        cur = nxt;
+        r += 1;
+    }
+    smt.push_str(&format!(
+        "(assert (distinct o{} {}))\n(check-sat)\n",
+        terms.len() - 1,
+        cur[0]
+    ));
+    let res = solve_smt2(&smt, 5000, false, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+    assert!(
+        res.elapsed_us < 150_000,
+        "expected 180-leaf GF(2) cone collapse < 150ms, got {} us",
+        res.elapsed_us
+    );
+}
+
+#[test]
+fn x86_fast_sim_sat_and_coi_precondition_sat_model() {
+    // 1. Mutated 256-bit SIMD miter with lane 5 buggy -> instant SAT via 256-pattern x86-edge sim!
+    let mut smt_bug = String::new();
+    smt_bug.push_str("(set-logic QF_BV)\n(declare-fun |ymm_a| () (_ BitVec 256))\n");
+    let mut old_l = Vec::new();
+    let mut new_l = Vec::new();
+    for lane in 0..8 {
+        let lo = lane * 32;
+        let hi = lo + 31;
+        smt_bug.push_str(&format!(
+            "(define-fun x{lane} () (_ BitVec 32) ((_ extract {hi} {lo}) |ymm_a|))\n"
+        ));
+        if lane == 5 {
+            smt_bug.push_str(&format!(
+                "(define-fun o{lane} () (_ BitVec 32) (bvadd x{lane} (_ bv1 32)))\n\
+                 (define-fun n{lane} () (_ BitVec 32) (bvadd x{lane} (_ bv2 32)))\n"
+            ));
+        } else {
+            smt_bug.push_str(&format!(
+                "(define-fun o{lane} () (_ BitVec 32) (bvadd x{lane} (_ bv1 32)))\n\
+                 (define-fun n{lane} () (_ BitVec 32) (bvadd (_ bv1 32) x{lane}))\n"
+            ));
+        }
+        old_l.push(format!("o{lane}"));
+        new_l.push(format!("n{lane}"));
+    }
+    old_l.reverse();
+    new_l.reverse();
+    smt_bug.push_str(&format!(
+        "(assert (distinct (concat {}) (concat {})))\n(check-sat)\n",
+        old_l.join(" "),
+        new_l.join(" ")
+    ));
+    let res_fast = solve_smt2(&smt_bug, 5000, true, true).unwrap();
+    assert_eq!(res_fast.status, SolveStatus::Sat);
+    assert!(res_fast.model.contains_key("ymm_a"));
+    assert!(
+        res_fast.elapsed_us < 20_000,
+        "expected fast-SAT sim < 20ms, got {} us",
+        res_fast.elapsed_us
+    );
+
+    // 2. Deep SAT with strict precondition across 4 independent 32-bit lanes:
+    //    Only differs in lane 2 when lane 2 == 0x1337beef (impossible to hit by 256 random patterns!),
+    //    AND requires precondition `lane 0 == 0xcafebabe`! Verifies COI preserves preconditions + exact model!
+    let smt_pre = r#"
+(set-logic QF_BV)
+(declare-fun |xmm_a| () (_ BitVec 128))
+(define-fun l0 () (_ BitVec 32) ((_ extract 31 0) |xmm_a|))
+(define-fun l1 () (_ BitVec 32) ((_ extract 63 32) |xmm_a|))
+(define-fun l2 () (_ BitVec 32) ((_ extract 95 64) |xmm_a|))
+(define-fun l3 () (_ BitVec 32) ((_ extract 127 96) |xmm_a|))
+(assert (= l0 #xcafebabe))
+(define-fun o0 () (_ BitVec 32) (bvadd l0 (_ bv1 32)))
+(define-fun n0 () (_ BitVec 32) (bvadd (_ bv1 32) l0))
+(define-fun o1 () (_ BitVec 32) (bvxor l1 #x12345678))
+(define-fun n1 () (_ BitVec 32) (bvxor #x12345678 l1))
+(define-fun o2 () (_ BitVec 32) l2)
+(define-fun n2 () (_ BitVec 32) (ite (= l2 #x1337beef) #x00000000 l2))
+(define-fun o3 () (_ BitVec 32) (bvand l3 #xff00ff00))
+(define-fun n3 () (_ BitVec 32) (bvand #xff00ff00 l3))
+(assert (distinct (concat o3 o2 o1 o0) (concat n3 n2 n1 n0)))
+(check-sat)
+"#;
+    let res_pre = solve_smt2(smt_pre, 5000, true, true).unwrap();
+    assert_eq!(res_pre.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hex) = res_pre.model["xmm_a"] else {
+        panic!("expected BvHex model for xmm_a");
+    };
+    assert_eq!(hex.len(), 2 + 32, "expected 128-bit hex string, got {hex}");
+    // Low 32 bits (last 8 hex chars) MUST satisfy precondition `l0 == 0xcafebabe`,
+    // and lane 2 (chars 10..18) MUST satisfy `l2 == 0x1337beef`!
+    assert_eq!(&hex[26..34], "cafebabe", "precondition violated in model: {hex}");
+    assert_eq!(&hex[10..18], "1337beef", "lane-2 witness wrong in model: {hex}");
+}
+

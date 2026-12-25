@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use crate::aig::{Gate, Signal, fraig_sweep_and_solve};
+use crate::aig::{Gate, Signal, coi_partition_and_solve};
 use crate::bv::{Bv, BvSolver, bits_to_hex_string};
 use crate::sat::SolveStatus;
 
@@ -971,7 +971,7 @@ pub fn solve_smt2(
 
     let _ = saw_check_sat;
     let aig_nodes = ctx.solver.circuit.num_nodes();
-    let res = fraig_sweep_and_solve(&ctx.solver.circuit, &ctx.assertions, deadline, enable_fraig);
+    let res = coi_partition_and_solve(&ctx.solver.circuit, &ctx.assertions, deadline, enable_fraig);
 
     let model = if produce_model && res.status == SolveStatus::Sat {
         ctx.extract_model(&res.input_model)

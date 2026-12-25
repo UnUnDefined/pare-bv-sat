@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crate::sat::{Lit, SatSolver, SolveStatus};
 
-const MAX_XOR_CONE_LEAVES: usize = 128;
+const MAX_XOR_CONE_LEAVES: usize = 512;
 
 /// Compact boolean signal: `node = raw >> 1`, `inv = (raw & 1) != 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -205,25 +205,8 @@ impl Circuit {
         Signal::from_node(idx as usize, false)
     }
 
-    /// Build a balanced binary XOR tree over a sorted non-empty slice of non-inverted node IDs.
-    fn build_balanced_xor(&mut self, leaves: &[u32]) -> Signal {
-        debug_assert!(!leaves.is_empty());
-        if leaves.len() == 1 {
-            return Signal::from_node(leaves[0] as usize, false);
-        }
-        if let Some(&idx) = self.xor_cone_table.get(leaves) {
-            return Signal::from_node(idx as usize, false);
-        }
-        let mid = leaves.len() / 2;
-        let left = self.build_balanced_xor(&leaves[..mid]);
-        let right = self.build_balanced_xor(&leaves[mid..]);
-        let sig = self.xor_raw(left, right, Some(leaves.to_vec()));
-        self.xor_cone_table.insert(leaves.to_vec(), sig.node() as u32);
-        sig
-    }
-
     /// Hash-consed 2-input XOR with GF(2) linear XOR-cone canonicalization.
-    /// Automatically cancels duplicate parity terms across arbitrary tree shapes!
+    /// Automatically cancels duplicate parity terms across arbitrary tree shapes in O(k)!
     pub fn xor(&mut self, a: Signal, b: Signal) -> Signal {
         if a == Signal::FALSE {
             return b;
@@ -247,6 +230,8 @@ impl Circuit {
         let flip = a.is_inv() ^ b.is_inv();
         let a_node = a.node();
         let b_node = b.node();
+        let na = Signal::from_node(a_node, false);
+        let nb = Signal::from_node(b_node, false);
 
         // Fast GF(2) symmetric-difference merge when either operand is a tracked XOR cone
         // (or both are singletons forming a 2-leaf cone).
@@ -270,15 +255,15 @@ impl Circuit {
                     if let Some(&idx) = self.xor_cone_table.get(&merged) {
                         Signal::from_node(idx as usize, false)
                     } else {
-                        self.build_balanced_xor(&merged)
+                        let sig = self.xor_raw(na, nb, Some(merged.clone()));
+                        self.xor_cone_table.insert(merged, sig.node() as u32);
+                        sig
                     }
                 }
             };
             return res.apply_inv(flip);
         }
 
-        let na = Signal::from_node(a_node, false);
-        let nb = Signal::from_node(b_node, false);
         self.xor_raw(na, nb, None).apply_inv(flip)
     }
 
@@ -336,6 +321,38 @@ impl Circuit {
             c = c.inv();
             std::mem::swap(&mut t, &mut e);
         }
+
+        // 1-level cofactor simplification for nested x86 PSHUFB / VPBLENDVB / CMOV mux trees:
+        // Inside `t`, `c == TRUE`; inside `e`, `c == FALSE`.
+        t = self.cofactor_under(t, c, true);
+        e = self.cofactor_under(e, c, false);
+
+        // Re-check trivial collapses after cofactoring!
+        if t == e {
+            return t;
+        }
+        if t == Signal::TRUE && e == Signal::FALSE {
+            return c;
+        }
+        if t == Signal::FALSE && e == Signal::TRUE {
+            return c.inv();
+        }
+        if t == Signal::TRUE {
+            return self.or(c, e);
+        }
+        if t == Signal::FALSE {
+            return self.and(c.inv(), e);
+        }
+        if e == Signal::TRUE {
+            return self.or(c.inv(), t);
+        }
+        if e == Signal::FALSE {
+            return self.and(c, t);
+        }
+        if t == e.inv() {
+            return self.iff(c, t);
+        }
+
         let flip = t.is_inv();
         if flip {
             t = t.inv();
@@ -352,13 +369,56 @@ impl Circuit {
         res.apply_inv(flip)
     }
 
+    /// Cheap O(1) 1-level cofactoring of `s` assuming non-inverted `cond == val`.
+    fn cofactor_under(&self, s: Signal, cond: Signal, val: bool) -> Signal {
+        if s.is_const() {
+            return s;
+        }
+        if s == cond {
+            return Signal::from_bool(val);
+        }
+        if s == cond.inv() {
+            return Signal::from_bool(!val);
+        }
+        let inv = s.is_inv();
+        match self.nodes[s.node()] {
+            Gate::Ite(ic, it, ie) if ic == cond => {
+                let picked = if val { it } else { ie };
+                picked.apply_inv(inv)
+            }
+            Gate::And(a, b) => {
+                let true_sig = if val { cond } else { cond.inv() };
+                let false_sig = true_sig.inv();
+                if a == false_sig || b == false_sig {
+                    Signal::from_bool(inv)
+                } else if a == true_sig {
+                    b.apply_inv(inv)
+                } else if b == true_sig {
+                    a.apply_inv(inv)
+                } else {
+                    s
+                }
+            }
+            _ => s,
+        }
+    }
+
     pub fn half_adder(&mut self, a: Signal, b: Signal) -> (Signal, Signal) {
         let sum = self.xor(a, b);
         let carry = self.and(a, b);
         (sum, carry)
     }
 
-    pub fn full_adder(&mut self, a: Signal, b: Signal, cin: Signal) -> (Signal, Signal) {
+    pub fn full_adder(&mut self, mut a: Signal, mut b: Signal, mut cin: Signal) -> (Signal, Signal) {
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if b.0 > cin.0 {
+            std::mem::swap(&mut b, &mut cin);
+        }
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
         let ab_xor = self.xor(a, b);
         let sum = self.xor(ab_xor, cin);
         let carry = self.ite(ab_xor, cin, a);
@@ -530,7 +590,7 @@ pub fn fraig_sweep_and_solve(
         };
     }
 
-    // --- Stage 1: 256-bit parallel random simulation ---
+    // --- Stage 1: 256-bit parallel simulation (word 0 includes x86-64 edge patterns!) ---
     let n_orig = orig.num_nodes();
     let mut sim: Vec<[u64; SIM_WORDS]> = vec![[0u64; SIM_WORDS]; n_orig];
     let mut rng_state: u64 = 0x243F_6A88_85A3_08D3;
@@ -555,7 +615,21 @@ pub fn fraig_sweep_and_solve(
     for &node in &order {
         sim[node] = match orig.gate(node) {
             Gate::ConstFalse => [0u64; SIM_WORDS],
-            Gate::Input(_) => [next_u64(), next_u64(), next_u64(), next_u64()],
+            Gate::Input(id) => {
+                // Low 8 bits of word 0 hold x86-64 edge patterns (all-0, all-1, alternating
+                // bits, byte-MSB 0x80, low-nibble 0x0F, byte-LSB 0x01, 0x55, 0xAA).
+                let mut w0 = next_u64() & !0xFFu64;
+                let bit_in_byte = (id & 7) as u32;
+                let p1 = 1u64 << 1; // all-1
+                let p2 = u64::from(bit_in_byte == 7) << 2; // 0x80 per byte (PSHUFB/VPBLENDVB MSB)
+                let p3 = u64::from(bit_in_byte != 7) << 3; // 0x7F per byte
+                let p4 = u64::from((bit_in_byte & 1) == 0) << 4; // 0x55
+                let p5 = u64::from((bit_in_byte & 1) == 1) << 5; // 0xAA
+                let p6 = u64::from(bit_in_byte < 4) << 6; // 0x0F (low nibble)
+                let p7 = u64::from(bit_in_byte == 0) << 7; // 0x01
+                w0 |= p1 | p2 | p3 | p4 | p5 | p6 | p7;
+                [w0, next_u64(), next_u64(), next_u64()]
+            }
             Gate::And(a, b) => {
                 let va = eval_sig_sim(&sim, a);
                 let vb = eval_sig_sim(&sim, b);
@@ -578,6 +652,34 @@ pub fn fraig_sweep_and_solve(
                 ]
             }
         };
+    }
+
+    // Fast-SAT early exit: if ANY of the 256 simulated patterns satisfies ALL roots,
+    // we already have an exact, verified SAT model in microseconds!
+    let mut all_roots_sat = [!0u64; SIM_WORDS];
+    for &r in roots {
+        let vr = eval_sig_sim(&sim, r);
+        for w in 0..SIM_WORDS {
+            all_roots_sat[w] &= vr[w];
+        }
+    }
+    for w in 0..SIM_WORDS {
+        if all_roots_sat[w] != 0 {
+            let bit = all_roots_sat[w].trailing_zeros();
+            let mut input_model = vec![false; num_inputs];
+            for &node in &order {
+                if let Gate::Input(id) = orig.gate(node) {
+                    input_model[id as usize] = ((sim[node][w] >> bit) & 1) != 0;
+                }
+            }
+            return FraigSolveResult {
+                status: SolveStatus::Sat,
+                merges: 0,
+                const_merges: 0,
+                sat_checks: 0,
+                input_model,
+            };
+        }
     }
 
     // Count bucket sizes so we only attempt SAT sweeping on signatures that actually collide
@@ -854,6 +956,427 @@ pub fn fraig_sweep_and_solve(
         sat_checks,
         input_model,
     }
+}
+
+/// x86-64 SIMD Cone-of-Influence (COI) Parallel Miter Decomposition:
+///
+/// Flattens top-level conjunctions into `preconditions`, detects top-level output
+/// miter disjunctions (`(distinct old_vec new_vec)` = `or(d_0, ..., d_{m-1})`),
+/// runs a single 256-pattern x86-edge simulation fast-SAT check on the full miter,
+/// and partitions `d_0..d_{m-1}` into disjoint input-cone lane clusters solved in
+/// parallel across CPU cores!
+pub fn coi_partition_and_solve(
+    orig: &Circuit,
+    roots: &[Signal],
+    deadline: Option<Instant>,
+    enable_fraig: bool,
+) -> FraigSolveResult {
+    // 1. Flatten top-level conjunctions.
+    let mut conjuncts: Vec<Signal> = Vec::new();
+    let mut stack: Vec<Signal> = roots.iter().rev().copied().collect();
+    while let Some(s) = stack.pop() {
+        if s == Signal::FALSE {
+            return FraigSolveResult {
+                status: SolveStatus::Unsat,
+                merges: 0,
+                const_merges: 0,
+                sat_checks: 0,
+                input_model: Vec::new(),
+            };
+        }
+        if s == Signal::TRUE {
+            continue;
+        }
+        if !s.is_inv() {
+            if let Gate::And(a, b) = orig.gate(s.node()) {
+                stack.push(b);
+                stack.push(a);
+                continue;
+            }
+        }
+        conjuncts.push(s);
+    }
+
+    // 2. Find the largest top-level disjunction (`!And(a, b) == !a | !b`), typical of
+    //    `(distinct old_ymm new_ymm)` or `(or (distinct r1_o r1_n) ...)`.
+    let mut best_disj_idx: Option<usize> = None;
+    let mut best_disj_terms: Vec<Signal> = Vec::new();
+    for (idx, &c) in conjuncts.iter().enumerate() {
+        let terms = flatten_or_tree(orig, c);
+        if terms.len() > best_disj_terms.len() {
+            best_disj_terms = terms;
+            best_disj_idx = Some(idx);
+        }
+    }
+
+    // Only partition when there is a meaningful multi-bit miter (>= 8 disjuncts).
+    let Some(disj_idx) = best_disj_idx else {
+        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+    };
+    if best_disj_terms.len() < 8 {
+        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+    }
+
+    // If any disjunct is trivially TRUE, that disjunction is satisfied; solve remaining conjuncts.
+    if best_disj_terms.contains(&Signal::TRUE) {
+        let rem: Vec<Signal> = conjuncts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| if i != disj_idx { Some(s) } else { None })
+            .collect();
+        return fraig_sweep_and_solve(orig, &rem, deadline, enable_fraig);
+    }
+    let diff_bits: Vec<Signal> = best_disj_terms
+        .into_iter()
+        .filter(|&s| s != Signal::FALSE)
+        .collect();
+    if diff_bits.is_empty() {
+        return FraigSolveResult {
+            status: SolveStatus::Unsat,
+            merges: 0,
+            const_merges: 0,
+            sat_checks: 0,
+            input_model: Vec::new(),
+        };
+    }
+
+    let preconditions: Vec<Signal> = conjuncts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| if i != disj_idx { Some(s) } else { None })
+        .collect();
+
+    // 3. Fast x86-edge 256-pattern simulation check on full miter BEFORE partitioning!
+    let full_order = orig.reachable_topo(roots);
+    if let Some(model) = fast_sim_sat_check(orig, &full_order, roots) {
+        return FraigSolveResult {
+            status: SolveStatus::Sat,
+            merges: 0,
+            const_merges: 0,
+            sat_checks: 0,
+            input_model: model,
+        };
+    }
+
+    // 4. Compute disjoint connected components of `diff_bits` by shared `Gate::Input` support!
+    let n_bits = diff_bits.len();
+    let mut parent: Vec<usize> = (0..n_bits).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn union(p: &mut [usize], a: usize, b: usize) {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb {
+            p[rb] = ra;
+        }
+    }
+
+    let mut input_owner: HashMap<u32, usize> = HashMap::new();
+    let mut visited: Vec<u32> = vec![0; orig.num_nodes()];
+    let mut visit_stack: Vec<usize> = Vec::new();
+    for (bi, &bit_sig) in diff_bits.iter().enumerate() {
+        let stamp = (bi + 1) as u32;
+        visit_stack.clear();
+        visit_stack.push(bit_sig.node());
+        while let Some(n) = visit_stack.pop() {
+            if visited[n] == stamp {
+                continue;
+            }
+            visited[n] = stamp;
+            match orig.gate(n) {
+                Gate::ConstFalse => {}
+                Gate::Input(id) => {
+                    if let Some(&prev) = input_owner.get(&id) {
+                        union(&mut parent, prev, bi);
+                    } else {
+                        input_owner.insert(id, bi);
+                    }
+                }
+                Gate::And(a, b) | Gate::Xor(a, b) => {
+                    visit_stack.push(a.node());
+                    visit_stack.push(b.node());
+                }
+                Gate::Ite(c, t, e) => {
+                    visit_stack.push(c.node());
+                    visit_stack.push(t.node());
+                    visit_stack.push(e.node());
+                }
+            }
+        }
+    }
+
+    let mut comp_map: HashMap<usize, Vec<Signal>> = HashMap::new();
+    for (bi, &sig) in diff_bits.iter().enumerate() {
+        let root_c = find(&mut parent, bi);
+        comp_map.entry(root_c).or_default().push(sig);
+    }
+
+    // If all diff bits share one entangled input cone, solve directly with FRAIG.
+    if comp_map.len() <= 1 {
+        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+    }
+
+    // Build per-lane sub-miter roots `(preconditions /\ or(lane_bits))`!
+    // Note: since `Circuit` is immutable here, we pass `preconditions` + `lane_bits` directly
+    // via a tiny helper `fraig_sweep_with_disjunction` so zero circuit mutation is needed!
+    let mut components: Vec<Vec<Signal>> = comp_map.into_values().collect();
+    components.sort_by_key(Vec::len); // smallest lanes first!
+
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(components.len())
+        .min(8);
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stop_flag = AtomicBool::new(false);
+    let next_idx = AtomicUsize::new(0);
+
+    let results: Vec<FraigSolveResult> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(max_threads);
+        for _ in 0..max_threads {
+            let stop_ref = &stop_flag;
+            let idx_ref = &next_idx;
+            let comps_ref = &components;
+            let pre_ref = &preconditions;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if stop_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= comps_ref.len() {
+                        break;
+                    }
+                    let r = fraig_sweep_with_disjunction(
+                        orig,
+                        pre_ref,
+                        &comps_ref[i],
+                        deadline,
+                        enable_fraig,
+                        stop_ref,
+                    );
+                    if r.status != SolveStatus::Unsat {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    local.push(r);
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(components.len());
+        for h in handles {
+            all.extend(h.join().expect("COI lane worker panicked"));
+        }
+        all
+    });
+
+    let mut total_merges = 0usize;
+    let mut total_const = 0usize;
+    let mut total_checks = 0usize;
+    let mut saw_unknown = false;
+    for r in results {
+        total_merges += r.merges;
+        total_const += r.const_merges;
+        total_checks += r.sat_checks;
+        if r.status == SolveStatus::Sat {
+            return FraigSolveResult {
+                status: SolveStatus::Sat,
+                merges: total_merges,
+                const_merges: total_const,
+                sat_checks: total_checks,
+                input_model: r.input_model,
+            };
+        }
+        if r.status == SolveStatus::Unknown {
+            saw_unknown = true;
+        }
+    }
+
+    FraigSolveResult {
+        status: if saw_unknown {
+            SolveStatus::Unknown
+        } else {
+            SolveStatus::Unsat
+        },
+        merges: total_merges,
+        const_merges: total_const,
+        sat_checks: total_checks,
+        input_model: Vec::new(),
+    }
+}
+
+/// Flatten `!And(a, b) == !a | !b` chains into top-level disjunct signals.
+fn flatten_or_tree(circuit: &Circuit, root: Signal) -> Vec<Signal> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(s) = stack.pop() {
+        if s.is_inv() {
+            if let Gate::And(a, b) = circuit.gate(s.node()) {
+                stack.push(b.inv());
+                stack.push(a.inv());
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// Run 256-pattern x86-edge simulation on `roots` and return an instant input model if SAT.
+fn fast_sim_sat_check(orig: &Circuit, order: &[usize], roots: &[Signal]) -> Option<Vec<bool>> {
+    let n_orig = orig.num_nodes();
+    let num_inputs = orig.num_inputs() as usize;
+    let mut sim: Vec<[u64; SIM_WORDS]> = vec![[0u64; SIM_WORDS]; n_orig];
+    let mut rng_state: u64 = 0x243F_6A88_85A3_08D3;
+    let mut next_u64 = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let eval_s = |sim: &[[u64; SIM_WORDS]], s: Signal| -> [u64; SIM_WORDS] {
+        let base = sim[s.node()];
+        if s.is_inv() {
+            [!base[0], !base[1], !base[2], !base[3]]
+        } else {
+            base
+        }
+    };
+    for &node in order {
+        sim[node] = match orig.gate(node) {
+            Gate::ConstFalse => [0u64; SIM_WORDS],
+            Gate::Input(id) => {
+                let mut w0 = next_u64() & !0xFFu64;
+                let bit_in_byte = (id & 7) as u32;
+                w0 |= (1u64 << 1)
+                    | (u64::from(bit_in_byte == 7) << 2)
+                    | (u64::from(bit_in_byte != 7) << 3)
+                    | (u64::from((bit_in_byte & 1) == 0) << 4)
+                    | (u64::from((bit_in_byte & 1) == 1) << 5)
+                    | (u64::from(bit_in_byte < 4) << 6)
+                    | (u64::from(bit_in_byte == 0) << 7);
+                [w0, next_u64(), next_u64(), next_u64()]
+            }
+            Gate::And(a, b) => {
+                let va = eval_s(&sim, a);
+                let vb = eval_s(&sim, b);
+                [va[0] & vb[0], va[1] & vb[1], va[2] & vb[2], va[3] & vb[3]]
+            }
+            Gate::Xor(a, b) => {
+                let va = eval_s(&sim, a);
+                let vb = eval_s(&sim, b);
+                [va[0] ^ vb[0], va[1] ^ vb[1], va[2] ^ vb[2], va[3] ^ vb[3]]
+            }
+            Gate::Ite(c, t, e) => {
+                let vc = eval_s(&sim, c);
+                let vt = eval_s(&sim, t);
+                let ve = eval_s(&sim, e);
+                [
+                    (vc[0] & vt[0]) | (!vc[0] & ve[0]),
+                    (vc[1] & vt[1]) | (!vc[1] & ve[1]),
+                    (vc[2] & vt[2]) | (!vc[2] & ve[2]),
+                    (vc[3] & vt[3]) | (!vc[3] & ve[3]),
+                ]
+            }
+        };
+    }
+    let mut all_sat = [!0u64; SIM_WORDS];
+    for &r in roots {
+        let vr = eval_s(&sim, r);
+        for w in 0..SIM_WORDS {
+            all_sat[w] &= vr[w];
+        }
+    }
+    for w in 0..SIM_WORDS {
+        if all_sat[w] != 0 {
+            let bit = all_sat[w].trailing_zeros();
+            let mut input_model = vec![false; num_inputs];
+            for &node in order {
+                if let Gate::Input(id) = orig.gate(node) {
+                    input_model[id as usize] = ((sim[node][w] >> bit) & 1) != 0;
+                }
+            }
+            return Some(input_model);
+        }
+    }
+    None
+}
+
+/// Solve `preconditions /\ (or disjuncts)` cleanly on a single thread by extracting ONLY
+/// the cone of influence of `preconditions ∪ disjuncts` into a fresh mini-circuit and running FRAIG!
+fn fraig_sweep_with_disjunction(
+    orig: &Circuit,
+    preconditions: &[Signal],
+    disjuncts: &[Signal],
+    deadline: Option<Instant>,
+    enable_fraig: bool,
+    stop_flag: &std::sync::atomic::AtomicBool,
+) -> FraigSolveResult {
+    if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        return FraigSolveResult {
+            status: SolveStatus::Unknown,
+            merges: 0,
+            const_merges: 0,
+            sat_checks: 0,
+            input_model: Vec::new(),
+        };
+    }
+    let mut all_seeds = Vec::with_capacity(preconditions.len() + disjuncts.len());
+    all_seeds.extend_from_slice(preconditions);
+    all_seeds.extend_from_slice(disjuncts);
+    let order = orig.reachable_topo(&all_seeds);
+
+    let mut sub = Circuit::new();
+    let mut map: HashMap<usize, Signal> = HashMap::with_capacity(order.len());
+    map.insert(0, Signal::FALSE);
+    for &n in &order {
+        let s = match orig.gate(n) {
+            Gate::ConstFalse => Signal::FALSE,
+            Gate::Input(id) => sub.new_input_with_id(id),
+            Gate::And(a, b) => {
+                let ma = map[&a.node()].apply_inv(a.is_inv());
+                let mb = map[&b.node()].apply_inv(b.is_inv());
+                sub.and(ma, mb)
+            }
+            Gate::Xor(a, b) => {
+                let ma = map[&a.node()].apply_inv(a.is_inv());
+                let mb = map[&b.node()].apply_inv(b.is_inv());
+                sub.xor(ma, mb)
+            }
+            Gate::Ite(c, t, e) => {
+                let mc = map[&c.node()].apply_inv(c.is_inv());
+                let mt = map[&t.node()].apply_inv(t.is_inv());
+                let me = map[&e.node()].apply_inv(e.is_inv());
+                sub.ite(mc, mt, me)
+            }
+        };
+        map.insert(n, s);
+    }
+
+    let mut sub_roots: Vec<Signal> = preconditions
+        .iter()
+        .map(|&p| map[&p.node()].apply_inv(p.is_inv()))
+        .collect();
+    let sub_disj: Vec<Signal> = disjuncts
+        .iter()
+        .map(|&d| map[&d.node()].apply_inv(d.is_inv()))
+        .collect();
+    let disj_root = sub.or_many(&sub_disj);
+    sub_roots.push(disj_root);
+
+    let mut res = fraig_sweep_and_solve(&sub, &sub_roots, deadline, enable_fraig);
+    if res.status == SolveStatus::Sat && res.input_model.len() < orig.num_inputs() as usize {
+        res.input_model.resize(orig.num_inputs() as usize, false);
+    }
+    res
 }
 
 #[inline]
