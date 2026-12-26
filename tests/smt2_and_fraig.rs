@@ -2365,3 +2365,53 @@ fn cut_plan_hard_cap_steps_bytes_legacy_and_ping_capability() {
     let sm_plan = o_sm.get("cut_plan").unwrap().as_array().unwrap();
     assert!(sm_plan.len() >= 2 && sm_plan.len() <= 48);
 }
+
+#[test]
+fn guard_focus_keeps_large_arithmetic_base_and_feasibility() {
+    use pare_bv_sat::smt2_parser::abduce_interval_guard;
+    let mut base = "(declare-const x (_ BitVec 32))".to_owned();
+    for i in 0..8 {
+        base.push_str(&format!(
+            "(declare-const a{i} (_ BitVec 64))(declare-const b{i} (_ BitVec 64))
+             (declare-const c{i} (_ BitVec 64))(assert (= (bvadd a{i} b{i}) c{i}))"
+        ));
+    }
+    base.push_str("(assert (= x ((_ extract 31 0) c0)))");
+    let bad = "(= x #x00000000)";
+    let r = abduce_interval_guard(&base, bad, "x", "nonzero", 5000).unwrap();
+    assert_eq!(r.status, "proved");
+    assert!(r.exact && r.non_vacuous);
+    base.push_str("(assert (= a0 (bvneg b0)))");
+    let r = abduce_interval_guard(&base, bad, "x", "nonzero", 5000).unwrap();
+    assert_eq!(r.status, "unsatisfiable");
+    assert!(!r.non_vacuous);
+}
+
+#[test]
+fn wide_induction_rechecks_earlier_groups_after_a_late_counterexample() {
+    use pare_bv_sat::smt2_parser::{AbduceInvariantRequest, PhiVar, abduce_invariant};
+    // The last predicate is lost at 0 -> 1. The first group initially
+    // follows from that predicate, but must be retested at 1 -> 2.
+    let mut req = AbduceInvariantRequest {
+        phi_vars: vec![PhiVar { name: "i".into(), next_name: "j".into(), width: 32 }],
+        init_smt2: "(= i #x00000000)".into(),
+        step_smt2: "(= j (bvadd i #x00000001))".into(),
+        exit_smt2: "(bvuge i #x00000002)".into(),
+        bad_smt2: "(bvugt i #x00000002)".into(),
+        candidate_preds: vec![
+            "(bvule i #x00000001)".into(),
+            "(bvule i #x00000002)".into(),
+            "(= i #x00000000)".into(),
+        ],
+        timeout_ms: 5000,
+        ..Default::default()
+    };
+    let r = abduce_invariant(&req).unwrap();
+    assert_eq!(r.status, "proved");
+    assert!(r.rounds >= 3);
+    assert!(!r.predicates.contains(&req.candidate_preds[0]));
+    assert!(r.predicates.contains(&req.candidate_preds[1]));
+    assert!(!r.predicates.contains(&req.candidate_preds[2]));
+    req.bad_smt2 = "(= i #x00000002)".into();
+    assert_eq!(abduce_invariant(&req).unwrap().status, "failed");
+}
