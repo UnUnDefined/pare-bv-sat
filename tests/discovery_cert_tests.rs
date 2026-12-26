@@ -1493,3 +1493,47 @@ fn certified_reassociated_xor_chains_share_parity_proofs() {
     assert_eq!(sat.solve.status, SolveStatus::Sat);
     assert!(matches!(sat.cert, CertOutcome::NotApplicable));
 }
+
+#[test]
+fn certified_mux_xor_lifting_handles_swapped_operands_and_rejects_mutants() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let low = b.sym_bool("low");
+    let high = b.sym_bool("high");
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let mut x = b.sym_bv(&format!("x{i}"), 8);
+        let mut y = b.sym_bv(&format!("y{i}"), 8);
+        if i % 2 != 0 {
+            std::mem::swap(&mut x, &mut y);
+        }
+        rows.push([x, y, b.binary(OP_BXOR, SORT_BV, 8, x, y)]);
+    }
+    for sel in [low, high] {
+        rows = rows.chunks_exact(2).map(|pair| {
+            std::array::from_fn(|j| b.nary(OP_ITE, SORT_BV, 8, 0, &[sel, pair[0][j], pair[1][j]]))
+        }).collect();
+    }
+    let [x, y, z] = rows[0];
+    let xy = b.binary(OP_BXOR, SORT_BV, 8, x, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, xy, z);
+    let slab = b.finish(&[bad]);
+    let solve = |s: &[u8]| {
+        solve_evbd_certified(
+            s, 5000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        ).unwrap()
+    };
+    let result = solve(&slab);
+    assert_eq!(result.solve.fraig_sat_checks, 0);
+    let CertOutcome::Certified(art) = result.cert else { panic!("expected mux proof") };
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    let hit = b.binary(OP_DISTINCT, SORT_BOOL, 1, x, z);
+    let mutant = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+    assert_eq!(solve(&b.finish(&[mutant])).solve.status, SolveStatus::Sat);
+}
