@@ -512,7 +512,7 @@ fn cegis_synth_default_parity_and_certified_equivalence_and_predicate() {
         "inputs": [["a", 1], ["b", 1], ["c", 1]],
         "spec_smt2": "(bvor (bvand a b) (bvor (bvand a c) (bvand b c)))",
         "sketch_smt2": "(define-fun vptern ((imm (_ BitVec 8)) (a (_ BitVec 1)) (b (_ BitVec 1)) (c (_ BitVec 1))) (_ BitVec 1) (let ((idx ((_ zero_extend 5) (concat a (concat b c))))) ((_ extract 0 0) (bvlshr imm idx)))) (vptern imm a b c)",
-        "emit_cert": true
+        "max_rounds": 1, "emit_cert": true
     }"##;
     let vptern_resp = parse_json(&handle_request_json(vptern_req, None)).unwrap();
     let vo = vptern_resp.as_obj().unwrap();
@@ -540,7 +540,7 @@ fn cegis_synth_default_parity_and_certified_equivalence_and_predicate() {
     let gfni_sketch = format!("(concat {})", gfni_rows.join(" "));
     let bitrev_spec = "(bvxor #x5a (concat ((_ extract 0 0) x) ((_ extract 1 1) x) ((_ extract 2 2) x) ((_ extract 3 3) x) ((_ extract 4 4) x) ((_ extract 5 5) x) ((_ extract 6 6) x) ((_ extract 7 7) x)))";
     let gfni_req = format!(
-        r#"{{"cmd":"cegis_synth","params":[["M",64],["imm",8]],"inputs":[["x",8]],"spec_smt2":"{bitrev_spec}","sketch_smt2":"{gfni_sketch}","max_rounds":32,"timeout_ms":5000,"emit_cert":true}}"#
+        r#"{{"cmd":"cegis_synth","params":[["M",64],["imm",8]],"inputs":[["x",8]],"spec_smt2":"{bitrev_spec}","sketch_smt2":"{gfni_sketch}","max_rounds":1,"timeout_ms":5000,"emit_cert":true}}"#
     );
     let gfni_resp = parse_json(&handle_request_json(&gfni_req, None)).unwrap();
     let go = gfni_resp.as_obj().unwrap();
@@ -1685,6 +1685,89 @@ fn certified_simd_lanes_preserve_aliases_and_reject_one_bad_bit() {
         let mutant = solve(&b.finish(&[bug]), DEFAULT_CERT_MAX_BYTES);
         assert_eq!(mutant.solve.status, SolveStatus::Sat);
         assert!(matches!(mutant.cert, CertOutcome::NotApplicable));
+    }
+}
+
+#[test]
+fn certified_x86_bit_manipulation_sketches() {
+    let mut checker = ExternalChecker::try_spawn();
+    // A constant mask selects alternating bits for PDEP/PEXT. Keep the
+    // direct bit placements in the spec independent of the shift network.
+    // Independent bit counts for the SWAR and bit-scan sketches.
+    let pop = |arg: &str| {
+        let bits = (0..8)
+            .map(|i| format!("((_ zero_extend 7) ((_ extract {i} {i}) {arg}))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("(bvadd {bits})")
+    };
+    let scan = |reverse: bool| {
+        (0..8).rev().fold("#x08".to_owned(), |tail, i| {
+            let j = if reverse { 7 - i } else { i };
+            format!("(ite (= ((_ extract {j} {j}) x) #b1) (_ bv{i} 8) {tail})")
+        })
+    };
+    let pop_spec = pop("x");
+    let tzcnt = scan(false);
+    let lzcnt = scan(true);
+    let below = pop("(bvand (bvnot x) (bvsub x k))");
+    let above = format!(
+        "(let ((a (bvor x (bvlshr x k)))) (let ((b (bvor a (bvlshr a #x02)))) {}))",
+        pop("(bvnot (bvor b (bvlshr b #x04)))")
+    );
+    let cases = [
+        ("tzcnt", tzcnt.as_str(), below.as_str()),
+        ("lzcnt", lzcnt.as_str(), above.as_str()),
+        (
+            "popcnt",
+            pop_spec.as_str(),
+            "(let ((a (bvsub x (bvand (bvlshr x #x01) k)))) (let ((b (bvadd (bvand a #x33) (bvand (bvlshr a #x02) #x33)))) (bvand (bvadd b (bvlshr b #x04)) #x0f)))",
+        ),
+        (
+            "pext",
+            "(concat #x0 ((_ extract 6 6) x) ((_ extract 4 4) x) ((_ extract 2 2) x) ((_ extract 0 0) x))",
+            "(let ((a (bvand x k))) (let ((b (bvand (bvor a (bvlshr a #x01)) #x33))) (bvand (bvor b (bvlshr b #x02)) #x0f)))",
+        ),
+        (
+            "pdep",
+            "(concat #b0 ((_ extract 3 3) x) #b0 ((_ extract 2 2) x) #b0 ((_ extract 1 1) x) #b0 ((_ extract 0 0) x))",
+            "(bvand k (bvor #xaa (bvand x #x01) (bvshl (bvand x #x02) #x01) (bvshl (bvand x #x04) #x02) (bvshl (bvand x #x08) #x03)))",
+        ),
+        (
+            "blsi",
+            "(bvand x (bvneg x))",
+            "(bvand x (bvadd (bvnot x) k))",
+        ),
+        ("blsr", "(bvand x (bvsub x #x01))", "(bvand x (bvadd x k))"),
+        (
+            "rol",
+            "((_ rotate_left 3) x)",
+            "(bvor (bvshl x k) (bvlshr x (bvsub #x08 k)))",
+        ),
+        (
+            "ror",
+            "((_ rotate_right 5) x)",
+            "(bvor (bvlshr x k) (bvshl x (bvsub #x08 k)))",
+        ),
+        (
+            "sign_extend",
+            "((_ sign_extend 4) ((_ extract 3 0) x))",
+            "(bvashr (bvshl x k) k)",
+        ),
+        (
+            "clamp",
+            "(ite (bvslt x #x00) #x00 x)",
+            "(bvand x (bvnot (bvashr x k)))",
+        ),
+    ];
+    for (name, spec, sketch) in cases {
+        let req = format!(
+            r#"{{"cmd":"cegis_synth","params":[["k",8]],"inputs":[["x",8]],"spec_smt2":"{spec}","sketch_smt2":"{sketch}","timeout_ms":5000,"emit_cert":true}}"#
+        );
+        let resp = parse_json(&handle_request_json(&req, None)).unwrap();
+        let o = resp.as_obj().unwrap();
+        assert_eq!(o["status"], Json::Str("sat".into()), "{name}: {o:?}");
+        assert_certified_obligation(o, &mut checker, name);
     }
 }
 

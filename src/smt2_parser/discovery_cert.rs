@@ -988,7 +988,7 @@ fn remaining_timeout_ms(deadline: Option<Instant>) -> Option<u64> {
     }
 }
 
-fn certify_evbd_slab(
+pub(super) fn certify_evbd_slab(
     slab: Vec<u8>,
     timeout_ms: u64,
     max_threads: usize,
