@@ -103,14 +103,17 @@ pub(super) fn prove_shift(
         return None;
     }
     let n = cnf.num_vars as usize;
-    let live = compute_active_gate_coi(cnf, Some(probe + 1));
+    let live = compute_active_gate_coi(cnf, Some(probe + 1), None);
     let inputs: Vec<_> = (0..n)
         .filter(|&v| v != probe && live[v + 1] && matches!(cnf.gates[v + 1], GateDef::Input))
         .take(9)
         .collect();
+    // This is a scratch-work estimate, not a lower bound on the
+    // resulting bytes. Retain the absolute cap and allow up to the same
+    // fourfold headroom as the logger. run() checks the actual bytes.
     if !live[probe + 1]
         || !(1..=8).contains(&inputs.len())
-        || n.checked_mul((1usize << inputs.len()).max(64))? > budget.min(1 << 24)
+        || n.checked_mul((1usize << inputs.len()).max(64))? > budget.saturating_mul(4).min(1 << 24)
     {
         return None;
     }

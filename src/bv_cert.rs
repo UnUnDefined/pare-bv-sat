@@ -2228,7 +2228,14 @@ fn simulate_gates_256(sat: &SatSolver, cnf: &CanonicalCnf) -> Vec<[u64; 4]> {
     sim
 }
 
-fn compute_active_gate_coi(cnf: &CanonicalCnf, cut: Option<usize>) -> Vec<bool> {
+fn compute_active_gate_coi(
+    cnf: &CanonicalCnf,
+    cut: Option<usize>,
+    sat: Option<&SatSolver>,
+) -> Vec<bool> {
+    // Level-zero values only prune speculative lemma selection. They
+    // never replace a literal or its reason in an emitted RUP step.
+    let value = |l| sat.map_or(0, |s| s.lit_val(dimacs_to_sat_lit(l)));
     let n = cnf.num_vars as usize;
     let mut active = vec![false; n + 1];
     for &rl in &cnf.root_lits {
@@ -2241,16 +2248,20 @@ fn compute_active_gate_coi(cnf: &CanonicalCnf, cut: Option<usize>) -> Vec<bool> 
         if !active[v] || Some(v) == cut {
             continue;
         }
+        let mut mark = |lit: i32| active[lit.unsigned_abs() as usize] = true;
         match cnf.gates[v] {
             GateDef::Input => {}
+            GateDef::And(x, _) if value(x) == -1 => mark(x),
+            GateDef::And(_, y) if value(y) == -1 => mark(y),
             GateDef::And(x, y) | GateDef::Xor(x, y) => {
-                active[x.unsigned_abs() as usize] = true;
-                active[y.unsigned_abs() as usize] = true;
+                mark(x);
+                mark(y);
             }
             GateDef::Ite(c, t, e) => {
-                active[c.unsigned_abs() as usize] = true;
-                active[t.unsigned_abs() as usize] = true;
-                active[e.unsigned_abs() as usize] = true;
+                mark(c);
+                let sel = value(c);
+                if sel >= 0 { mark(t); }
+                if sel <= 0 { mark(e); }
             }
         }
     }
@@ -2364,7 +2375,7 @@ fn run_certified_fraig(
     if n == 0 {
         return SolveStatus::Unknown;
     }
-    let active = compute_active_gate_coi(cnf, None);
+    let active = compute_active_gate_coi(cnf, None, None);
     let sim = simulate_gates_256(sat, cnf);
 
     let mut buckets: HashMap<[u64; 4], EquivBucket, BuildHasherDefault<FxHasher>> =
@@ -2798,7 +2809,7 @@ fn certified_congruence_closure(
         return (SolveStatus::Unknown, 0);
     }
 
-    let active = compute_active_gate_coi(cnf, None);
+    let active = compute_active_gate_coi(cnf, None, None);
     let mut uf: Vec<(usize, bool)> = (0..=n).map(|v| (v, false)).collect();
     for (v1, v2, inv) in sat.collect_known_equivalences() {
         if v1 <= n && v2 <= n {
