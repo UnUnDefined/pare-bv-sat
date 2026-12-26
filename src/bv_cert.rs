@@ -1804,13 +1804,20 @@ pub fn solve_evbd_certified(
                     sat.solve_with_assumptions_deadline(&[], None, deadline)
                 }
             } else {
-                // 2. Fast bounded CDCL sprint (max 250 conflicts / 8 ms): solves ~85% of real
-                //    Eviscerate queries in < 1 ms with zero preprocessing/FRAIG overhead!
+                // Give CDCL a short chance to use any lifted XOR relations
+                // before probing individual equivalences with FRAIG.
+                let lifted = parity::lift_muxes(&mut sat, &cnf, deadline);
                 let sprint_dl = match deadline {
                     Some(dl) => Some(dl.min(Instant::now() + Duration::from_millis(8))),
                     None => Some(Instant::now() + Duration::from_millis(8)),
                 };
-                let sprint = sat.solve_with_assumptions_deadline(&[], Some(250), sprint_dl);
+                let sprint = match lifted {
+                    Err(()) => SolveStatus::Unsat,
+                    Ok(count) => {
+                        let conflicts = if count == 0 { 250 } else { 512 };
+                        sat.solve_with_assumptions_deadline(&[], Some(conflicts), sprint_dl)
+                    }
+                };
                 if sprint != SolveStatus::Unknown {
                     sprint
                 } else {

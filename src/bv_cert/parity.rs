@@ -21,7 +21,16 @@ struct Fact {
     ids: [u64; 4],
 }
 
+fn odd_assignment(idx: usize) -> [usize; 3] {
+    [idx >> 1, idx & 1, 1 ^ (idx >> 1) ^ (idx & 1)]
+}
+
 impl Fact {
+    fn clause(&self, idx: usize) -> [Lit; 3] {
+        let bits = odd_assignment(idx);
+        std::array::from_fn(|j| blocking(self.vars[j], bits[j]))
+    }
+
     fn gate(cnf: &CanonicalCnf, v: usize) -> Option<Self> {
         let GateDef::Xor(a, b) = cnf.gates[v] else {
             return None;
@@ -163,7 +172,7 @@ fn derive(
     let terms = &g[g.partition_point(|&v| v == 0)..];
     let mut clause = [Lit(0); 4];
     for idx in 0usize..1 << (terms.len() - 1) {
-        let bits = [idx >> 1, idx & 1, 1 ^ (idx >> 1) ^ (idx & 1)];
+        let bits = odd_assignment(idx);
         for (out, (&v, &bit)) in clause
             .iter_mut()
             .zip(terms.iter().zip(&bits[3 - terms.len()..]))
@@ -303,4 +312,118 @@ pub(super) fn prove(
     hints.push(cnf.num_clauses);
     proof.log_add(&[], &hints);
     (!proof.budget_exceeded && proof.body.len() <= budget).then_some(proof)
+}
+
+/// Lift XOR through a tree of muxes with common selectors. Only the
+/// outermost relations are attached to CDCL. Inner clauses are just RUP
+/// lemmas and ordinary backward trimming removes any unused ones.
+/// Return the number of relations attached, or Err for level-zero UNSAT.
+pub(super) fn lift_muxes(
+    sat: &mut super::SatSolver,
+    cnf: &CanonicalCnf,
+    deadline: Option<Instant>,
+) -> Result<usize, ()> {
+    let n = cnf.gates.len();
+    // Limit this speculative pass to mux-heavy circuits. Each match adds
+    // eight short clauses before slicing.
+    if n > 32_768
+        || cnf
+            .gates
+            .iter()
+            .filter(|g| matches!(g, GateDef::Ite(..)))
+            .count()
+            < n / 4
+    {
+        return Ok(0);
+    }
+    let mut muxes = FxMap::default();
+    for (v, &g) in cnf.gates.iter().enumerate() {
+        if let GateDef::Ite(c, t, e) = g {
+            if e > 0 {
+                muxes.insert((c, t as usize, e as usize), v);
+            }
+        }
+    }
+    let mut facts = vec![None; n];
+    let mut used = vec![false; n];
+    let mut targets = vec![];
+    for (v, &g) in cnf.gates.iter().enumerate() {
+        if v % 256 == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            break;
+        }
+        if let GateDef::Xor(..) = g {
+            facts[v] = Fact::gate(cnf, v);
+            continue;
+        }
+        let GateDef::Ite(c, t, e) = g else { continue };
+        if e < 0 {
+            continue;
+        }
+        let (Some(hi), Some(mut lo)) = (facts[t as usize], facts[e as usize]) else {
+            continue;
+        };
+        if sat
+            .lrat_state()
+            .is_none_or(|p| p.budget_exceeded || p.body.len().saturating_add(256) > p.max_bytes)
+        {
+            break;
+        }
+        // Both orientations matter because mk_xor sorts its two inputs.
+        for _ in 0..2 {
+            if let (Some(&a), Some(&b)) = (
+                muxes.get(&(c, hi.vars[0], lo.vars[0])),
+                muxes.get(&(c, hi.vars[1], lo.vars[1])),
+            ) {
+                let vars = [a, b, v];
+                // The three selected inputs must still be unassigned when
+                // the checker assumes the three outputs and the selector.
+                if vars
+                    .iter()
+                    .any(|&z| hi.vars.contains(&z) || lo.vars.contains(&z))
+                {
+                    break;
+                }
+                let mut fact = Fact { vars, ids: [0; 4] };
+                for i in 0..4 {
+                    let bits = odd_assignment(i);
+                    let [x, y, z] = fact.clause(i);
+                    // With the selector false each output forces its else
+                    // input. Their odd parity contradicts the child fact.
+                    // The resulting clause forces the selector true for
+                    // the second branch, which uses the then inputs.
+                    let [p, q, r] =
+                        std::array::from_fn(|j| cnf.first_cid[vars[j]] + bits[j] as u64);
+                    let arm = sat.log_rup(
+                        &[x, y, z, Lit::pos(c as usize - 1)],
+                        &[p + 2, q + 2, r + 2, lo.ids[i]],
+                    );
+                    fact.ids[i] = sat.log_rup(&[x, y, z], &[arm, p, q, r, hi.ids[i]]);
+                }
+                facts[v] = Some(fact);
+                used[t as usize] = true;
+                used[e as usize] = true;
+                targets.push(v);
+                break;
+            }
+            lo.vars.swap(0, 1);
+            lo.ids.swap(1, 2);
+        }
+    }
+    let mut focus = Vec::new();
+    for v in targets {
+        if used[v] {
+            continue;
+        }
+        let f = facts[v].unwrap();
+        for i in 0..4 {
+            // Reference the existing derived ID, including for any
+            // simplification by the solver's level-zero unit proofs.
+            if !sat.add_orig_clause_lrat(f.ids[i], &f.clause(i)) {
+                return Err(());
+            }
+        }
+        focus.extend(f.vars.map(|v| v - 1));
+    }
+    sat.focus_vars(&focus);
+    Ok(focus.len() / 3)
 }

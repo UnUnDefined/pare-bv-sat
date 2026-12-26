@@ -447,11 +447,17 @@ impl SatSolver {
         self.lrat.as_ref()
     }
 
+    /// Log a RUP lemma without attaching it to the SAT database.
+    pub(crate) fn log_rup(&mut self, lits: &[Lit], hints: &[u64]) -> u64 {
+        self.lrat.as_mut().expect("LRAT enabled").log_add(lits, hints)
+    }
+
     pub fn take_lrat(&mut self) -> Option<LratState> {
         self.lrat.take()
     }
 
-    /// Add an original clause with explicit 1-based LRAT ID `cid` (used only when LRAT is enabled).
+    /// Attach a clause with an existing 1-based LRAT ID, either an original
+    /// or a lemma previously derived with `log_rup`.
     pub fn add_orig_clause_lrat(&mut self, cid: u64, lits: &[Lit]) -> bool {
         debug_assert!(self.lrat.is_some());
         if self.decision_level() != 0 {
