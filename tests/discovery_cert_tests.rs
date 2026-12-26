@@ -1407,3 +1407,48 @@ fn certified_root_and_conflict_traces_only_needed_original_clauses() {
     assert_eq!(model.solve.status, SolveStatus::Sat);
     assert!(matches!(model.cert, CertOutcome::NotApplicable));
 }
+
+#[test]
+fn certified_shift_guard_needs_both_the_overflow_and_in_range_proofs() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // The overflow branch forces all arithmetic inputs to zero. The low
+    // six bits suffice on the other branch only with the proved guard.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let k = b.bv_u64(0x9e37_79b9_7f4a_7c15, 64);
+    let a = b.binary(OP_BMUL, SORT_BV, 64, hot, k);
+    let y = b.binary(OP_BMUL, SORT_BV, 64, a, k);
+    let p = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+    let g = b.binary(OP_BAND, SORT_BV, 64, a, y);
+    let carry = b.binary(OP_BSHL, SORT_BV, 64, g, one);
+    let lhs = b.binary(OP_BADD, SORT_BV, 64, p, carry);
+    let rhs = b.binary(OP_BADD, SORT_BV, 64, a, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |slab: &[u8]| {
+        solve_evbd_certified(
+            slab, 15000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        )
+        .unwrap()
+    };
+    let result = solve(&slab);
+    let CertOutcome::Certified(art) = result.cert else { panic!("missing shift proof") };
+    assert_eq!(art.num_steps, 1 + 2 * 64 - 1);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    for shift in [63, 64] {
+        let value = b.bv_u64(shift, 64);
+        let hit = b.binary(OP_EQ, SORT_BOOL, 1, s, value);
+        let mutant = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+        let model = solve(&b.finish(&[mutant]));
+        assert_eq!(model.solve.status, SolveStatus::Sat);
+        assert!(matches!(model.cert, CertOutcome::NotApplicable));
+    }
+}

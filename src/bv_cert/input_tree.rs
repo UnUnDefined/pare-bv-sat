@@ -6,13 +6,10 @@
 //! An internal node propagates the inherited values its children need, then
 //! resolves their clauses on the next input. The root has no inherited gates.
 
-use super::{CanonicalCnf, GateDef, Instant, Lit, LratState, SatSolver};
-
-struct Reason {
-    clause: usize,
-    output: Lit,
-    nodes: u64,
-}
+use super::{
+    CanonicalCnf, GateDef, Instant, Lit, LratState, SatSolver, compute_active_gate_coi,
+    dimacs_to_sat_lit,
+};
 
 fn push_hint(hints: &mut [Vec<u64>], mut nodes: u64, id: u64) {
     while nodes != 0 {
@@ -62,7 +59,6 @@ fn blocking_lit(v: usize, row: usize, bit: usize) -> Lit {
 pub(super) fn prove(
     sat: &mut SatSolver,
     cnf: &CanonicalCnf,
-    clauses: &super::Clauses,
     inputs: &[usize],
     deadline: Option<Instant>,
 ) -> Option<LratState> {
@@ -90,10 +86,63 @@ pub(super) fn prove(
     }
     // Isolate speculative steps and their byte budget from the CDCL fallback.
     let mut proof = sat.lrat_state()?.clone();
+    run(&mut proof, cnf, inputs, &fixed, None, deadline)?;
+    proof.derived_empty.then_some(proof)
+}
+
+/// Try splitting on a shift overflow wire *before* installing watches. Cut
+/// its fanin cone only in the search for a small decision set. Both values
+/// still need proofs against the original, unmodified Tseitin clauses.
+pub(super) fn prove_shift(
+    cnf: &CanonicalCnf,
+    budget: usize,
+    deadline: Option<Instant>,
+) -> Option<LratState> {
+    let &probe = cnf.probe_vars.first()?;
+    if cnf.num_vars < 4_000 || cnf.sym_wires.len() != 1 || cnf.root_lits.is_empty() {
+        return None;
+    }
+    let n = cnf.num_vars as usize;
+    let live = compute_active_gate_coi(cnf, Some(probe + 1));
+    let inputs: Vec<_> = (0..n)
+        .filter(|&v| v != probe && live[v + 1] && matches!(cnf.gates[v + 1], GateDef::Input))
+        .take(9)
+        .collect();
+    if !live[probe + 1]
+        || !(1..=8).contains(&inputs.len())
+        || n.checked_mul((1usize << inputs.len()).max(64))? > budget.min(1 << 24)
+    {
+        return None;
+    }
+    let mut proof = LratState::new(n, cnf.num_clauses, budget);
+    // A failed probe gives a RUP unit. Use its ID whenever the other
+    // branch needs the shift guard, including when the guard is internal.
+    for lit in [Lit::pos(probe), Lit::neg_var(probe)] {
+        if let Some(id) = run(&mut proof, cnf, &[], &[], Some(lit), deadline) {
+            run(&mut proof, cnf, &inputs, &[(lit, id)], None, deadline)?;
+            return proof.derived_empty.then_some(proof);
+        }
+    }
+    None
+}
+
+fn run(
+    proof: &mut LratState,
+    cnf: &CanonicalCnf,
+    inputs: &[usize],
+    fixed: &[(Lit, u64)],
+    blocked: Option<Lit>,
+    deadline: Option<Instant>,
+) -> Option<u64> {
+    // The CDCL path supplies only fixed primary inputs. A direct probe
+    // supplies one internal wire, either assumed or justified by a unit.
+    let cut = blocked.or_else(|| fixed.first().map(|p| p.0)).map(Lit::var);
+    let n = cnf.num_vars as usize;
+    let budget = proof.max_bytes;
+    let cases = 1usize << inputs.len();
     let leaves = cases.min(32);
     let depth = leaves.ilog2() as usize;
     let mut roots = Vec::with_capacity(cases / leaves);
-    let mut reasons = Vec::with_capacity(n);
     let mut false_at = vec![0u64; n * 2];
     let mut needed = vec![0u64; n];
     let mut hints = vec![Vec::new(); 2 * leaves];
@@ -108,7 +157,6 @@ pub(super) fn prove(
         }
         false_at.fill(0);
         needed.fill(0);
-        reasons.clear();
         for node in 1..2 * leaves {
             cuts[node].clear();
             hints[node].clear();
@@ -120,63 +168,82 @@ pub(super) fn prove(
                 false_at[lit.0 as usize] |= 1 << node;
             }
         }
-        for &(lit, _) in &fixed {
+        if let Some(lit) = blocked {
+            debug_assert_eq!(cases, 1);
+            cuts[1].push(lit);
+            false_at[lit.0 as usize] = nodes;
+        }
+        for &(lit, _) in fixed {
             false_at[lit.neg().0 as usize] = nodes;
         }
 
-        // Canonical Tseitin clauses are grouped by gate in topological order.
-        // The output is the newest variable. Record one reason per node when
-        // every other literal is false and the output is still unassigned.
-        let mut open = nodes & (u64::MAX << leaves);
-        for idx in 0..cnf.num_clauses as usize {
-            let cl = clauses.clause(idx);
-            if let &[root] = cl {
-                let mask = open & false_at[root.0 as usize];
-                needed[root.var()] |= mask;
-                push_hint(&mut hints, mask, idx as u64 + 1);
-                open &= !mask;
+        // A gate used as a cut is already assigned. Never infer a second
+        // value or use a reason from its defining clauses at that gate.
+        for (v, &gate) in cnf.gates.iter().enumerate().skip(1) {
+            let pos = Lit::pos(v - 1);
+            let i = pos.0 as usize;
+            if matches!(gate, GateDef::Input) || cut == Some(v - 1) {
                 continue;
             }
-            let out = *cl.iter().max()?;
-            let mut mask = nodes & !(false_at[out.0 as usize] | false_at[out.neg().0 as usize]);
-            for &lit in cl {
-                if lit != out {
-                    mask &= false_at[lit.0 as usize];
-                }
-            }
-            if mask != 0 {
-                false_at[out.neg().0 as usize] |= mask;
-                reasons.push(Reason {
-                    clause: idx,
-                    output: out,
-                    nodes: mask,
+            if let GateDef::Xor(x, y) = gate {
+                let a = Lit::pos(x as usize - 1).0 as usize;
+                let b = Lit::pos(y as usize - 1).0 as usize;
+                let (x0, x1) = (false_at[a], false_at[a + 1]);
+                let (y0, y1) = (false_at[b], false_at[b + 1]);
+                false_at[i] = (x0 & y0) | (x1 & y1);
+                false_at[i + 1] = (x1 & y0) | (x0 & y1);
+            } else {
+                let mut values = [0; 2];
+                reasons(gate, v, nodes, &false_at, |_, out, mask, _, _| {
+                    values[usize::from(!out.is_neg())] |= mask;
                 });
+                false_at[i] = values[0];
+                false_at[i + 1] = values[1];
             }
+        }
+
+        let mut open = nodes & (u64::MAX << leaves);
+        let first_root = cnf.num_clauses - cnf.root_lits.len() as u64 + 1;
+        for (idx, &rl) in cnf.root_lits.iter().enumerate() {
+            let root = dimacs_to_sat_lit(rl);
+            let mask = open & false_at[root.0 as usize];
+            needed[root.var()] |= mask;
+            push_hint(&mut hints, mask, first_root + idx as u64);
+            open &= !mask;
         }
         if open != 0 {
             return None;
         }
 
-        // Walk backwards from the leaf conflicts. All consumers of a gate
-        // have been processed before its contiguous group of reasons.
-        let mut previous = None;
-        for r in reasons.iter().rev() {
-            let v = r.output.var();
-            if previous != Some(v) {
-                previous = Some(v);
-                needed[v] = lift(v, needed[v], &false_at, &mut cuts);
+        // Slice backwards from the conflicts. An XOR always needs both
+        // parents, regardless of the particular original clause selected.
+        for v in (1..=n).rev() {
+            let gate = cnf.gates[v];
+            if needed[v - 1] == 0 || matches!(gate, GateDef::Input) || cut == Some(v - 1) {
+                continue;
             }
-            let mask = needed[v] & r.nodes;
-            if mask != 0 {
-                push_hint(&mut hints, mask, r.clause as u64 + 1);
-                for &lit in clauses.clause(r.clause) {
-                    if lit != r.output {
-                        needed[lit.var()] |= mask;
-                    }
-                }
+            let mask = lift(v - 1, needed[v - 1], &false_at, &mut cuts);
+            let cid = cnf.first_cid[v];
+            if let GateDef::Xor(x, y) = gate {
+                let a = x as usize - 1;
+                let b = y as usize - 1;
+                needed[a] |= mask;
+                needed[b] |= mask;
+                let x0 = false_at[a * 2];
+                let y0 = false_at[b * 2];
+                push_hint(&mut hints, mask & !x0 & !y0, cid);
+                push_hint(&mut hints, mask & x0 & y0, cid + 1);
+                push_hint(&mut hints, mask & !x0 & y0, cid + 2);
+                push_hint(&mut hints, mask & x0 & !y0, cid + 3);
+            } else {
+                reasons(gate, v, mask, &false_at, |offset, _, active, a, b| {
+                    push_hint(&mut hints, active, cid + offset);
+                    needed[a] |= active;
+                    needed[b] |= active;
+                });
             }
         }
-        for &(lit, id) in &fixed {
+        for &(lit, id) in fixed {
             push_hint(&mut hints, needed[lit.var()], id);
         }
         for node in (1..2 * leaves).rev() {
@@ -204,5 +271,38 @@ pub(super) fn prove(
         }
         roots.truncate(roots.len() / 2);
     }
-    (proof.derived_empty && !proof.budget_exceeded && proof.body.len() <= budget).then_some(proof)
+    (!proof.budget_exceeded && proof.body.len() <= budget).then_some(roots[0])
+}
+
+/// Visit one forcing clause per lane, in canonical order. A binary clause
+/// has one prerequisite, represented twice to keep the callback simple.
+fn reasons(
+    gate: GateDef,
+    v: usize,
+    mut open: u64,
+    false_at: &[u64],
+    mut visit: impl FnMut(u64, Lit, u64, usize, usize),
+) {
+    let mut offset = 0;
+    gate.emit(v as i32, |cl| {
+        let mut out = Lit::pos(v - 1);
+        let mut mask = open;
+        let mut a = None;
+        let mut b = 0;
+        for &l in cl {
+            let lit = dimacs_to_sat_lit(l);
+            if lit.var() == v - 1 {
+                out = lit;
+            } else {
+                mask &= false_at[lit.0 as usize];
+                a.get_or_insert(lit.var());
+                b = lit.var();
+            }
+        }
+        if mask != 0 {
+            visit(offset, out, mask, a.unwrap(), b);
+            open &= !mask;
+        }
+        offset += 1;
+    });
 }
