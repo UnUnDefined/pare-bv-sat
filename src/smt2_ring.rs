@@ -12,7 +12,7 @@
 //!   homomorphism `((A + c) mod 2^w_h) * 2^w_l + lo == A * 2^w_l + S (mod 2^(w_h + w_l))`
 //!   whenever `L = S[w_l-1:0]` and `c = zext(S[w_s-1:w_l])`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::aig::Signal;
 use crate::bv::Bv;
@@ -82,6 +82,17 @@ impl U256 {
     #[inline]
     pub fn is_zero(self) -> bool {
         self.hi == 0 && self.lo == 0
+    }
+
+    #[inline]
+    pub fn trailing_zeros(self) -> usize {
+        if self.lo != 0 {
+            self.lo.trailing_zeros() as usize
+        } else if self.hi != 0 {
+            128 + self.hi.trailing_zeros() as usize
+        } else {
+            256
+        }
     }
 
     #[inline]
@@ -373,6 +384,43 @@ impl UInterval {
         }
     }
 
+    /// Tighten unsigned interval using constant `Signal::FALSE` / `Signal::TRUE` known bits of `bv`.
+    pub fn tighten_known_bits(self, bv: &Bv) -> Self {
+        let w = bv.width();
+        if w == 0 || w > 256 {
+            return self;
+        }
+        let mut k0_lo = 0u128;
+        let mut k0_hi = 0u128;
+        let mut k1_lo = 0u128;
+        let mut k1_hi = 0u128;
+        for (i, &s) in bv.bits.iter().enumerate() {
+            if s == Signal::FALSE {
+                if i < 128 {
+                    k0_lo |= 1u128 << i;
+                } else {
+                    k0_hi |= 1u128 << (i - 128);
+                }
+            } else if s == Signal::TRUE {
+                if i < 128 {
+                    k1_lo |= 1u128 << i;
+                } else {
+                    k1_hi |= 1u128 << (i - 128);
+                }
+            }
+        }
+        let known_ones = U256 { hi: k1_hi, lo: k1_lo };
+        let known_zeros = U256 { hi: k0_hi, lo: k0_lo };
+        let max_by_bits = U256::mask(w).bitand(known_zeros.bitnot());
+        let lo = self.lo.max(known_ones);
+        let hi = self.hi.min(max_by_bits);
+        if lo <= hi {
+            Self { lo, hi }
+        } else {
+            self
+        }
+    }
+
     /// Soundly decide `a == b` if disjoint or both exact!
     pub fn provably_eq(a: Self, b: Self) -> Option<bool> {
         if a.lo == a.hi && b.lo == b.hi {
@@ -486,6 +534,13 @@ impl RingPoly {
         }
     }
 
+    /// Exact two's-complement bitwise NOT in `Z / 2^w Z`: `~x == -x - 1 (mod 2^w)`.
+    pub fn bit_not(&self) -> Option<Self> {
+        let neg = self.neg();
+        let one = Self::constant(self.width, U256::ONE);
+        neg.sub(&one, false)
+    }
+
     pub fn shl_const(&self, shift: usize, no_uoverflow: bool) -> Self {
         if shift >= self.width {
             return Self::constant(self.width, U256::ZERO);
@@ -505,7 +560,67 @@ impl RingPoly {
         }
     }
 
+    /// Exact logical right shift by `shift` when `self` is proved unsigned-overflow-free
+    /// AND every monomial coefficient is divisible by `2^shift`.
+    pub fn shr_const_exact(&self, shift: usize) -> Option<Self> {
+        if !self.no_uoverflow {
+            return None;
+        }
+        if shift == 0 {
+            return Some(self.clone());
+        }
+        if shift >= self.width {
+            return Some(Self::constant(self.width, U256::ZERO));
+        }
+        for &c in self.terms.values() {
+            if c.trailing_zeros() < shift {
+                return None;
+            }
+        }
+        let mut terms = BTreeMap::new();
+        for (m, &c) in &self.terms {
+            let sc = c.lshr(shift);
+            if !sc.is_zero() {
+                terms.insert(m.clone(), sc);
+            }
+        }
+        Some(Self {
+            width: self.width,
+            terms,
+            no_uoverflow: true,
+        })
+    }
+
+    pub fn scale_const(&self, factor: U256, no_uoverflow: bool) -> Self {
+        let mask = U256::mask(self.width);
+        let f = factor.bitand(mask);
+        if f.is_zero() {
+            return Self::constant(self.width, U256::ZERO);
+        }
+        let mut terms = BTreeMap::new();
+        for (m, &c) in &self.terms {
+            let sc = c.wrapping_mul(f).bitand(mask);
+            if !sc.is_zero() {
+                terms.insert(m.clone(), sc);
+            }
+        }
+        Self {
+            width: self.width,
+            terms,
+            no_uoverflow: self.no_uoverflow && no_uoverflow,
+        }
+    }
+
     pub fn mul(&self, rhs: &Self, no_uoverflow: bool) -> Option<Self> {
+        self.mul_with_bools(rhs, no_uoverflow, None)
+    }
+
+    pub fn mul_with_bools(
+        &self,
+        rhs: &Self,
+        no_uoverflow: bool,
+        bool_atoms: Option<&HashSet<u32>>,
+    ) -> Option<Self> {
         if self.width != rhs.width {
             return None;
         }
@@ -524,14 +639,24 @@ impl RingPoly {
                 merged.extend_from_slice(m1);
                 merged.extend_from_slice(m2);
                 merged.sort_unstable();
+                if let Some(ba) = bool_atoms {
+                    // Boolean 0/1 atoms are idempotent (`b * b == b` in Z / 2^w Z)!
+                    let mut write = 0usize;
+                    for read in 0..merged.len() {
+                        let v = merged[read];
+                        if write > 0 && merged[write - 1] == v && ba.contains(&v) {
+                            continue;
+                        }
+                        merged[write] = v;
+                        write += 1;
+                    }
+                    merged.truncate(write);
+                }
+                let key_clone = merged.clone();
                 let entry = terms.entry(merged).or_insert(U256::ZERO);
                 *entry = entry.wrapping_add(prod_c).bitand(mask);
                 if entry.is_zero() {
-                    let mut key = Vec::with_capacity(m1.len() + m2.len());
-                    key.extend_from_slice(m1);
-                    key.extend_from_slice(m2);
-                    key.sort_unstable();
-                    terms.remove(&key);
+                    terms.remove(&key_clone);
                 }
                 if terms.len() > MAX_RING_TERMS {
                     return None;
@@ -611,11 +736,14 @@ impl BvMeta {
 }
 
 /// Per-context table mapping structural bit-vectors (`Vec<Signal>`) to canonical ring atom IDs,
-/// supporting exact `zero_extend` lifting and multi-limb carry-chain recombination!
+/// supporting exact `zero_extend`/`sign_extend`/`extract`/`ite` lifting and multi-limb carry-chain
+/// recombination!
 pub struct RingTable {
     sig_to_atom: HashMap<Vec<Signal>, u32>,
     atom_to_bits: Vec<Vec<Signal>>,
-    /// Map `(src_id)` -> `(src_bits, src_poly)` for carry-chain recombination in `concat`.
+    /// Atom IDs known to take values strictly in `{0, 1}` (idempotent: `b * b == b`).
+    bool_atoms: HashSet<u32>,
+    /// Map `(src_id)` -> `(src_bits, src_poly, src_interval)` for carry-chain recombination in `concat`.
     sources: Vec<(Vec<Signal>, Option<RingPoly>, Option<UInterval>)>,
 }
 
@@ -624,6 +752,7 @@ impl RingTable {
         Self {
             sig_to_atom: HashMap::new(),
             atom_to_bits: Vec::new(),
+            bool_atoms: HashSet::new(),
             sources: Vec::new(),
         }
     }
@@ -633,9 +762,145 @@ impl RingTable {
             return id;
         }
         let id = self.atom_to_bits.len() as u32;
+        if bv.bits.len() >= 1 && bv.bits[1..].iter().all(|&s| s == Signal::FALSE) {
+            self.bool_atoms.insert(id);
+        }
         self.sig_to_atom.insert(bv.bits.clone(), id);
         self.atom_to_bits.push(bv.bits.clone());
         id
+    }
+
+    pub fn mul_poly(&self, a: &RingPoly, b: &RingPoly, no_uoverflow: bool) -> Option<RingPoly> {
+        a.mul_with_bools(b, no_uoverflow, Some(&self.bool_atoms))
+    }
+
+    /// Canonical `0/1` `RingPoly` for a Boolean `Signal` in `Z / 2^width Z`:
+    /// `!sig.is_inv() => b`, `sig.is_inv() => 1 - b` so `ite(c, t, e)` and `ite(!c, e, t)` unify!
+    pub fn bool_atom_poly(&mut self, sig: Signal, width: usize) -> RingPoly {
+        if sig == Signal::FALSE {
+            return RingPoly::constant(width, U256::ZERO);
+        }
+        if sig == Signal::TRUE {
+            return RingPoly::constant(width, U256::ONE);
+        }
+        let base_sig = if sig.is_inv() { sig.inv() } else { sig };
+        let mut bits = vec![Signal::FALSE; width];
+        bits[0] = base_sig;
+        let aid = self.atom_for(&Bv { bits });
+        self.bool_atoms.insert(aid);
+        let p = RingPoly::atom(width, aid);
+        if sig.is_inv() {
+            RingPoly::constant(width, U256::ONE)
+                .sub(&p, false)
+                .unwrap_or(p)
+        } else {
+            p
+        }
+    }
+
+    /// Exact low-bit ring homomorphism `extract(out_w - 1, 0, poly)` (`1 <= out_w <= poly.width`).
+    pub fn trunc_poly(&mut self, poly: &RingPoly, out_w: usize, fits_in_out: bool) -> Option<RingPoly> {
+        if out_w == 0 || out_w > poly.width {
+            return None;
+        }
+        if out_w == poly.width {
+            return Some(poly.clone());
+        }
+        let mask = U256::mask(out_w);
+        let mut new_terms: BTreeMap<Vec<u32>, U256> = BTreeMap::new();
+        for (mon, &coeff) in &poly.terms {
+            let tc = coeff.bitand(mask);
+            if tc.is_zero() {
+                continue;
+            }
+            let mut new_mon = Vec::with_capacity(mon.len());
+            for &aid in mon {
+                let trunc_bits = self.atom_to_bits[aid as usize][..out_w].to_vec();
+                let tid = self.atom_for(&Bv { bits: trunc_bits });
+                if self.bool_atoms.contains(&aid) {
+                    self.bool_atoms.insert(tid);
+                }
+                new_mon.push(tid);
+            }
+            new_mon.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..new_mon.len() {
+                let v = new_mon[read];
+                if write > 0 && new_mon[write - 1] == v && self.bool_atoms.contains(&v) {
+                    continue;
+                }
+                new_mon[write] = v;
+                write += 1;
+            }
+            new_mon.truncate(write);
+            let key_clone = new_mon.clone();
+            let entry = new_terms.entry(new_mon).or_insert(U256::ZERO);
+            *entry = entry.wrapping_add(tc).bitand(mask);
+            if entry.is_zero() {
+                new_terms.remove(&key_clone);
+            }
+            if new_terms.len() > MAX_RING_TERMS {
+                return None;
+            }
+        }
+        Some(RingPoly {
+            width: out_w,
+            terms: new_terms,
+            no_uoverflow: poly.no_uoverflow && fits_in_out,
+        })
+    }
+
+    /// Exact `ite(cond, pt, pe) == pe + bool(cond) * (pt - pe)` in `Z / 2^w Z`.
+    pub fn ite_poly(&mut self, cond: Signal, pt: &RingPoly, pe: &RingPoly) -> Option<RingPoly> {
+        if pt.width != pe.width {
+            return None;
+        }
+        if pt == pe {
+            return Some(pt.clone());
+        }
+        if pt.terms.len() > 16 || pe.terms.len() > 16 {
+            return None;
+        }
+        let diff = pt.sub(pe, false)?;
+        let c_poly = self.bool_atom_poly(cond, pt.width);
+        let scaled = self.mul_poly(&c_poly, &diff, false)?;
+        let mut res = pe.add(&scaled, false)?;
+        res.no_uoverflow = false;
+        Some(res)
+    }
+
+    /// Exact `sign_extend(pad, bv)` in `Z / 2^(w + pad) Z`:
+    /// `sext(pad, x) == zext(pad, x) + (2^(w+pad) - 2^w) * sign_bit(x)`.
+    pub fn sext_meta(&mut self, bv: &Bv, meta: &BvMeta, pad: usize) -> BvMeta {
+        let w = bv.width();
+        let target_w = w + pad;
+        if target_w > 256 {
+            return BvMeta::none();
+        }
+        if pad == 0 {
+            return meta.clone();
+        }
+        let sign_sig = bv.bits[w - 1];
+        if sign_sig == Signal::FALSE {
+            return self.zext_meta(bv, meta, pad);
+        }
+        let s_bv = bv.sign_ext(pad);
+        let interval = Some(UInterval::full(target_w).tighten_known_bits(&s_bv));
+        let z_meta = self.zext_meta(bv, meta, pad);
+        let poly = z_meta.poly.and_then(|z_poly| {
+            let sign_poly = self.bool_atom_poly(sign_sig, target_w);
+            let upper_mask = U256::mask(target_w).wrapping_sub(U256::mask(w));
+            let sign_term = sign_poly.scale_const(upper_mask, false);
+            let mut sum = z_poly.add(&sign_term, false)?;
+            sum.no_uoverflow = false;
+            Some(sum)
+        }).or_else(|| Some(RingPoly::atom(target_w, self.atom_for(&s_bv))));
+        BvMeta {
+            interval,
+            poly,
+            slice_of: None,
+            src_id: None,
+        }
     }
 
     pub fn register_source(
@@ -668,28 +933,18 @@ impl RingTable {
             for &aid in mon {
                 let mut zbits = self.atom_to_bits[aid as usize].clone();
                 zbits.resize(zbits.len() + pad, Signal::FALSE);
-                let zid = if let Some(&existing) = self.sig_to_atom.get(&zbits) {
-                    existing
-                } else {
-                    let nid = self.atom_to_bits.len() as u32;
-                    self.sig_to_atom.insert(zbits.clone(), nid);
-                    self.atom_to_bits.push(zbits);
-                    nid
-                };
+                let zid = self.atom_for(&Bv { bits: zbits });
+                if self.bool_atoms.contains(&aid) {
+                    self.bool_atoms.insert(zid);
+                }
                 new_mon.push(zid);
             }
             new_mon.sort_unstable();
+            let key_clone = new_mon.clone();
             let entry = new_terms.entry(new_mon).or_insert(U256::ZERO);
             *entry = entry.wrapping_add(coeff).bitand(U256::mask(target_w));
             if entry.is_zero() {
-                let key = mon.iter().map(|&aid| {
-                    let mut zbits = self.atom_to_bits[aid as usize].clone();
-                    zbits.resize(zbits.len() + pad, Signal::FALSE);
-                    self.sig_to_atom[&zbits]
-                }).collect::<Vec<u32>>();
-                let mut sorted_key = key;
-                sorted_key.sort_unstable();
-                new_terms.remove(&sorted_key);
+                new_terms.remove(&key_clone);
             }
         }
         Some(RingPoly {
@@ -706,7 +961,10 @@ impl RingTable {
             return BvMeta::none();
         }
         let z_bv = bv.zero_ext(pad);
-        let interval = meta.interval;
+        let interval = meta
+            .interval
+            .map(|iv| iv.tighten_known_bits(&z_bv))
+            .or_else(|| Some(UInterval::full(target_w).tighten_known_bits(&z_bv)));
         // Exact polynomial lifting ONLY when `meta.poly` is proved unsigned-overflow-free!
         let poly = meta
             .poly

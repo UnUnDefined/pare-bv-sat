@@ -1285,6 +1285,188 @@ fn smt2_qf_ufbv_check_assumptions_and_abduce_guard() {
     assert_eq!(nobj["guard_smt2"].as_str().unwrap(), "(distinct d #x00)");
 }
 
+#[test]
+fn smt2_track_b_word_level_bvmul_sext_extract_ite_ashr_and_word_cuts() {
+    // 1. Low-bit truncation of 64-bit sign_extend multiply == 32-bit multiply!
+    let q_sext_trunc = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(define-fun wide () (_ BitVec 64) (bvmul ((_ sign_extend 32) a) ((_ sign_extend 32) b)))
+(assert (distinct ((_ extract 31 0) wide) (bvmul a b)))
+(check-sat)
+"#;
+    let r1 = solve_smt2(q_sext_trunc, 5000, false, true).unwrap();
+    assert_eq!(r1.status, SolveStatus::Unsat);
+    assert!(r1.elapsed_us < 100_000, "sext+trunc bvmul took {} us", r1.elapsed_us);
+
+    // 2. x86-64 `(x << 32) >>a 32` sign-extension inside 64-bit multiply!
+    let q_ashr_mul = r#"
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(define-fun s1 () (_ BitVec 64) (bvashr (bvshl x (_ bv32 64)) (_ bv32 64)))
+(define-fun s2 () (_ BitVec 64) ((_ sign_extend 32) ((_ extract 31 0) x)))
+(assert (distinct (bvmul s1 y) (bvmul s2 y)))
+(check-sat)
+"#;
+    let r2 = solve_smt2(q_ashr_mul, 5000, false, true).unwrap();
+    assert_eq!(r2.status, SolveStatus::Unsat);
+    assert!(r2.elapsed_us < 100_000, "ashr+shl bvmul took {} us", r2.elapsed_us);
+
+    // 3. `bvmul` distributing across `ite(c, b1, b2)` vs `ite(!c, a*b2, a*b1)` + idempotent `ite(c,a,0)*ite(c,b,0)`!
+    let q_ite_mul = r#"
+(set-logic QF_BV)
+(declare-const c Bool)
+(declare-const a (_ BitVec 64))
+(declare-const b1 (_ BitVec 64))
+(declare-const b2 (_ BitVec 64))
+(assert (or
+  (distinct (bvmul a (ite c b1 b2)) (ite (not c) (bvmul a b2) (bvmul a b1)))
+  (distinct (bvmul (ite c a (_ bv0 64)) (ite c b1 (_ bv0 64))) (ite c (bvmul a b1) (_ bv0 64)))
+  (distinct (bvadd (bvmul a (bvnot b1)) a) (bvneg (bvmul a b1)))))
+(check-sat)
+"#;
+    let r3 = solve_smt2(q_ite_mul, 5000, false, true).unwrap();
+    assert_eq!(r3.status, SolveStatus::Unsat);
+    assert!(r3.elapsed_us < 150_000, "ite+bvnot bvmul took {} us", r3.elapsed_us);
+
+    // 4. Exact non-overflowing `bvlshr` & `bvashr` over constant-scaled polynomial sum!
+    let q_shr_mul = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 16))
+(declare-const b (_ BitVec 16))
+(define-fun za () (_ BitVec 64) ((_ zero_extend 48) a))
+(define-fun zb () (_ BitVec 64) ((_ zero_extend 48) b))
+(define-fun scaled () (_ BitVec 64) (bvadd (bvmul za (_ bv8 64)) (bvmul zb (_ bv16 64))))
+(assert (or
+  (distinct (bvlshr scaled (_ bv3 64)) (bvadd za (bvmul zb (_ bv2 64))))
+  (distinct (bvashr scaled (_ bv3 64)) (bvadd za (bvmul zb (_ bv2 64))))))
+(check-sat)
+"#;
+    let r4 = solve_smt2(q_shr_mul, 5000, false, true).unwrap();
+    assert_eq!(r4.status, SolveStatus::Unsat);
+    assert!(r4.elapsed_us < 100_000, "shr scaled poly took {} us", r4.elapsed_us);
+
+    // 5. Word-level internal cut proving BEFORE 64-bit `bvmul`:
+    //    `((x | y) + (x & y)) * z == (x + y) * z` at 64 bits!
+    //    Bitwise `(x | y) + (x & y)` doesn't ring-normalize, so word-level cut proving proves
+    //    `(x | y) + (x & y) == x + y` in <1ms and unifies operands before Wallace bit-blasting!
+    let q_word_cut = r#"
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(declare-const z (_ BitVec 64))
+(define-fun s_old () (_ BitVec 64) (bvadd x y))
+(define-fun s_new () (_ BitVec 64) (bvadd (bvor x y) (bvand x y)))
+(assert (distinct (bvmul s_old z) (bvmul s_new z)))
+(check-sat)
+"#;
+    let r5 = solve_smt2(q_word_cut, 5000, false, true).unwrap();
+    assert_eq!(r5.status, SolveStatus::Unsat);
+    assert!(r5.elapsed_us < 150_000, "word-cut 64b bvmul took {} us", r5.elapsed_us);
+
+    // 6. Adversarial SAT mutants for soundness (must NEVER falsely prove UNSAT!).
+    let q_mut_ite = r#"
+(set-logic QF_BV)
+(declare-const c Bool)
+(declare-const a (_ BitVec 32))
+(declare-const b1 (_ BitVec 32))
+(declare-const b2 (_ BitVec 32))
+(assert (distinct (bvmul a (ite c b1 b2)) (ite c (bvmul a b1) (bvadd (bvmul a b2) (_ bv1 32)))))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_mut_ite, 5000, false, true).unwrap().status, SolveStatus::Sat);
+
+    let q_mut_word = r#"
+(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(declare-const z (_ BitVec 32))
+(define-fun s_old () (_ BitVec 32) (bvadd x y))
+(define-fun s_new () (_ BitVec 32) (bvadd (bvor x y) (bvand x y) (_ bv1 32)))
+(assert (distinct (bvmul s_old z) (bvmul s_new z)))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_mut_word, 5000, false, true).unwrap().status, SolveStatus::Sat);
+}
+
+#[test]
+fn smt2_track_b_avx512_coalesced_cut_plan_and_large_bitwise_ring_gate() {
+    // 512-bit AVX-512 64x8-bit 2-stage byte miter -> 128 narrow 8-bit cuts!
+    // Verifies:
+    //  1) lifted MAX_CUTS (> 256 supported),
+    //  2) COI-budget coalescing merges narrow 8-bit cuts into far fewer cut_plan scripts,
+    //  3) EVERY coalesced cut_plan script is independently UNSAT!
+    let mut smt = String::new();
+    smt.push_str("(set-logic QF_BV)\n");
+    smt.push_str("(declare-fun |zmm_a| () (_ BitVec 512))\n");
+    smt.push_str("(declare-fun |zmm_b| () (_ BitVec 512))\n");
+    smt.push_str("(declare-fun |zmm_m| () (_ BitVec 512))\n");
+    let mut ol = Vec::new();
+    let mut nl = Vec::new();
+    for i in 0..64 {
+        let lo = i * 8;
+        let hi = lo + 7;
+        smt.push_str(&format!(
+            "(define-fun a{i} () (_ BitVec 8) ((_ extract {hi} {lo}) |zmm_a|))\n\
+             (define-fun b{i} () (_ BitVec 8) ((_ extract {hi} {lo}) |zmm_b|))\n\
+             (define-fun m{i} () (_ BitVec 8) ((_ extract {hi} {lo}) |zmm_m|))\n\
+             (define-fun o1_{i} () (_ BitVec 8) (bvor (bvand a{i} (bvnot m{i})) (bvand b{i} m{i})))\n\
+             (define-fun n1_{i} () (_ BitVec 8) (bvxor a{i} (bvand m{i} (bvxor a{i} b{i}))))\n\
+             (define-fun o2_{i} () (_ BitVec 8) (bvnot (bvxor o1_{i} #x5a)))\n\
+             (define-fun n2_{i} () (_ BitVec 8) (bvxor n1_{i} #xa5))\n"
+        ));
+        ol.push(format!("o2_{i}"));
+        nl.push(format!("n2_{i}"));
+    }
+    ol.reverse();
+    nl.reverse();
+    smt.push_str(&format!(
+        "(define-fun old_zmm () (_ BitVec 512) (concat {}))\n\
+         (define-fun new_zmm () (_ BitVec 512) (concat {}))\n\
+         (assert (distinct old_zmm new_zmm))\n(check-sat)\n",
+        ol.join(" "),
+        nl.join(" ")
+    ));
+
+    let res = solve_smt2_with_cuts(&smt, 5000, false, true, true).unwrap();
+    assert_eq!(res.status, SolveStatus::Unsat);
+    assert!(res.cuts.len() >= 64, "expected >= 64 AVX-512 byte cuts, got {}", res.cuts.len());
+    assert!(
+        !res.cut_plan.is_empty() && res.cut_plan.len() < res.cuts.len() / 2,
+        "expected coalesced cut_plan (< {} scripts), got {}",
+        res.cuts.len() / 2,
+        res.cut_plan.len()
+    );
+    for (idx, sub_smt) in res.cut_plan.iter().enumerate() {
+        let sub_res = solve_smt2(sub_smt, 5000, false, true).unwrap();
+        assert_eq!(
+            sub_res.status,
+            SolveStatus::Unsat,
+            "AVX-512 coalesced cut_plan step {idx} failed:\n{sub_smt}"
+        );
+    }
+
+    // Also test a >100 KB pure-bitwise/XOR SIMD miter (triggers the `enable_ring = false` fast path!).
+    let mut big_smt = String::from("(set-logic QF_BV)\n(declare-fun |x| () (_ BitVec 64))\n(declare-fun |y| () (_ BitVec 64))\n");
+    big_smt.push_str("(define-fun p0 () (_ BitVec 64) (bvxor |x| |y|))\n");
+    big_smt.push_str("(define-fun q0 () (_ BitVec 64) (bvxor |y| |x|))\n");
+    for i in 1..1100 {
+        let prev = i - 1;
+        let k = (i * 0x9e3779b9usize) & 0xffff;
+        big_smt.push_str(&format!(
+            "(define-fun p{i} () (_ BitVec 64) (bvxor p{prev} (_ bv{k} 64)))\n\
+             (define-fun q{i} () (_ BitVec 64) (bvxor (_ bv{k} 64) q{prev}))\n"
+        ));
+    }
+    big_smt.push_str("(assert (distinct p1099 q1099))\n(check-sat)\n");
+    assert!(big_smt.len() > 100_000, "big_smt should exceed 100 KB gate threshold");
+    let big_res = solve_smt2(&big_smt, 5000, false, true).unwrap();
+    assert_eq!(big_res.status, SolveStatus::Unsat);
+}
+
+
 
 
 

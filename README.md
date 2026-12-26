@@ -9,21 +9,23 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
   - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, symmetric `full_adder` canonicalization, O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
   - **O(N) 512-leaf GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing `PCLMULQDQ` / `GF2P8AFFINEQB` / CRC32 parity miters before SAT starts).
   - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve_mt`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel (or sequentially with `--threads 1`).
-- **Exact 256-bit SMT-LIB2 Ring Normalizer + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
-  - Exact mod-$2^w$ polynomial normalization up to 256 bits (`bvadd`/`bvsub`/`bvneg`/`bvmul`/`bvshl`), collapsing `L2_bvmul` and 128/256-bit x86 `MULX`/`ADCX`/`ADOX` multi-limb carry chains via exact `concat`/`extract` carry recombination before SAT starts.
+- **Exact 256-bit SMT-LIB2 Ring Normalizer + Known-Bits + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
+  - Exact mod-$2^w$ polynomial normalization up to 256 bits across `bvadd`/`bvsub`/`bvneg`/`bvnot` (`~x = -x - 1`), `bvmul` (with Boolean-atom idempotence $b^2 = b$), `bvshl`, exact non-overflowing `bvlshr`/`bvashr`, low-bit `extract(hi, 0)` homomorphism, `zero_extend`, exact `sign_extend` (`zext(x) + (2^W - 2^w) * sign`), and `ite` (`e + c*(t - e)`), plus known-bit interval tightening and `MULX`/`ADCX`/`ADOX` multi-limb carry-chain recombination.
+  - **Word-level `bvmul` operand cut proving**: incremental 256-pattern simulation + tiny isolated SAT checks unify equivalent non-ring operands (e.g. `(x | y) + (x & y) == x + y`) BEFORE Wallace multiplier bit-blasting (**8.3× vs Bitwuzla / >235× vs Z3** on 64-bit `bvmul`).
+  - Automatically gated off on large (`>= 100 KB`) pure-bitwise/XOR SIMD miters with zero `bvmul`/arrays/bounds to avoid metadata hashing overhead.
   - Exact unsigned interval & overflow-free monomial dominance pre-pass discharging x86-64 Family-5 64-bit pointer/page-safety no-wrap guards (`base + len <= page_end`, `bvult(base + len, base)`) in sub-millisecond time while preserving all bound constraints on SAT models.
 - **Arbitrary-width `QF_BV` & Bounded `QF_AUFBV` engine (`src/bv.rs`, `src/smt2_parser.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`/`bvsmod`, strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`), and **bounded `QF_ABV`/`QF_UFBV`/`QF_AUFBV`** via read-over-write elimination (`RingPoly::diff_const` non-aliasing shortcut + conditional `ArrayVal::Ite`) and **lazy CEGAR Ackermannization** (`<= 64` sites; cleanly fails closed to `Unknown` on `> 64` sites, array extensionality `(= m1 m2)`, or non-BV/nested sorts).
 - **Zero-dependency SMT-LIB2 reader, Incremental Sessions, & Guard Abduction (`src/smt2_parser.rs`)**:
   - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models) with **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
-  - **Pruned, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`)**: emits minimal self-contained SMT-LIB2 sub-queries (`[lemma_0, ..., reduced_goal]`) so a second independent solver (Bitwuzla / Yices2) can prove hard SIMD miters **33×–47× faster** with zero TCB weakening.
+  - **Wave-leveled, coalesced, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`, up to 2,048 cuts)**: levels SSA cuts into topological dependency waves, coalesces narrow (`<= 16`-bit) independent AVX-512 byte cuts (`128 cuts → 17 steps`), and keeps wide (`>= 32`-bit) arithmetic lanes isolated so a second independent solver (Bitwuzla / Yices2) proves 256-bit and 512-bit AVX-512 SIMD miters **24×–47× faster** with zero TCB weakening.
   - **Persistent incremental `push`/`pop`, `session_batch`, & `check_assumptions` (`Smt2Session`)**: parses and bit-blasts a shared `QF_BV`/`QF_AUFBV` base contract once and tests dozens–thousands of candidate assumptions reusing the AXIG, Tseitin variables, learned CDCL clauses, and learned theory congruence lemmas.
-  - **Incremental guard abduction (`abduce_guard`)**: synthesizes the weakest sound unsigned entry precondition (`ule`, `uge`, or `nonzero`) over a `BitVec(1..=64)` variable using incremental binary search + counterexample jumping inside one `Smt2Session` (e.g., exact 64-bit pointer no-wrap guard in `8.1 ms`).
+  - **Incremental guard abduction (`abduce_guard`)**: synthesizes the weakest sound unsigned entry precondition (`ule`, `uge`, or `nonzero`) over a `BitVec(1..=64)` variable using incremental binary search + counterexample jumping inside one `Smt2Session` (e.g., exact 64-bit pointer no-wrap guard in `8.1–9.0 ms`).
 - **Exact mod-$2^w$ Loop-IR ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
 - **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)** with `--threads N` / per-request `max_threads` control.
 
 ## Benchmarks
 
-### x86-64 128/256-bit SIMD, GF(2), Multi-Limb `MULX`/`ADCX`, & Bounds Miters (`solve_smt2`)
+### x86-64 128/256/512-bit SIMD, GF(2), Multi-Limb `MULX`/`ADCX`, Word-Level `bvmul`, & Bounds Miters (`solve_smt2`)
 
 | x86-64 Miter | Result | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
 |---|---|---:|---:|---:|---:|
@@ -34,22 +36,31 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 | `256b_vpshufb_hex_lut` | `unsat` | 40.63 ms | 23.38 ms | **3.36 ms** | **12× / 7.0×** |
 | `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **19.16 ms** | **>520× / >520×** |
 | `128b_mulx_adcx_2limb` | `unsat` | *TO (10s)* | *TO (10s)* | **25.19 ms** | **>397× / >397×** |
+| `64b_wordcut_or_and_mul` | `unsat` | *TO (5s)* | 176.24 ms | **21.24 ms** | **>235× / 8.3×** |
+| `64b_ashr_shl_sext_mul` | `unsat` | 18.54 ms | 86.37 ms | **4.90 ms** | **3.8× / 17.6×** |
+| `64b_ite_distrib_mul` | `unsat` | 1.59 ms | 65.45 ms | **13.42 ms** | **0.1× / 4.9×** |
+| `64b_bvnot_mul_ident` | `unsat` | *TO (5s)* | 0.84 ms | **9.29 ms** | **>538× / 0.1×** |
 | `64b_fam5_ptr_nowrap` | `unsat` | 26.01 ms | 2.41 ms | **0.14 ms** | **186× / 17×** |
 | `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **2.13 ms** | **219× / 10×** |
 
-### Zero-Trust Dual-Solver `cut_plan` Handoff (Speeding Up Bitwuzla Itself!)
+### Zero-Trust Dual-Solver `cut_plan` Handoff (256-bit AVX2 & 512-bit AVX-512)
 
-| 256-bit SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Pruned Steps | Cut-Plan Bitwuzla (1T) | Bitwuzla Speedup |
+| SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Cuts → Steps | Cut-Plan Bitwuzla (1T) | Bitwuzla Speedup |
 |---|---:|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | 33.26 ms | 17 | **94.83 ms** | **33.2×** |
-| `256b_2stage_sat_blend` | 1,059.02 ms | 27.62 ms | 17 | **22.35 ms** | **47.4×** |
+| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | 33.26 ms | 24 → 17 | **94.83 ms** | **33.2×** |
+| `256b_2stage_sat_blend` | 1,059.02 ms | 27.62 ms | 24 → 17 | **22.35 ms** | **47.4×** |
+| `avx512_64x8_2stage` | 94.04 ms | 24.86 ms | 128 → 17 | **55.09 ms** | **1.7×** *(7.5× fewer steps)* |
+| `avx512_16x32_sat_miter` | *TO (5s)* | 145.00 ms | 48 → 33 | **210.98 ms** | **>24×** *(rescued!)* |
 
-### Incremental Sessions (`walker compact`), Layer-1 Hints, & Pare Loop IR v2 Suites
+### Bounded `QF_ABV` / `QF_AUFBV`, `bvsmod`, Layer-1 Hints, Incremental Sessions, & Pare Loop IR v2
 
 | Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Notes |
 |---|---:|---:|---:|---|
+| `qf_abv_memcpy8_row` (8-byte store/load) | 1.02 ms | 4.14 ms | **1.32 ms** | **3.1× vs BZ** |
+| `qf_aufbv_mem_uf_crc` (store + UF) | 1.47 ms | 1.33 ms | **0.74 ms** | **2.0× vs Z3 / 1.8× vs BZ** |
+| `check_assumptions` (50 `QF_AUFBV` hints) | 382.98 ms | 154.03 ms | **261.50 ms** | **1.5× vs Z3** |
+| `abduce_guard` (64-bit pointer no-wrap) | — | — | **8.96 ms** | 65 incremental queries (exact, Z3/BZ verified) |
 | `session_batch` (2,048 queries on 1 shared DAG) | — | — | **1,134.52 ms** | **554 µs / query** |
-| `abduce_guard` (64-bit pointer no-wrap synthesis) | — | — | **8.14 ms** | 65 incremental queries (exact, Z3/BZ verified) |
 | Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **203.16 ms** | **34× vs Z3 / 12× vs BZ** |
 | Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **654.56 ms** | **8.3× vs Z3 / 21× vs BZ** |
 | Parallel Dual-UNSAT Admission (18 winning theorems) | — | — | **149.39 ms** (`pare-bv-sat` + Bitwuzla) | 18/18 dual-UNSAT |
