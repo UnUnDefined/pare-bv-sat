@@ -1649,10 +1649,11 @@ pub fn solve_evbd_certified(
         } else {
             let small_inputs = collect_unassigned_inputs(&sat, &cnf.sym_wires, 12);
             if let Some(ref small) = small_inputs {
-                // For large small-input circuits (e.g. CRC/shift miters with duplicate sub-blocks),
-                // first try a tightly budgeted Pure-RUP Certified FRAIG sweep (skipping 1-hot
-                // wires) to collapse structurally identical sub-blocks before MSB-first branching.
-                let fraig_res = if cnf.num_vars >= 4_000 {
+                // For circuits with 9..=12 remaining inputs, try a tightly budgeted Pure-RUP
+                // Certified FRAIG sweep before MSB-first branching. For <=8 remaining inputs
+                // (<=256 cases), MSB-first prioritized CDCL finishes faster without FRAIG probe
+                // overhead (eliminating ~450 wasted probes on 1-hot CRC/shift miters).
+                let fraig_res = if small.len() > 8 && cnf.num_vars >= 4_000 {
                     run_certified_fraig(&mut sat, &cnf, false, true, deadline, &mut fraig_stats)
                 } else {
                     SolveStatus::Unknown
