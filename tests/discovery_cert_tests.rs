@@ -209,6 +209,12 @@ fn assert_certified_obligation(
 #[test]
 fn ping_advertises_discovery_lrat_cert_v1() {
     let pong = parse_json(&handle_request_json(r#"{"cmd":"ping"}"#, None)).unwrap();
+    let alias = parse_json(&handle_request_json(r#"{"op":"ping"}"#, None)).unwrap();
+    assert_eq!(alias, pong);
+    for req in [r#"{"op":"solve"}"#, r#"{"cmd":"invalid","op":"ping"}"#] {
+        let reply = parse_json(&handle_request_json(req, None)).unwrap();
+        assert_eq!(reply.as_obj().unwrap()["ok"], Json::Bool(false));
+    }
     let pobj = pong.as_obj().unwrap();
     assert_eq!(pobj.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(pobj.get("evbd_v1"), Some(&Json::Bool(true)));
