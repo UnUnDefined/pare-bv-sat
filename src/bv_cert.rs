@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -1647,6 +1649,20 @@ pub fn solve_evbd_certified(
         if !probe_ok {
             SolveStatus::Unsat
         } else {
+            let mut protected = vec![false; cnf.num_vars as usize];
+            for (_, sw) in &cnf.sym_wires {
+                match sw {
+                    SymWires::Bool(Some(v1)) => protected[(*v1 - 1) as usize] = true,
+                    SymWires::Bv(vs) => {
+                        for v1 in vs.iter().flatten() {
+                            protected[(*v1 - 1) as usize] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sat.set_protected_vars(&protected);
+
             let small_inputs = collect_unassigned_inputs(&sat, &cnf.sym_wires, 12);
             if let Some(ref small) = small_inputs {
                 // For large small-input circuits (e.g. CRC/shift miters with duplicate sub-blocks),
@@ -1684,26 +1700,41 @@ pub fn solve_evbd_certified(
                         fraig_res
                     } else {
                         // 4. Certified Preprocessing Pipeline (+0 new checker rules!):
-                        //    ELS (Tarjan SCC binary-equivalence substitution) -> Subsumption/SSR
-                        //    -> Bounded Variable Elimination (BVE) -> round-2 cascade -> Vivification.
-                        let mut protected = vec![false; cnf.num_vars as usize];
-                        for (_, sw) in &cnf.sym_wires {
-                            match sw {
-                                SymWires::Bool(Some(v1)) => protected[(*v1 - 1) as usize] = true,
-                                SymWires::Bv(vs) => {
-                                    for v1 in vs.iter().flatten() {
-                                        protected[(*v1 - 1) as usize] = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
+                        //    ELS (Tarjan SCC binary-equivalence substitution) -> Structural Gate
+                        //    Congruence Closure -> ELS -> Subsumption/SSR -> BVE -> Vivification.
                         let mut pre_unsat = false;
-                        for _ in 0..2usize {
-                            let (ok_e, _) = sat.els_lrat(&protected, deadline);
+                        let mut pre_sat = false;
+                        for round in 0..2usize {
+                            let (ok_e, els_cnt) = sat.els_lrat(&protected, deadline);
                             if !ok_e {
                                 pre_unsat = true;
                                 break;
+                            }
+                            if round == 0 || els_cnt > 0 {
+                                let (cc_status, cc_merges) = certified_congruence_closure(
+                                    &mut sat,
+                                    &cnf,
+                                    deadline,
+                                    &mut fraig_stats,
+                                );
+                                match cc_status {
+                                    SolveStatus::Unsat => {
+                                        pre_unsat = true;
+                                        break;
+                                    }
+                                    SolveStatus::Sat => {
+                                        pre_sat = true;
+                                        break;
+                                    }
+                                    SolveStatus::Unknown => {}
+                                }
+                                if cc_merges > 0 {
+                                    let (ok_e2, _) = sat.els_lrat(&protected, deadline);
+                                    if !ok_e2 {
+                                        pre_unsat = true;
+                                        break;
+                                    }
+                                }
                             }
                             if !sat.subsume_and_strengthen_lrat(200_000, deadline) {
                                 pre_unsat = true;
@@ -1716,12 +1747,14 @@ pub fn solve_evbd_certified(
                         }
                         if pre_unsat {
                             SolveStatus::Unsat
+                        } else if pre_sat {
+                            SolveStatus::Sat
                         } else if !sat.subsume_and_strengthen_lrat(100_000, deadline) {
                             SolveStatus::Unsat
                         } else if !sat.vivify_lrat(512, true, deadline) {
                             SolveStatus::Unsat
                         } else {
-                            sat.solve_with_assumptions_deadline(&[], None, deadline)
+                            solve_cdcl_portfolio_in_place(&mut sat, max_threads_fallback, deadline)
                         }
                     }
                 }
@@ -1813,6 +1846,64 @@ pub fn solve_evbd_certified(
             },
             cert: CertOutcome::Timeout,
         }),
+    }
+}
+
+fn solve_cdcl_portfolio_in_place(
+    sat: &mut SatSolver,
+    max_threads: usize,
+    deadline: Option<Instant>,
+) -> SolveStatus {
+    let n_workers = if max_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+    } else {
+        max_threads.min(4)
+    };
+    if n_workers <= 1 {
+        return sat.solve_with_assumptions_deadline(&[], None, deadline);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let base = std::mem::replace(sat, SatSolver::new());
+    let mut workers: Vec<SatSolver> = Vec::with_capacity(n_workers);
+    for wid in 1..n_workers {
+        let mut w = base.clone();
+        w.set_stop_flag(Some(Arc::clone(&stop)));
+        w.configure_portfolio_worker(wid);
+        workers.push(w);
+    }
+    let mut w0 = base;
+    w0.set_stop_flag(Some(Arc::clone(&stop)));
+    w0.configure_portfolio_worker(0);
+    workers.insert(0, w0);
+
+    let winner: Mutex<Option<(SatSolver, SolveStatus)>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for mut w in workers {
+            let stop_ref = &stop;
+            let win_ref = &winner;
+            s.spawn(move || {
+                let st = w.solve_with_assumptions_deadline(&[], None, deadline);
+                if st != SolveStatus::Unknown {
+                    stop_ref.store(true, Ordering::Relaxed);
+                    let mut guard = win_ref.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some((w, st));
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some((mut win_sat, st)) = winner.into_inner().unwrap() {
+        win_sat.set_stop_flag(None);
+        *sat = win_sat;
+        st
+    } else {
+        SolveStatus::Unknown
     }
 }
 
@@ -2369,5 +2460,360 @@ fn run_certified_fraig(
 
     SolveStatus::Unknown
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CcNormSig {
+    Const(bool),
+    Lit(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CcGateKey {
+    And(i32, i32),
+    Xor(i32, i32),
+    Ite(i32, i32, i32),
+}
+
+#[inline]
+fn cc_neg_sig(s: CcNormSig) -> CcNormSig {
+    match s {
+        CcNormSig::Const(b) => CcNormSig::Const(!b),
+        CcNormSig::Lit(l) => CcNormSig::Lit(-l),
+    }
+}
+
+#[inline]
+fn find_canon_rep_ro(canon: &[(usize, bool)], mut v: usize) -> (usize, bool) {
+    let mut flip = false;
+    while canon[v].0 != v {
+        flip ^= canon[v].1;
+        v = canon[v].0;
+    }
+    (v, flip)
+}
+
+#[inline]
+fn cc_uf_union(uf: &mut [(usize, bool)], sat: &SatSolver, a: usize, b: usize, flip: bool) {
+    let (ra, fa) = find_canon_rep_ro(uf, a);
+    let (rb, fb) = find_canon_rep_ro(uf, b);
+    if ra == rb {
+        return;
+    }
+    let ea = sat.is_eliminated(ra - 1);
+    let eb = sat.is_eliminated(rb - 1);
+    if (ea, ra) > (eb, rb) {
+        uf[ra] = (rb, fa ^ fb ^ flip);
+    } else {
+        uf[rb] = (ra, fa ^ fb ^ flip);
+    }
+}
+
+#[inline]
+fn cc_norm_lit(lit: i32, sat: &SatSolver, uf: &[(usize, bool)]) -> CcNormSig {
+    let v = lit.unsigned_abs() as usize;
+    let mut flip = lit < 0;
+    let (root, uflip) = find_canon_rep_ro(uf, v);
+    flip ^= uflip;
+    match sat.lit_val(Lit::pos(root - 1)) {
+        1 => CcNormSig::Const(!flip),
+        -1 => CcNormSig::Const(flip),
+        _ => CcNormSig::Lit(if flip { -(root as i32) } else { root as i32 }),
+    }
+}
+
+#[inline]
+fn cc_norm_and(a: CcNormSig, b: CcNormSig) -> Result<CcNormSig, (CcGateKey, bool)> {
+    match (a, b) {
+        (CcNormSig::Const(false), _) | (_, CcNormSig::Const(false)) => Ok(CcNormSig::Const(false)),
+        (CcNormSig::Const(true), w) | (w, CcNormSig::Const(true)) => Ok(w),
+        (CcNormSig::Lit(la), CcNormSig::Lit(lb)) => {
+            if la == lb {
+                Ok(CcNormSig::Lit(la))
+            } else if la == -lb {
+                Ok(CcNormSig::Const(false))
+            } else {
+                let key = if la < lb {
+                    CcGateKey::And(la, lb)
+                } else {
+                    CcGateKey::And(lb, la)
+                };
+                Err((key, false))
+            }
+        }
+    }
+}
+
+#[inline]
+fn cc_norm_or(a: CcNormSig, b: CcNormSig) -> Result<CcNormSig, (CcGateKey, bool)> {
+    match cc_norm_and(cc_neg_sig(a), cc_neg_sig(b)) {
+        Ok(s) => Ok(cc_neg_sig(s)),
+        Err((k, f)) => Err((k, !f)),
+    }
+}
+
+#[inline]
+fn cc_norm_xor(a: CcNormSig, b: CcNormSig) -> Result<CcNormSig, (CcGateKey, bool)> {
+    match (a, b) {
+        (CcNormSig::Const(false), w) | (w, CcNormSig::Const(false)) => Ok(w),
+        (CcNormSig::Const(true), w) | (w, CcNormSig::Const(true)) => Ok(cc_neg_sig(w)),
+        (CcNormSig::Lit(la), CcNormSig::Lit(lb)) => {
+            if la == lb {
+                Ok(CcNormSig::Const(false))
+            } else if la == -lb {
+                Ok(CcNormSig::Const(true))
+            } else {
+                let flip = (la < 0) ^ (lb < 0);
+                let va = la.abs();
+                let vb = lb.abs();
+                let key = if va < vb {
+                    CcGateKey::Xor(va, vb)
+                } else {
+                    CcGateKey::Xor(vb, va)
+                };
+                Err((key, flip))
+            }
+        }
+    }
+}
+
+#[inline]
+fn cc_norm_ite(
+    c: CcNormSig,
+    t: CcNormSig,
+    e: CcNormSig,
+) -> Result<CcNormSig, (CcGateKey, bool)> {
+    if c == CcNormSig::Const(true) {
+        return Ok(t);
+    }
+    if c == CcNormSig::Const(false) {
+        return Ok(e);
+    }
+    if t == e {
+        return Ok(t);
+    }
+    if t == cc_neg_sig(e) {
+        return cc_norm_xor(c, e);
+    }
+    if t == CcNormSig::Const(true) || c == t {
+        return cc_norm_or(c, e);
+    }
+    if t == CcNormSig::Const(false) || c == cc_neg_sig(t) {
+        return cc_norm_and(cc_neg_sig(c), e);
+    }
+    if e == CcNormSig::Const(false) || c == e {
+        return cc_norm_and(c, t);
+    }
+    if e == CcNormSig::Const(true) || c == cc_neg_sig(e) {
+        return cc_norm_or(cc_neg_sig(c), t);
+    }
+    let (CcNormSig::Lit(lc), CcNormSig::Lit(lt), CcNormSig::Lit(le)) = (c, t, e) else {
+        unreachable!()
+    };
+    let (c_pos, t1, e1) = if lc < 0 { (-lc, le, lt) } else { (lc, lt, le) };
+    let (flip, t_norm, e_norm) = if t1 < 0 {
+        (true, -t1, -e1)
+    } else {
+        (false, t1, e1)
+    };
+    Err((CcGateKey::Ite(c_pos, t_norm, e_norm), flip))
+}
+
+fn cc_key_has_eliminated(key: CcGateKey, sat: &SatSolver) -> bool {
+    match key {
+        CcGateKey::And(x, y) | CcGateKey::Xor(x, y) => {
+            sat.is_eliminated(x.unsigned_abs() as usize - 1)
+                || sat.is_eliminated(y.unsigned_abs() as usize - 1)
+        }
+        CcGateKey::Ite(c, t, e) => {
+            sat.is_eliminated(c.unsigned_abs() as usize - 1)
+                || sat.is_eliminated(t.unsigned_abs() as usize - 1)
+                || sat.is_eliminated(e.unsigned_abs() as usize - 1)
+        }
+    }
+}
+
+/// Pure-RUP certified structural gate congruence closure (`+0` TCB rules):
+/// Sweeps active gates in `cnf.gates` modulo level-0 constants, ELS contractions, and active
+/// binary equivalences, collapsing constant-folded and structurally congruent gates via
+/// `prove_clause_lrat(..., 4, deadline)`.
+fn certified_congruence_closure(
+    sat: &mut SatSolver,
+    cnf: &CanonicalCnf,
+    deadline: Option<Instant>,
+    stats: &mut CertifiedFraigStats,
+) -> (SolveStatus, usize) {
+    let n = cnf.num_vars as usize;
+    if n == 0 {
+        return (SolveStatus::Unknown, 0);
+    }
+    if sat.lrat_state().is_some_and(|l| l.budget_exceeded) {
+        return (SolveStatus::Unknown, 0);
+    }
+
+    let active = compute_active_gate_coi(cnf);
+    let mut uf: Vec<(usize, bool)> = (0..=n).map(|v| (v, false)).collect();
+    for (v1, v2, inv) in sat.collect_known_equivalences() {
+        if v1 <= n && v2 <= n {
+            cc_uf_union(&mut uf, sat, v1, v2, inv);
+        }
+    }
+
+    let mut table: FxMap<CcGateKey, (usize, bool)> = FxMap::default();
+    let mut cc_merges = 0usize;
+    let start_conflicts = sat.stats.conflicts;
+    let max_cc_conflicts = 1_000u64;
+
+    for v in 1..=n {
+        if !active[v] || sat.is_eliminated(v - 1) || sat.lit_val(Lit::pos(v - 1)) != 0 {
+            continue;
+        }
+        if sat.stats.conflicts - start_conflicts >= max_cc_conflicts {
+            break;
+        }
+        if sat.lrat_state().is_some_and(|l| l.budget_exceeded) {
+            break;
+        }
+        if let Some(dl) = deadline {
+            if (v & 63) == 0 && Instant::now() >= dl {
+                break;
+            }
+        }
+
+        let norm = match cnf.gates[v] {
+            GateDef::Input => continue,
+            GateDef::And(x, y) => {
+                cc_norm_and(cc_norm_lit(x, sat, &uf), cc_norm_lit(y, sat, &uf))
+            }
+            GateDef::Xor(x, y) => {
+                cc_norm_xor(cc_norm_lit(x, sat, &uf), cc_norm_lit(y, sat, &uf))
+            }
+            GateDef::Ite(c, t, e) => cc_norm_ite(
+                cc_norm_lit(c, sat, &uf),
+                cc_norm_lit(t, sat, &uf),
+                cc_norm_lit(e, sat, &uf),
+            ),
+        };
+
+        match norm {
+            Ok(CcNormSig::Const(b)) => {
+                let target = if b {
+                    Lit::pos(v - 1)
+                } else {
+                    Lit::neg_var(v - 1)
+                };
+                stats.sat_checks += 1;
+                match sat.prove_clause_lrat(&[target], 4, deadline) {
+                    ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                    ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                    ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {
+                        stats.const_merges += 1;
+                        cc_merges += 1;
+                    }
+                    ProveClauseOutcome::Unknown => {}
+                }
+            }
+            Ok(CcNormSig::Lit(rep_lit)) => {
+                let rep_v = rep_lit.unsigned_abs() as usize;
+                let rel_inv = rep_lit < 0;
+                if rep_v == v || sat.is_eliminated(rep_v - 1) {
+                    continue;
+                }
+                let la = Lit::pos(rep_v - 1);
+                let lb = if rel_inv {
+                    Lit::neg_var(v - 1)
+                } else {
+                    Lit::pos(v - 1)
+                };
+                stats.sat_checks += 1;
+                let ok1 = match sat.prove_clause_lrat(&[la.neg(), lb], 4, deadline) {
+                    ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                    ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                    ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
+                    ProveClauseOutcome::Unknown => false,
+                };
+                if !ok1 {
+                    continue;
+                }
+                stats.sat_checks += 1;
+                let ok2 = match sat.prove_clause_lrat(&[la, lb.neg()], 4, deadline) {
+                    ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                    ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                    ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
+                    ProveClauseOutcome::Unknown => false,
+                };
+                if ok2 {
+                    cc_uf_union(&mut uf, sat, v, rep_v, rel_inv);
+                    stats.merges += 1;
+                    cc_merges += 1;
+                }
+            }
+            Err((key, flip)) => {
+                if cc_key_has_eliminated(key, sat) {
+                    continue;
+                }
+                let Some(&(rep_v, rep_flip)) = table.get(&key) else {
+                    table.insert(key, (v, flip));
+                    continue;
+                };
+                let (rep_root, chain_flip) = find_canon_rep_ro(&uf, rep_v);
+                let rel_inv = (rep_flip ^ chain_flip) ^ flip;
+                let rep_val = sat.lit_val(Lit::pos(rep_root - 1));
+                if rep_val != 0 {
+                    let v_is_true = (rep_val == 1) ^ rel_inv;
+                    let target = if v_is_true {
+                        Lit::pos(v - 1)
+                    } else {
+                        Lit::neg_var(v - 1)
+                    };
+                    stats.sat_checks += 1;
+                    match sat.prove_clause_lrat(&[target], 4, deadline) {
+                        ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                        ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                        ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {
+                            stats.const_merges += 1;
+                            cc_merges += 1;
+                        }
+                        ProveClauseOutcome::Unknown => {}
+                    }
+                    continue;
+                }
+                if rep_root == v || sat.is_eliminated(rep_root - 1) {
+                    continue;
+                }
+                let la = Lit::pos(rep_root - 1);
+                let lb = if rel_inv {
+                    Lit::neg_var(v - 1)
+                } else {
+                    Lit::pos(v - 1)
+                };
+                stats.sat_checks += 1;
+                let ok1 = match sat.prove_clause_lrat(&[la.neg(), lb], 4, deadline) {
+                    ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                    ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                    ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
+                    ProveClauseOutcome::Unknown => false,
+                };
+                if !ok1 {
+                    continue;
+                }
+                stats.sat_checks += 1;
+                let ok2 = match sat.prove_clause_lrat(&[la, lb.neg()], 4, deadline) {
+                    ProveClauseOutcome::GlobalUnsat => return (SolveStatus::Unsat, cc_merges),
+                    ProveClauseOutcome::GlobalSat => return (SolveStatus::Sat, cc_merges),
+                    ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
+                    ProveClauseOutcome::Unknown => false,
+                };
+                if ok2 {
+                    cc_uf_union(&mut uf, sat, v, rep_root, rel_inv);
+                    stats.merges += 1;
+                    cc_merges += 1;
+                }
+            }
+        }
+    }
+
+    (SolveStatus::Unknown, cc_merges)
+}
+
 
 

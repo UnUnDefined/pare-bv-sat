@@ -754,3 +754,121 @@ fn lrat_incremental_append_orig_clauses_with_id_shift() {
         .unwrap_or_else(|e| panic!("incremental shifted LRAT check failed: {e}"));
 }
 
+#[test]
+fn certified_parallel_portfolio_max_threads_4_unsat_and_sat() {
+    // Build an 8-bit multiplier distributivity miter: `a * b + a * 3 != a * (b + 3)` (UNSAT)
+    // and buggy variant `a * b + a * 3 != a * (b + 4)` (SAT), both reaching final CDCL.
+    fn build_mul_miter(rhs_const: u64) -> Vec<u8> {
+        let mut b = EvbdBuilder::new();
+        let a = b.sym_bv("a", 8);
+        let bv = b.sym_bv("b", 8);
+        let c3 = b.bv_u64(3, 8);
+        let cr = b.bv_u64(rhs_const, 8);
+        let ab = b.binary(OP_BMUL, SORT_BV, 8, a, bv);
+        let a3 = b.binary(OP_BMUL, SORT_BV, 8, a, c3);
+        let lhs = b.binary(OP_BADD, SORT_BV, 8, ab, a3);
+        let sum = b.binary(OP_BADD, SORT_BV, 8, bv, cr);
+        let rhs = b.binary(OP_BMUL, SORT_BV, 8, a, sum);
+        let ne = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        b.finish(&[ne])
+    }
+
+    let unsat_slab = build_mul_miter(3);
+    let res = solve_evbd_certified(
+        &unsat_slab,
+        15_000,
+        false,
+        true,
+        false,
+        4,
+        CutPlanOptions::default(),
+        DEFAULT_CERT_MAX_BYTES,
+    )
+    .unwrap();
+    assert_eq!(res.solve.status, SolveStatus::Unsat);
+    match res.cert {
+        CertOutcome::Certified(art) => {
+            assert!(art.bytes.len() >= CERT_HEADER_SIZE);
+            assert_eq!(&art.bytes[0..8], CERT_MAGIC);
+            let hdr_vars = u32::from_le_bytes(art.bytes[12..16].try_into().unwrap());
+            let hdr_orig = u64::from_le_bytes(art.bytes[16..24].try_into().unwrap());
+            let hdr_steps = u64::from_le_bytes(art.bytes[24..32].try_into().unwrap());
+            assert_eq!(hdr_vars, art.num_vars);
+            assert_eq!(hdr_orig, art.num_orig_clauses);
+            assert_eq!(hdr_steps, art.num_steps);
+            assert!(art.num_steps >= 1);
+            assert_eq!(&art.bytes[32..64], &sha256_bytes(&unsat_slab));
+        }
+        other => panic!("expected Certified with max_threads=4, got {other:?}"),
+    }
+
+    // SAT check with max_threads=4: verify exact model soundness.
+    let sat_slab = build_mul_miter(4);
+    let sat_res = solve_evbd_certified(
+        &sat_slab,
+        15_000,
+        true,
+        true,
+        false,
+        4,
+        CutPlanOptions::default(),
+        DEFAULT_CERT_MAX_BYTES,
+    )
+    .unwrap();
+    assert_eq!(sat_res.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat_res.cert, CertOutcome::NotApplicable));
+    let parse_u8 = |name: &str| -> u8 {
+        match sat_res.solve.model.get(name) {
+            Some(ModelVal::BvHex(h)) => u8::from_str_radix(h.trim_start_matches("0x"), 16).unwrap(),
+            other => panic!("unexpected model val for {name}: {other:?}"),
+        }
+    };
+    let va = parse_u8("a");
+    let vb = parse_u8("b");
+    let lhs = va.wrapping_mul(vb).wrapping_add(va.wrapping_mul(3));
+    let rhs = va.wrapping_mul(vb.wrapping_add(4));
+    assert_ne!(lhs, rhs, "4-thread SAT model must genuinely falsify equality");
+}
+
+#[test]
+fn lrat_3tier_lbd_and_periodic_inprocessing_strict_check() {
+    // PHP(9, 8) + binary equivalence chain triggers reduce_db() (3-tier LBD + watch compaction)
+    // and periodic level-0 certified inprocessing (els_lrat + vivify_lrat), strictly checked.
+    let (php_vars, mut clauses) = build_php(8);
+    let extra_base = php_vars;
+    let total_vars = php_vars + 3;
+    let x0 = Lit::pos(0);
+    let e0 = Lit::pos(extra_base);
+    let e1 = Lit::pos(extra_base + 1);
+    let e2 = Lit::pos(extra_base + 2);
+    // Equivalence chain x0 <-> e0 <-> e1 and e2 clause
+    clauses.push(vec![x0.neg(), e0]);
+    clauses.push(vec![e0.neg(), x0]);
+    clauses.push(vec![e0.neg(), e1]);
+    clauses.push(vec![e1.neg(), e0]);
+    clauses.push(vec![e1, e2, Lit::pos(1)]);
+
+    let mut prot = vec![false; total_vars];
+    for i in 0..php_vars {
+        prot[i] = true;
+    }
+
+    let mut sat = SatSolver::with_capacity(total_vars, clauses.len());
+    sat.reserve_vars(total_vars);
+    sat.set_protected_vars(&prot);
+    sat.enable_lrat(clauses.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in clauses.iter().enumerate() {
+        assert!(sat.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    assert_eq!(sat.solve(), SolveStatus::Unsat);
+    assert!(
+        sat.stats.conflicts >= 2500,
+        "expected PHP(9,8) to exercise reduce_db & periodic inprocessing, got {}",
+        sat.stats.conflicts
+    );
+    let cert = sat.take_lrat().unwrap().finish_cert([0x55; 32]).unwrap();
+    check_raw_lrat(total_vars as u32, &clauses, &cert)
+        .unwrap_or_else(|e| panic!("3-tier LBD + periodic inprocessing LRAT check failed: {e}"));
+}
+
+

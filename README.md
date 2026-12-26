@@ -258,9 +258,10 @@ Median server times over five release runs. Z3 4.16.0 and Bitwuzla 0.11.1 indepe
 
 All `EVBD` queries (`solve_bindag`, Mode A `B ...`, Mode B `--sock-fd`) and discovery RPCs (`abduce_guard`, `abduce_invariant`, `cegis_synth`) support opt-in **`EVIS-CERT-v1`** binary LRAT proofs (`emit_cert: true`, default `false` with zero overhead when disabled) verified directly by `evis-cert-check` with **`+0` new proof rules**:
 
-- **Pure-RUP Certified Preprocessing & Inprocessing (`lrat_bve_trim_v1`)**:
-  - Bottom-up 256-bit simulation + Pure-RUP Certified FRAIG sweeping (`run_certified_fraig`).
-  - Iterative Tarjan SCC Equivalent Literal Substitution (`els_lrat`), signature-filtered forward subsumption & 2-hint self-subsuming resolution (`subsume_and_strengthen_lrat`), pure-resolution Bounded Variable Elimination (`bve_lrat` with exact SAT model reconstruction), and multi-level clause vivification (`vivify_lrat`, run both at preprocessing and periodically during CDCL).
+- **Pure-RUP Certified Preprocessing, Inprocessing & Parallel Portfolio (`lrat_bve_trim_v1`)**:
+  - Bottom-up 256-bit simulation + Pure-RUP Certified FRAIG sweeping (`run_certified_fraig`) + Pure-RUP structural gate congruence closure (`certified_congruence_closure` over `And`/`Xor`/`Ite`).
+  - Iterative Tarjan SCC Equivalent Literal Substitution (`els_lrat`), signature-filtered forward subsumption & 2-hint self-subsuming resolution (`subsume_and_strengthen_lrat`), pure-resolution Bounded Variable Elimination (`bve_lrat` with exact SAT model reconstruction), multi-level clause vivification (`vivify_lrat`), 3-tier LBD retention (`lbd <= 2` core, `lbd <= 3` used tier-2) with watch compaction, and periodic level-0 certified inprocessing during CDCL.
+  - **Parallel Certified Portfolio (`max_threads > 1` or `0` auto)**: races up to 4 diverse certified CDCL workers on hard queries with an atomic `stop_flag` and returns the first valid `EVIS-CERT-v1` proof (`--threads 1` remains strictly single-threaded/deterministic).
 - **Backward COI LRAT Trimming & Optimal `d` Synthesis**:
   - `trim_lrat_stream` walks backward from the first derived empty clause `[]`, drops unreachable derived clauses, densely renumbers surviving IDs (`num_orig + 1 ..= num_orig + K`) for shorter ULEB128 varints, and synthesizes batched post-last-use `d` deletions.
 - **Direct Single-Pass Discovery Certification**:
@@ -271,16 +272,16 @@ All `EVBD` queries (`solve_bindag`, Mode A `B ...`, Mode B `--sock-fd`) and disc
   - On Linux `--serve-bin --sock-fd <fd>`, pass `"cert_framing": "memfd"` (or `REQ_FLAG_MEMFD_CERT_REPLY = 0x40`) to pack all cert/EVBD blobs into a single `memfd_create` fd sent back over `SCM_RIGHTS` with a 16-byte `ECRT` header.
   - `PareBvSatClient(..., serve_bin=True)` in `python/pare_bv_sat.py` parses `R ...` binary replies directly into raw `bytes`.
 
-### Certified LRAT Benchmarks (Fat-LTO Release)
+### Certified LRAT Benchmarks (Fat-LTO Release, `--serve-bin` Binary Framing)
 
-| Workload | Baseline (`3c4813f`) | Deep LRAT (Base64) | Deep LRAT (`--serve-bin` binary) | Improvement |
+| Workload | Baseline (`3c4813f`) | Current (`1T`) | Current (`4T` Portfolio) | Net Improvement vs. Baseline |
 |---|---:|---:|---:|---:|
-| `magic_div16` (`cegis_synth`, `x / 10`) | 1,248 ms / 4,527 KB (6,036 KB wire) | 731–900 ms / **2,670 KB** | **743.5 ms / 2,671 KB wire** | **1.68× faster, −41% cert, −55.8% wire** |
-| `magic_div16_by3` (`cegis_synth`, `x / 3`) | 1,994 ms / 6,340 KB | **951.6 ms / 3,289 KB** | — | **2.10× faster, −48.1% cert** |
-| `vpshufb_hex` (`cegis_synth`) | — | **11.24 ms / 1.9 KB** (23 steps) | — | Sub-12 ms certified biclique |
+| `magic_div16` (`cegis_synth`, `x / 10`) | 1,248 ms / 4,527 KB (6,036 KB wire) | **801.3 ms / 2,802 KB** | 949.8 ms / 2,802 KB | **1.56× faster, −38.1% cert, −53.6% wire** |
+| `magic_div16_by3` (`cegis_synth`, `x / 3`) | 1,994 ms / 6,340 KB | 1,056.9 ms / 4,083 KB | **934.6 ms / 2,683 KB** | **2.13× faster, −57.7% cert** (`4T`) |
+| `vpshufb_hex` (`cegis_synth`) | — | **7.88 ms / 1.9 KB** (23 steps) | **8.15 ms / 1.9 KB** | Sub-8 ms certified biclique |
 | `abduce_guard_u32` | — | **7.62 ms / 7.7 KB** (311 steps) | — | ~2.6 ms over uncertified |
-| `abduce_invariant_u32` (3 obligations) | — | **9.63 ms / 25.2 KB** (629 steps) | **6 raw blobs (26.0 KB total)** | ~5.4 ms over uncertified |
-| `mul8_distrib` (`a*(b+3) == a*b + 3*a`) | — | **1,094 ms / 4,309 KB** (32,536 steps) | — | Pure propositional LRAT |
+| `abduce_invariant_u32` (3 obligations) | — | **9.63 ms / 25.2 KB** (629 steps) | — | 6 raw blobs (26.0 KB total) |
+| `mul8_distrib` (`a*(b+3) == a*b + 3*a`) | — | **1,046.3 ms / 3,892 KB** (29,887 steps) | 1,182.2 ms / 3,892 KB | −417 KB / −2,649 steps vs. Issue #6 |
 
 ## License
 

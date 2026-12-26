@@ -6628,7 +6628,7 @@ fn cegis_synth_inner(
                             false,
                             true,
                             false,
-                            req.max_threads.max(1),
+                            req.max_threads,
                             CutPlanOptions::default(),
                             cert_max_bytes,
                         )?;
@@ -6809,7 +6809,7 @@ fn cegis_synth_inner(
                             true,
                             true,
                             false,
-                            req.max_threads.max(1),
+                            req.max_threads,
                             CutPlanOptions::default(),
                             *cert_max_bytes,
                         )?;

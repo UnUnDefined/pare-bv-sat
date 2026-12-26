@@ -1409,6 +1409,6 @@ pub fn certify_cegis_synth(
         Ok(s) => s,
         Err(r) => return Ok(ObligationCert::unsupported(r)),
     };
-    certify_evbd_slab(slab, timeout_ms, req.max_threads.max(1), cert_max_bytes)
+    certify_evbd_slab(slab, timeout_ms, req.max_threads, cert_max_bytes)
 }
 

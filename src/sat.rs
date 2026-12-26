@@ -8,6 +8,9 @@
 //! - Phase saving, Luby restarts, and LBD-based clause database reduction.
 //! - Full incremental solving (`solve_with_assumptions`) and optional RUP/DRAT proof logging.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::drat::{DratProof, ProofStep};
 use crate::lrat::LratState;
 
@@ -92,6 +95,7 @@ struct Clause {
     activity: f32,
     learned: bool,
     deleted: bool,
+    used: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +201,13 @@ impl VarHeap {
         self.heap[idx] = v;
         self.pos[v] = idx as u32;
     }
+
+    fn rebuild(&mut self, activity: &[f64]) {
+        let n = self.heap.len();
+        for i in (0..(n / 2)).rev() {
+            self.sift_down(i, activity);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -239,6 +250,17 @@ pub struct SatSolver {
     lbd_slow_ema: f64,
     rephase_count: u64,
 
+    // Search/portfolio tuning knobs (default = single-threaded deterministic baseline)
+    restart_ema_mult: f64,
+    restart_min_conflicts: u64,
+    stable_only: bool,
+    vivify_interval_init: u64,
+    vivify_interval_span: u64,
+    vivify_interval_max: u64,
+    inproc_interval_init: u64,
+    inproc_interval_span: u64,
+    stop_flag: Option<Arc<AtomicBool>>,
+
     // Scratch buffers for analysis (zero per-conflict allocation)
     learnt_buf: Vec<Lit>,
     analyze_stack: Vec<usize>,
@@ -250,6 +272,7 @@ pub struct SatSolver {
     // Certified BVE state (empty unless `bve_lrat` runs; zero overhead otherwise).
     bve_eliminated: Vec<bool>,
     bve_stack: Vec<(usize, Vec<Vec<Lit>>)>,
+    protected_vars: Vec<bool>,
 
     pub stats: SolveStats,
 }
@@ -293,6 +316,15 @@ impl SatSolver {
             lbd_fast_ema: 0.0,
             lbd_slow_ema: 0.0,
             rephase_count: 0,
+            restart_ema_mult: 0.85,
+            restart_min_conflicts: 25,
+            stable_only: false,
+            vivify_interval_init: 1_500,
+            vivify_interval_span: 2_000,
+            vivify_interval_max: 8_000,
+            inproc_interval_init: 6_000,
+            inproc_interval_span: 6_000,
+            stop_flag: None,
             learnt_buf: Vec::with_capacity(64),
             analyze_stack: Vec::with_capacity(64),
             min_temp: Vec::with_capacity(64),
@@ -301,7 +333,64 @@ impl SatSolver {
             lrat: None,
             bve_eliminated: Vec::new(),
             bve_stack: Vec::new(),
+            protected_vars: Vec::new(),
             stats: SolveStats::default(),
+        }
+    }
+
+    pub fn set_protected_vars(&mut self, protected: &[bool]) {
+        self.protected_vars = protected.to_vec();
+    }
+
+    pub fn set_stop_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.stop_flag = flag;
+    }
+
+    /// Apply diverse search heuristics for parallel certified portfolio worker `worker_id`.
+    /// `worker_id == 0` retains the exact single-threaded default configuration.
+    pub fn configure_portfolio_worker(&mut self, worker_id: usize) {
+        match worker_id {
+            0 => {}
+            1 => {
+                for p in &mut self.saved_phase {
+                    *p = !*p;
+                }
+                for p in &mut self.best_phase {
+                    *p = !*p;
+                }
+                self.var_decay = 0.92;
+                let base = self.var_inc.max(1.0);
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+                for v in 0..self.num_vars {
+                    rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = rng;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    let frac = ((z & 0xFFFF) as f64) / 65536.0;
+                    self.activity[v] += base * 1e-3 * frac;
+                }
+                self.heap.rebuild(&self.activity);
+            }
+            2 => {
+                self.restart_ema_mult = 0.95;
+                self.restart_min_conflicts = 12;
+                self.vivify_interval_init = 500;
+                self.vivify_interval_span = 1_000;
+                self.vivify_interval_max = 3_000;
+                self.inproc_interval_init = 2_500;
+                self.inproc_interval_span = 3_000;
+                self.var_decay = 0.90;
+            }
+            _ => {
+                self.stable_only = true;
+                self.var_decay = 0.98;
+                for (i, p) in self.saved_phase.iter_mut().enumerate() {
+                    if (i & 1) == 0 {
+                        *p = !*p;
+                    }
+                }
+            }
         }
     }
 
@@ -900,6 +989,7 @@ impl SatSolver {
             activity: 0.0,
             learned,
             deleted: false,
+            used: 0,
         });
         let a = lits[0];
         let b = lits[1];
@@ -938,6 +1028,9 @@ impl SatSolver {
         let cl = &mut self.clauses[cref as usize];
         if !cl.learned {
             return;
+        }
+        if cl.lbd <= 3 {
+            cl.used = 1;
         }
         cl.activity += self.cla_inc;
         if cl.activity > 1e20 {
@@ -1960,10 +2053,15 @@ impl SatSolver {
         }
 
         let mut candidates: Vec<usize> = Vec::new();
-        for (idx, cl) in self.clauses.iter().enumerate() {
-            if cl.learned && !cl.deleted && cl.lbd > 2 && !locked[idx] {
-                candidates.push(idx);
+        for (idx, cl) in self.clauses.iter_mut().enumerate() {
+            if !cl.learned || cl.deleted || cl.len <= 2 || cl.lbd <= 2 || locked[idx] {
+                continue;
             }
+            if cl.lbd <= 3 && cl.used > 0 {
+                cl.used -= 1;
+                continue;
+            }
+            candidates.push(idx);
         }
 
         // Sort worst clauses first: higher LBD first, then lower activity.
@@ -2001,12 +2099,59 @@ impl SatSolver {
             lrat.log_delete_batch(&dels);
             lrat.del_buf = dels;
         }
+        if to_remove > 0 {
+            self.scrub_deleted_watches();
+        }
         self.max_learnts *= 1.15;
     }
 
     #[inline]
     pub fn is_eliminated(&self, var: usize) -> bool {
         self.bve_eliminated.get(var).copied().unwrap_or(false)
+    }
+
+    /// Collect all known variable equivalences `(v1_1based, v2_1based, inverted)` from
+    /// `bve_stack` (ELS contractions) and active binary clauses in `self.clauses`.
+    pub fn collect_known_equivalences(&self) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        for (v0, saved) in &self.bve_stack {
+            if saved.len() == 2 && saved[0].len() == 2 && saved[1].len() == 2 {
+                let pv = Lit::pos(*v0);
+                let c0 = &saved[0];
+                let c1 = &saved[1];
+                if c0[0] == pv.neg() && c1[0] == pv && c0[1] == c1[1].neg() && c0[1].var() != *v0 {
+                    out.push((*v0 + 1, c0[1].var() + 1, c0[1].is_neg()));
+                }
+            }
+        }
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for cl in &self.clauses {
+            if cl.deleted || cl.len != 2 {
+                continue;
+            }
+            let s = cl.start as usize;
+            let a = self.lit_pool[s];
+            let b = self.lit_pool[s + 1];
+            if self.lit_val(a) != 0 || self.lit_val(b) != 0 {
+                continue;
+            }
+            edges.push((a.neg().0, b.0));
+            edges.push((b.neg().0, a.0));
+        }
+        if !edges.is_empty() {
+            edges.sort_unstable();
+            edges.dedup();
+            for &(u, v) in &edges {
+                if u < v && edges.binary_search(&(v, u)).is_ok() {
+                    let lu = Lit(u);
+                    let lv = Lit(v);
+                    if lu.var() != lv.var() {
+                        out.push((lu.var() + 1, lv.var() + 1, lu.is_neg() ^ lv.is_neg()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn reconstruct_bve_model(&mut self) {
@@ -2140,7 +2285,8 @@ impl SatSolver {
             }
             _ => {
                 let new_id = self.lrat.as_mut().unwrap().log_add(lits, hints);
-                let cref = self.attach_clause(lits, learned, lbd);
+                let eff_lbd = if learned { lbd.min(lits.len() as u32) } else { lbd };
+                let cref = self.attach_clause(lits, learned, eff_lbd);
                 let lrat = self.lrat.as_mut().unwrap();
                 debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
                 lrat.clause_ids.push(new_id);
@@ -2376,7 +2522,12 @@ impl SatSolver {
                 break;
             }
             if (checks & 255) == 0 {
-                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded)
+                    || self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
                     break;
                 }
                 if let Some(dl) = deadline {
@@ -2826,7 +2977,12 @@ impl SatSolver {
 
         for cref in 0..orig_clause_count {
             if (cref & 255) == 0 {
-                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded)
+                    || self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
                     completed_all = false;
                     break;
                 }
@@ -2890,10 +3046,11 @@ impl SatSolver {
                     }
                     -1 => {
                         let mv = mapped.var();
+                        let uid = self.lrat_ensure_l0_unit(mv);
                         let lrat = self.lrat.as_mut().unwrap();
                         if lrat.l0_seen[mv] != stamp {
                             lrat.l0_seen[mv] = stamp;
-                            l0_part.push(lrat.unit_id[mv]);
+                            l0_part.push(uid);
                         }
                     }
                     _ => {
@@ -3382,7 +3539,12 @@ impl SatSolver {
 
         for (ci, &cref) in cands.iter().enumerate() {
             if (ci & 31) == 0 {
-                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded)
+                    || self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
                     break;
                 }
                 if let Some(dl) = deadline {
@@ -3480,7 +3642,56 @@ impl SatSolver {
                     }
                     break;
                 } else if lv == -1 {
-                    if self.level[lit.var()] >= 1 && self.reason[lit.var()] != REASON_DECISION {
+                    // Check tail literals `work[i+1..]`:
+                    // - If any tail literal `wl` is already implied TRUE (`lit_val == 1`) at level >= 1,
+                    //   Case 1 on `wl` yields a strictly shorter subclause with zero `old_cid` needed
+                    //   (and avoids `C0` conflicting early under `!wl`!).
+                    // - If any tail literal is assigned FALSE (`lit_val == -1`), its negation is already
+                    //   true on the trail, which would make its reason hint already satisfied under `new_clause`.
+                    let mut tail_true_lit: Option<Lit> = None;
+                    let mut any_tail_assigned = false;
+                    for &wl in &work[i + 1..] {
+                        let wv = self.lit_val(wl);
+                        if wv != 0 {
+                            any_tail_assigned = true;
+                            if wv == 1
+                                && tail_true_lit.is_none()
+                                && self.level[wl.var()] >= 1
+                                && self.reason[wl.var()] != REASON_DECISION
+                            {
+                                tail_true_lit = Some(wl);
+                            }
+                        }
+                    }
+                    if let Some(wl) = tail_true_lit {
+                        let r_wl = self.reason[wl.var()];
+                        self.lrat_vivify_analyze(
+                            r_wl,
+                            Some(wl.var()),
+                            &[],
+                            &mut used_decs,
+                            &mut hints,
+                        );
+                        new_clause.clear();
+                        new_clause.push(wl);
+                        for &d in &used_decs {
+                            let nd = d.neg();
+                            if !new_clause.contains(&nd) {
+                                new_clause.push(nd);
+                            }
+                        }
+                        self.cancel_until(0);
+                        let new_lbd = lbd.min(new_clause.len() as u32);
+                        let add_res = self.lrat_add_derived(&new_clause, &hints, learned, new_lbd);
+                        self.delete_clause_lrat(cref, &mut del_batch);
+                        if add_res.is_err() {
+                            return false;
+                        }
+                        modified = true;
+                    } else if !any_tail_assigned
+                        && self.level[lit.var()] >= 1
+                        && self.reason[lit.var()] != REASON_DECISION
+                    {
                         let r_lit = self.reason[lit.var()];
                         self.lrat_vivify_analyze(
                             r_lit,
@@ -3745,6 +3956,13 @@ impl SatSolver {
         if !self.ok {
             return SolveStatus::Unsat;
         }
+        if self
+            .stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return SolveStatus::Unknown;
+        }
         if let Some(dl) = deadline {
             if std::time::Instant::now() >= dl {
                 return SolveStatus::Unknown;
@@ -3755,14 +3973,19 @@ impl SatSolver {
         let mut restart_idx = 0u64;
         let mut conflicts_since_restart = 0u64;
         let mut stable_restart_limit = luby(restart_idx) * 128;
-        let mut focused_mode = true;
+        let mut focused_mode = !self.stable_only;
         let mut mode_switch_at = start_conflicts + 2_000;
         let mut mode_span = 2_000u64;
         let mut next_rephase = start_conflicts + 2_500;
         let mut rephase_span = 2_500u64;
         let mut next_probe = start_conflicts + 4_000;
-        let mut next_vivify = start_conflicts + 1_500;
-        let mut vivify_span = 2_000u64;
+        let mut next_vivify = start_conflicts + self.vivify_interval_init;
+        let mut vivify_span = self.vivify_interval_span;
+        let vivify_max = self.vivify_interval_max;
+        let mut next_inproc = start_conflicts + self.inproc_interval_init;
+        let mut inproc_span = self.inproc_interval_span;
+        let restart_ema_mult = self.restart_ema_mult;
+        let restart_min_conflicts = self.restart_min_conflicts;
         self.best_trail_len = self.trail.len();
 
         loop {
@@ -3847,15 +4070,25 @@ impl SatSolver {
                         return SolveStatus::Unknown;
                     }
                 }
-                if let Some(dl) = deadline {
-                    if (self.stats.conflicts & 511) == 0 && std::time::Instant::now() >= dl {
+                if (self.stats.conflicts & 63) == 0 {
+                    if self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
                         self.cancel_until(0);
                         return SolveStatus::Unknown;
+                    }
+                    if let Some(dl) = deadline {
+                        if std::time::Instant::now() >= dl {
+                            self.cancel_until(0);
+                            return SolveStatus::Unknown;
+                        }
                     }
                 }
             } else {
                 // Alternate between focused (agile Glucose EMA restarts) and stable (Luby + target phases).
-                if self.stats.conflicts >= mode_switch_at {
+                if !self.stable_only && self.stats.conflicts >= mode_switch_at {
                     focused_mode = !focused_mode;
                     mode_span = (mode_span.saturating_mul(3) / 2).min(40_000);
                     mode_switch_at = self.stats.conflicts + mode_span;
@@ -3863,7 +4096,8 @@ impl SatSolver {
                 }
 
                 let should_restart = if focused_mode {
-                    conflicts_since_restart >= 25 && self.lbd_fast_ema * 0.85 > self.lbd_slow_ema
+                    conflicts_since_restart >= restart_min_conflicts
+                        && self.lbd_fast_ema * restart_ema_mult > self.lbd_slow_ema
                 } else {
                     conflicts_since_restart >= stable_restart_limit
                 };
@@ -3875,6 +4109,13 @@ impl SatSolver {
                         stable_restart_limit = luby(restart_idx) * 128;
                     }
                     self.cancel_until(0);
+                    if self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        return SolveStatus::Unknown;
+                    }
 
                     // Periodic target-phase rephasing at level 0.
                     if self.stats.conflicts >= next_rephase {
@@ -3883,15 +4124,34 @@ impl SatSolver {
                         next_rephase = self.stats.conflicts + rephase_span;
                     }
 
-                    // Periodic pure-RUP certified vivification inprocessing at level 0!
+                    // Periodic pure-RUP certified inprocessing at level 0:
+                    // ELS (binary equivalence substitution) -> conditional Subsumption/SSR -> Vivification.
                     if self.lrat.is_some()
                         && assumptions.is_empty()
-                        && self.stats.conflicts >= next_vivify
+                        && !self.lrat.as_ref().unwrap().budget_exceeded
                     {
-                        next_vivify = self.stats.conflicts + vivify_span;
-                        vivify_span = (vivify_span.saturating_mul(3) / 2).min(8_000);
-                        if !self.vivify_lrat(200, false, deadline) {
-                            return SolveStatus::Unsat;
+                        if self.stats.conflicts >= next_inproc {
+                            next_inproc = self.stats.conflicts + inproc_span;
+                            inproc_span = (inproc_span.saturating_mul(3) / 2).min(12_000);
+                            let prot = std::mem::take(&mut self.protected_vars);
+                            let (ok_els, els_cnt) = self.els_lrat(&prot, deadline);
+                            self.protected_vars = prot;
+                            if !ok_els {
+                                return SolveStatus::Unsat;
+                            }
+                            if els_cnt > 0 && !self.subsume_and_strengthen_lrat(20_000, deadline) {
+                                return SolveStatus::Unsat;
+                            }
+                            if !self.vivify_lrat(200, false, deadline) {
+                                return SolveStatus::Unsat;
+                            }
+                            next_vivify = self.stats.conflicts + vivify_span;
+                        } else if self.stats.conflicts >= next_vivify {
+                            next_vivify = self.stats.conflicts + vivify_span;
+                            vivify_span = (vivify_span.saturating_mul(3) / 2).min(vivify_max);
+                            if !self.vivify_lrat(200, false, deadline) {
+                                return SolveStatus::Unsat;
+                            }
                         }
                     }
 
