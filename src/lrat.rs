@@ -502,6 +502,21 @@ impl LratState {
 
     /// Log an `a <new_id> <lits...> 0 <hints...> 0` LRAT addition step and return `<new_id>`.
     pub fn log_add(&mut self, lits: &[Lit], hints: &[u64]) -> u64 {
+        self.log_add_with(lits, hints.len() * 4, |body| {
+            for &h in hints {
+                debug_assert!(h != 0, "LRAT hint ID cannot be 0");
+                write_uleb128(body, h);
+            }
+        })
+    }
+
+    /// Share framing, ID allocation and limits with pre-encoded tree hints.
+    pub(crate) fn log_add_with(
+        &mut self,
+        lits: &[Lit],
+        hint_bytes: usize,
+        write_hints: impl FnOnce(&mut Vec<u8>),
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         if lits.is_empty() {
@@ -511,17 +526,14 @@ impl LratState {
             return id;
         }
         self.num_steps += 1;
-        self.body.reserve(16 + (lits.len() + hints.len()) * 4);
+        self.body.reserve(16 + lits.len() * 4 + hint_bytes);
         self.body.push(b'a');
         write_uleb128(&mut self.body, id);
         for &lit in lits {
             write_uleb128(&mut self.body, encode_sat_lit(lit));
         }
         self.body.push(0);
-        for &h in hints {
-            debug_assert!(h != 0, "LRAT hint ID cannot be 0");
-            write_uleb128(&mut self.body, h);
-        }
+        write_hints(&mut self.body);
         self.body.push(0);
         if self.body.len() > self.record_limit() {
             self.budget_exceeded = true;
