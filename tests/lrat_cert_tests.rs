@@ -4,7 +4,7 @@ use pare_bv_sat::bindag::*;
 use pare_bv_sat::bv_cert::{CertOutcome, solve_evbd_certified};
 use pare_bv_sat::json_cli::{Json, handle_request_json, parse_json};
 use pare_bv_sat::lrat::{CERT_HEADER_SIZE, CERT_MAGIC, DEFAULT_CERT_MAX_BYTES, sha256_bytes};
-use pare_bv_sat::sat::{Lit, SatSolver, SolveStatus};
+use pare_bv_sat::sat::{Lit, ProveClauseOutcome, SatSolver, SolveStatus};
 use pare_bv_sat::smt2_parser::{CutPlanOptions, ModelVal};
 
 /// Tiny test-only binary LRAT checker (checks direct SatSolver LRAT output on raw CNF formulas).
@@ -370,4 +370,181 @@ fn json_cli_ping_and_solve_bindag_emit_cert_contract() {
     let cert_bytes = decode_base64(o_on.get("cert_b64").unwrap().as_str().unwrap()).unwrap();
     assert_eq!(cert_bytes.len() as i128, match o_on.get("cert_bytes").unwrap() { Json::Int(n) => *n, _ => -1 });
     assert_eq!(&cert_bytes[0..8], CERT_MAGIC);
+}
+
+#[test]
+fn prove_clause_lrat_unit_binary_sat_and_budget_soundness() {
+    // Build a small Tseitin circuit with two distinct encodings of `(x & y)` -> `a` and `b`,
+    // plus a constant-false wire `c = x & !x`, plus an unrelated wire `d = x ^ y`.
+    // Vars: 0=x, 1=y, 2=a (x & y), 3=nx (!x), 4=ny (!y), 5=or_n (nx | ny), 6=b (!or_n == x & y),
+    //       7=c (x & nx == 0), 8=d (x ^ y).
+    let mut orig: Vec<Vec<Lit>> = Vec::new();
+    let x = Lit::pos(0);
+    let y = Lit::pos(1);
+    let a = Lit::pos(2);
+    let nx = Lit::pos(3);
+    let ny = Lit::pos(4);
+    let or_n = Lit::pos(5);
+    let b = Lit::pos(6);
+    let c = Lit::pos(7);
+    let d = Lit::pos(8);
+
+    // a <-> x & y
+    orig.push(vec![a.neg(), x]);
+    orig.push(vec![a.neg(), y]);
+    orig.push(vec![a, x.neg(), y.neg()]);
+    // nx <-> !x, ny <-> !y
+    orig.push(vec![nx.neg(), x.neg()]);
+    orig.push(vec![nx, x]);
+    orig.push(vec![ny.neg(), y.neg()]);
+    orig.push(vec![ny, y]);
+    // or_n <-> nx | ny
+    orig.push(vec![or_n, nx.neg()]);
+    orig.push(vec![or_n, ny.neg()]);
+    orig.push(vec![or_n.neg(), nx, ny]);
+    // b <-> !or_n  (De Morgan equivalent to a!)
+    orig.push(vec![b.neg(), or_n.neg()]);
+    orig.push(vec![b, or_n]);
+    // c <-> x & nx (always false)
+    orig.push(vec![c.neg(), x]);
+    orig.push(vec![c.neg(), nx]);
+    orig.push(vec![c, x.neg(), nx.neg()]);
+    // d <-> x ^ y (not equivalent to a)
+    orig.push(vec![d.neg(), x.neg(), y.neg()]);
+    orig.push(vec![d.neg(), x, y]);
+    orig.push(vec![d, x.neg(), y]);
+    orig.push(vec![d, x, y.neg()]);
+    // Root miter: a != b  (encoded via two clauses (a | b) and (!a | !b))
+    orig.push(vec![a, b]);
+    orig.push(vec![a.neg(), b.neg()]);
+
+    let mut sat = SatSolver::with_capacity(9, orig.len());
+    sat.reserve_vars(9);
+    sat.enable_lrat(orig.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (idx, cl) in orig.iter().enumerate() {
+        assert!(sat.add_orig_clause_lrat((idx as u64) + 1, cl));
+    }
+
+    // 1. Tautology -> AlreadyImplied
+    assert_eq!(sat.prove_clause_lrat(&[x, x.neg()], 32, None), ProveClauseOutcome::AlreadyImplied);
+    // 2. Constant wire `!c` -> Proved
+    let out_c = sat.prove_clause_lrat(&[c.neg()], 32, None);
+    assert!(matches!(out_c, ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied));
+    // 3. Binary equivalence `a -> b` (`[!a, b]`) and `b -> a` (`[a, !b]`) -> Proved or GlobalUnsat!
+    let out1 = sat.prove_clause_lrat(&[a.neg(), b], 32, None);
+    assert!(matches!(
+        out1,
+        ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied | ProveClauseOutcome::GlobalUnsat
+    ));
+    if out1 != ProveClauseOutcome::GlobalUnsat {
+        let out2 = sat.prove_clause_lrat(&[a, b.neg()], 32, None);
+        assert!(matches!(
+            out2,
+            ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied | ProveClauseOutcome::GlobalUnsat
+        ));
+    }
+    assert_eq!(sat.solve(), SolveStatus::Unsat);
+
+    let cert = sat.take_lrat().unwrap().into_cert([0x33u8; 32]).unwrap();
+    check_raw_lrat(9, &orig, &cert).expect("prove_clause_lrat LRAT proof must verify strictly");
+
+    // Also verify GlobalSat + reset_to_level0() on a satisfiable formula (without root miter).
+    let sat_orig = &orig[..orig.len() - 2];
+    let mut sat2 = SatSolver::with_capacity(9, sat_orig.len());
+    sat2.reserve_vars(9);
+    sat2.enable_lrat(sat_orig.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (idx, cl) in sat_orig.iter().enumerate() {
+        assert!(sat2.add_orig_clause_lrat((idx as u64) + 1, cl));
+    }
+    // `a -> d` is FALSE when x=1, y=1 (a=1, d=0) -> GlobalSat!
+    assert_eq!(sat2.prove_clause_lrat(&[a.neg(), d], 32, None), ProveClauseOutcome::GlobalSat);
+    assert!(sat2.verify_model());
+    sat2.reset_to_level0();
+    // Solver remains clean and can still prove genuine equivalence `a <-> b`!
+    assert_eq!(sat2.prove_clause_lrat(&[a.neg(), b], 32, None), ProveClauseOutcome::Proved);
+    assert_eq!(sat2.prove_clause_lrat(&[a, b.neg()], 32, None), ProveClauseOutcome::Proved);
+}
+
+#[test]
+fn certified_fraig_multi_stage_miter_and_mutated_sat_counterexample() {
+    // Build a 4-stage 16-bit equivalence miter using two algebraically distinct encodings per stage:
+    //   Stage A: carry-free add `((u ^ v) + ((u & v) << 1))` mixed with `rotate_left` + `bvmul`
+    //   Stage B: direct `(u + v)` mixed with equivalent `concat(extract)` + `bvmul`
+    // Multi-stage depth forces >250 CDCL conflicts on the sprint, triggering Certified FRAIG,
+    // which collapses intermediate stage words via pure-RUP binary equivalence clauses!
+    fn build_staged_miter(inject_bug: bool) -> Vec<u8> {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", 16);
+        let y = b.sym_bv("y", 16);
+        let z = b.sym_bv("z", 16);
+        let c1 = b.bv_u64(1, 16);
+        let c_mul = b.bv_u64(0x9E37, 16);
+
+        let mut lhs = x;
+        let mut rhs = x;
+        let inputs = [y, z, x, y];
+        for (stage, &inp) in inputs.iter().enumerate() {
+            // Left encoding: carry-free add + De Morgan OR + multiply
+            let lx = b.binary(OP_BXOR, SORT_BV, 16, lhs, inp);
+            let la = b.binary(OP_BAND, SORT_BV, 16, lhs, inp);
+            let ls = b.binary(OP_BSHL, SORT_BV, 16, la, c1);
+            let lsum = b.binary(OP_BADD, SORT_BV, 16, lx, ls);
+            let lrot = b.unary(OP_ROTATE_LEFT, SORT_BV, 16, lsum, 5);
+            lhs = b.binary(OP_BMUL, SORT_BV, 16, lrot, c_mul);
+
+            // Right encoding: direct add + explicit extract/concat rotate + multiply
+            let mut rsum = b.binary(OP_BADD, SORT_BV, 16, rhs, inp);
+            if inject_bug && stage == 1 {
+                rsum = b.binary(OP_BXOR, SORT_BV, 16, rsum, c1);
+            }
+            let r_lo = b.unary(OP_EXTRACT, SORT_BV, 11, rsum, (10u32 << 16) | 0);
+            let r_hi = b.unary(OP_EXTRACT, SORT_BV, 5, rsum, (15u32 << 16) | 11);
+            let rrot = b.binary(OP_CONCAT, SORT_BV, 16, r_lo, r_hi);
+            rhs = b.binary(OP_BMUL, SORT_BV, 16, rrot, c_mul);
+        }
+        let ne = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        b.finish(&[ne])
+    }
+
+    let unsat_slab = build_staged_miter(false);
+    let res = solve_evbd_certified(
+        &unsat_slab,
+        15_000,
+        false,
+        true,
+        false,
+        1,
+        CutPlanOptions::default(),
+        DEFAULT_CERT_MAX_BYTES,
+    )
+    .unwrap();
+    assert_eq!(res.solve.status, SolveStatus::Unsat);
+    assert!(
+        res.solve.fraig_merges > 0,
+        "expected Certified FRAIG to discover intermediate stage equivalences, got merges={}",
+        res.solve.fraig_merges
+    );
+    match res.cert {
+        CertOutcome::Certified(art) => {
+            assert_eq!(&art.bytes[0..8], CERT_MAGIC);
+            assert!(art.num_steps > 0);
+        }
+        other => panic!("expected Certified, got {other:?}"),
+    }
+
+    let sat_slab = build_staged_miter(true);
+    let sat_res = solve_evbd_certified(
+        &sat_slab,
+        15_000,
+        true,
+        true,
+        false,
+        1,
+        CutPlanOptions::default(),
+        DEFAULT_CERT_MAX_BYTES,
+    )
+    .unwrap();
+    assert_eq!(sat_res.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat_res.cert, CertOutcome::NotApplicable));
+    assert!(sat_res.solve.model.contains_key("x"));
 }

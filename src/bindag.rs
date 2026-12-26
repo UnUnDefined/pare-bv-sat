@@ -105,7 +105,7 @@ pub const MAX_OPCODE: u8 = OP_EXT_ROTATE_RIGHT;
 pub const REQ_FLAG_PRODUCE_MODEL: u32 = 0x01;
 pub const REQ_FLAG_FRAIG: u32 = 0x02;
 pub const REQ_FLAG_EMIT_CUTS: u32 = 0x04;
-pub const REQ_FLAG_EMIT_CERT: u32 = 0x08;
+pub const REQ_FLAG_EMIT_CERT: u32 = 0x10;
 pub const EVBD_FLAG_EMIT_CERT: u32 = REQ_FLAG_EMIT_CERT;
 
 /// Maximum accepted inline/memfd EVBD slab size (512 MiB) to guard against bogus framing headers.
