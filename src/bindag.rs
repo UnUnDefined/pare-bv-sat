@@ -145,10 +145,36 @@ const CRC32_TABLE: [u32; 256] = {
     t
 };
 
+// Row k is the contribution of one byte followed by k zero bytes.
+// Slicing by eight breaks the per-byte dependency on long EVBD slabs.
+const CRC32_SLICES: [[u32; 256]; 8] = {
+    let mut slices = [CRC32_TABLE; 8];
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = slices[k - 1][i];
+            slices[k][i] = CRC32_TABLE[(c & 255) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        k += 1;
+    }
+    slices
+};
+
 /// Fast table-driven IEEE 802.3 CRC-32 over a byte slice.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
+    let (chunks, tail) = data.as_chunks::<8>();
+    for &bytes in chunks {
+        let mut x = u64::from_le_bytes(bytes) ^ u64::from(crc);
+        crc = 0;
+        for table in CRC32_SLICES.iter().rev() {
+            crc ^= table[(x & 255) as usize];
+            x >>= 8;
+        }
+    }
+    for &b in tail {
         crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
@@ -1832,31 +1858,27 @@ fn build_evbd_cut_plan(
 
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0usize;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
-        i += 3;
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, tail) = input.as_chunks::<3>();
+    let encode = |[a, b, c]: [u8; 3]| {
+        [
+            TABLE[(a >> 2) as usize],
+            TABLE[(((a & 3) << 4) | (b >> 4)) as usize],
+            TABLE[(((b & 15) << 2) | (c >> 6)) as usize],
+            TABLE[(c & 63) as usize],
+        ]
+    };
+    for &chunk in chunks {
+        out.extend_from_slice(&encode(chunk));
     }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push('=');
+    if !tail.is_empty() {
+        let mut chunk = [0; 3];
+        chunk[..tail.len()].copy_from_slice(tail);
+        let mut last = encode(chunk);
+        last[tail.len() + 1..].fill(b'=');
+        out.extend_from_slice(&last);
     }
-    out
+    String::from_utf8(out).expect("base64 is ASCII")
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -3226,6 +3248,22 @@ mod tests {
     fn crc32_matches_standard_check_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn sliced_crc_and_base64_cover_every_tail() {
+        let data: Vec<u8> = (0..=255).collect();
+        let mut crc = !0u32;
+        for n in 0..=data.len() {
+            assert_eq!(crc32(&data[..n]), !crc);
+            assert_eq!(decode_base64(&encode_base64(&data[..n])).unwrap(), &data[..n]);
+            if let Some(&b) = data.get(n) {
+                crc = CRC32_TABLE[((crc ^ u32::from(b)) & 255) as usize] ^ (crc >> 8);
+            }
+        }
+        assert_eq!(encode_base64(b"EVBD"), "RVZCRA==");
+        assert_eq!(encode_base64(b"EVBD1"), "RVZCRDE=");
+        assert_eq!(encode_base64(b"EVBD12"), "RVZCRDEy");
     }
 
     #[test]
