@@ -25,15 +25,22 @@ fn lit(val: u64) -> Expr {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("pare-bv-sat {}+evbd", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "pare-bv-sat — Zero-dependency incremental QF_BV + CDCL solver for Pare\n\n\
              Usage:\n  \
-               pare-bv-sat --json [--threads N] [--bitwuzla <python>]   One-shot JSON request on stdin\n  \
-               pare-bv-sat --serve [--threads N] [--bitwuzla <python>]  Persistent NDJSON server on stdin/stdout\n  \
-               pare-bv-sat [--iters N] [--drat] [--bitwuzla <py>]       Run Pare benchmark & consensus suite\n\n\
+               pare-bv-sat --json [--threads N] [--bitwuzla <python>]                    One-shot JSON request on stdin\n  \
+               pare-bv-sat --serve [--threads N] [--bitwuzla <python>]                   Persistent NDJSON server on stdin/stdout\n  \
+               pare-bv-sat --serve-bin [--sock-fd <fd>] [--threads N] [--bitwuzla <py>]  Persistent EVBD v1 binary-DAG & memfd server\n  \
+               pare-bv-sat [--iters N] [--drat] [--bitwuzla <py>]                        Run Pare benchmark & consensus suite\n  \
+               pare-bv-sat --version                                                     Print version\n\n\
              Options:\n  \
-               --threads N        Max threads for COI SIMD lane decomposition (0 = auto up to 8, 1 = sequential)\n\n\
+               --threads N        Max threads for COI SIMD lane decomposition (0 = auto up to 8, 1 = sequential)\n  \
+               --sock-fd <fd>     Inherited AF_UNIX socket fd for zero-copy SCM_RIGHTS memfd requests (--serve-bin)\n\n\
              Environment:\n  \
                PARE_BITWUZLA_PY   Path to Python binary with `bitwuzla` installed (enables dual consensus & BitwuzlaFirst routing)"
         );
@@ -42,6 +49,18 @@ fn main() -> Result<(), String> {
 
     let json_mode = args.iter().any(|a| a == "--json");
     let serve_mode = args.iter().any(|a| a == "--serve");
+    let serve_bin_mode = args.iter().any(|a| a == "--serve-bin");
+    let sock_fd: Option<i32> = match args.iter().position(|a| a == "--sock-fd") {
+        Some(i) => {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--sock-fd requires an integer file descriptor".to_string())?
+                .parse::<i32>()
+                .map_err(|_| "invalid integer passed to --sock-fd".to_string())?;
+            Some(val)
+        }
+        None => None,
+    };
     let verify_drat = args.iter().any(|a| a == "--drat");
     let threads: usize = args
         .iter()
@@ -63,12 +82,14 @@ fn main() -> Result<(), String> {
         .cloned()
         .or_else(|| std::env::var("PARE_BITWUZLA_PY").ok());
 
-    if json_mode || serve_mode {
+    if json_mode || serve_mode || serve_bin_mode {
         let bz = match bitwuzla_py.as_deref() {
             Some(py) => Some(BitwuzlaWorker::spawn_python(py)?),
             None => None,
         };
-        if serve_mode {
+        if serve_bin_mode {
+            return pare_bv_sat::bindag::run_serve_bin(sock_fd, bz.as_ref());
+        } else if serve_mode {
             return pare_bv_sat::json_cli::run_serve(bz.as_ref());
         } else {
             return pare_bv_sat::json_cli::run_oneshot(bz.as_ref());

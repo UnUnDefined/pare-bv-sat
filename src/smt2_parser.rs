@@ -77,7 +77,7 @@ pub struct Smt2SolveResult {
 }
 
 #[derive(Debug, Clone)]
-enum ArrayVal {
+pub(crate) enum ArrayVal {
     /// Uninterpreted base array `id` mapping `BitVec(key_w) -> Bool | BitVec(val_w)`.
     Base {
         id: u32,
@@ -100,7 +100,7 @@ enum ArrayVal {
 }
 
 impl ArrayVal {
-    fn key_width(&self) -> usize {
+    pub(crate) fn key_width(&self) -> usize {
         match self {
             ArrayVal::Base { key_w, .. } => *key_w,
             ArrayVal::Store { prev, .. } => prev.key_width(),
@@ -108,7 +108,7 @@ impl ArrayVal {
         }
     }
 
-    fn val_spec(&self) -> (bool, usize) {
+    pub(crate) fn val_spec(&self) -> (bool, usize) {
         match self {
             ArrayVal::Base {
                 val_is_bool, val_w, ..
@@ -120,14 +120,14 @@ impl ArrayVal {
 }
 
 #[derive(Debug, Clone)]
-enum TermVal {
+pub(crate) enum TermVal {
     Bool(Signal),
     Bv(Bv),
     Array(ArrayVal),
 }
 
 impl TermVal {
-    fn as_bool(&self) -> Result<Signal, String> {
+    pub(crate) fn as_bool(&self) -> Result<Signal, String> {
         match self {
             TermVal::Bool(s) => Ok(*s),
             TermVal::Bv(b) => Err(format!("expected Bool, got BitVec({})", b.width())),
@@ -135,7 +135,7 @@ impl TermVal {
         }
     }
 
-    fn as_bv(&self) -> Result<&Bv, String> {
+    pub(crate) fn as_bv(&self) -> Result<&Bv, String> {
         match self {
             TermVal::Bv(b) => Ok(b),
             TermVal::Bool(_) => Err("expected BitVec, got Bool".to_string()),
@@ -143,7 +143,7 @@ impl TermVal {
         }
     }
 
-    fn as_array(&self) -> Result<&ArrayVal, String> {
+    pub(crate) fn as_array(&self) -> Result<&ArrayVal, String> {
         match self {
             TermVal::Array(a) => Ok(a),
             TermVal::Bool(_) => Err("expected Array, got Bool".to_string()),
@@ -151,7 +151,7 @@ impl TermVal {
         }
     }
 
-    fn is_const(&self) -> bool {
+    pub(crate) fn is_const(&self) -> bool {
         match self {
             TermVal::Bool(s) => s.is_const(),
             TermVal::Bv(bv) => bv.bits.iter().all(|s| s.is_const()),
@@ -161,7 +161,7 @@ impl TermVal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DeclSort {
+pub(crate) enum DeclSort {
     Bool,
     BitVec(usize),
     Array {
@@ -172,15 +172,15 @@ enum DeclSort {
 }
 
 #[derive(Debug, Clone)]
-struct UfSig {
-    id: u32,
-    arg_sorts: Vec<DeclSort>,
-    ret_sort: DeclSort,
+pub(crate) struct UfSig {
+    pub(crate) id: u32,
+    pub(crate) arg_sorts: Vec<DeclSort>,
+    pub(crate) ret_sort: DeclSort,
 }
 
 /// One Ackermannized base-array read or UF call site for lazy CEGAR congruence enforcement.
 #[derive(Debug, Clone)]
-struct AckSite {
+pub(crate) struct AckSite {
     /// Group key: `(is_uf, symbol_id)` so all reads of base array `k` share one group and
     /// all calls to UF `f` share one group.
     group_key: (bool, u32),
@@ -193,7 +193,7 @@ struct AckSite {
 const MAX_ACKERMANN_SITES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
-enum UnsignedCmp {
+pub(crate) enum UnsignedCmp {
     Ult,
     Ule,
     Ugt,
@@ -375,9 +375,9 @@ fn parse_commands<'a>(src: &'a str) -> Result<Vec<Sexp<'a>>, String> {
 // SMT-LIB2 QF_BV Lowerer
 // ---------------------------------------------------------------------------
 
-struct UnsupportedTheory(String);
+pub(crate) struct UnsupportedTheory(pub(crate) String);
 
-enum LowerError {
+pub(crate) enum LowerError {
     Unsupported(UnsupportedTheory),
     Parse(String),
 }
@@ -389,7 +389,7 @@ impl From<String> for LowerError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum OwnedSexp {
+pub(crate) enum OwnedSexp {
     Atom(String),
     Quoted(String),
     List(Vec<OwnedSexp>),
@@ -419,10 +419,10 @@ struct MacroDef {
     body: OwnedSexp,
 }
 
-struct Smt2Ctx {
-    solver: BvSolver,
+pub(crate) struct Smt2Ctx {
+    pub(crate) solver: BvSolver,
     /// Declared free variables (name -> TermVal) preserved for model extraction.
-    declared: Vec<(String, TermVal)>,
+    pub(crate) declared: Vec<(String, TermVal)>,
     /// Global term environment (declared consts + 0-arg define-funs).
     globals: HashMap<String, TermVal>,
     /// Declared non-nullary uninterpreted functions (name -> UfSig).
@@ -431,32 +431,32 @@ struct Smt2Ctx {
     macros: HashMap<String, MacroDef>,
     /// Lexical `let` / macro-parameter scopes.
     scopes: Vec<HashMap<String, TermVal>>,
-    assertions: Vec<Signal>,
+    pub(crate) assertions: Vec<Signal>,
     /// Monotonic IDs for distinct base arrays and UFs (never reused across push/pop).
     next_array_id: u32,
-    next_uf_id: u32,
+    pub(crate) next_uf_id: u32,
     /// Ackermannized base-array read sites and UF call sites for lazy CEGAR congruence.
-    ack_sites: Vec<AckSite>,
+    pub(crate) ack_sites: Vec<AckSite>,
     /// Structural memoization cache for identical base-array reads / UF calls.
     ack_memo: HashMap<((bool, u32), Vec<Vec<Signal>>), TermVal>,
     /// Exact mod-2^w commutative-ring normalizer + carry-chain tracker (width <= 256).
     /// Gated off automatically on huge pure-bitwise/XOR SIMD miters (`>= 100 KB`, 0 `bvmul`).
-    enable_ring: bool,
+    pub(crate) enable_ring: bool,
     ring: RingTable,
     bv_meta: HashMap<Vec<Signal>, BvMeta>,
     /// Incremental 256-pattern word-level cut proving across `define-fun`s and `bvmul` operands
     /// (one-shot `solve_smt2` only).
-    enable_word_cuts: bool,
+    pub(crate) enable_word_cuts: bool,
     sim_nodes: Vec<[u64; 4]>,
     word_sim_buckets: HashMap<(usize, u64, u64), Vec<Bv>>,
-    word_cut_checks: usize,
-    word_cut_merges: usize,
-    word_cut_deadline: Option<Instant>,
+    pub(crate) word_cut_checks: usize,
+    pub(crate) word_cut_merges: usize,
+    pub(crate) word_cut_deadline: Option<Instant>,
     /// Precondition-derived unsigned variable intervals (only used in one-shot `solve_smt2`).
-    var_bounds: HashMap<String, UInterval>,
+    pub(crate) var_bounds: HashMap<String, UInterval>,
     /// Set true while lowering top-level var-vs-const precondition assertions so SAT models
     /// always keep those constraints enforced!
-    bypass_interval_cmp: bool,
+    pub(crate) bypass_interval_cmp: bool,
     /// Memoize `(a, b) -> (q, r)` for `bvudiv`/`bvurem` and `bvsdiv`/`bvsrem`.
     udiv_cache: HashMap<(Vec<Signal>, Vec<Signal>), (Bv, Bv)>,
     sdiv_cache: HashMap<(Vec<Signal>, Vec<Signal>), (Bv, Bv)>,
@@ -470,7 +470,7 @@ struct Smt2Ctx {
 }
 
 impl Smt2Ctx {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             solver: BvSolver::new(64),
             declared: Vec::new(),
@@ -687,7 +687,7 @@ impl Smt2Ctx {
         false
     }
 
-    fn register_word_candidate(&mut self, bv: &Bv) {
+    pub(crate) fn register_word_candidate(&mut self, bv: &Bv) {
         let w = bv.width();
         if !self.enable_word_cuts || w < 16 || w > 128 || bv.bits.iter().all(|s| s.is_const()) {
             return;
@@ -844,7 +844,7 @@ impl Smt2Ctx {
         }
     }
 
-    fn declare_var(&mut self, name: &str, sort: DeclSort) -> Option<TermVal> {
+    pub(crate) fn declare_var(&mut self, name: &str, sort: DeclSort) -> Option<TermVal> {
         let val = match sort {
             DeclSort::Bool => TermVal::Bool(self.solver.circuit.new_input()),
             DeclSort::BitVec(w) => {
@@ -939,7 +939,56 @@ impl Smt2Ctx {
         Some((group_key, sigs))
     }
 
-    fn ackermann_apply(
+    pub(crate) fn declare_var_direct(&mut self, name: &str, sort: DeclSort) -> TermVal {
+        let val = match sort {
+            DeclSort::Bool => TermVal::Bool(self.solver.circuit.new_input()),
+            DeclSort::BitVec(w) => {
+                let mut bits = Vec::with_capacity(w);
+                for _ in 0..w {
+                    bits.push(self.solver.circuit.new_input());
+                }
+                let bv = Bv { bits };
+                if self.enable_ring && w <= 256 {
+                    let iv = self
+                        .var_bounds
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| UInterval::full(w));
+                    let aid = self.ring.atom_for(&bv);
+                    self.record_meta(
+                        &bv,
+                        BvMeta {
+                            interval: Some(iv),
+                            poly: Some(RingPoly::atom(w, aid)),
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+                TermVal::Bv(bv)
+            }
+            DeclSort::Array {
+                key_w,
+                val_is_bool,
+                val_w,
+            } => {
+                let id = self.next_array_id;
+                self.next_array_id += 1;
+                TermVal::Array(ArrayVal::Base {
+                    id,
+                    key_w,
+                    val_is_bool,
+                    val_w,
+                })
+            }
+        };
+        if !matches!(val, TermVal::Array(_)) {
+            self.declared.push((name.to_string(), val.clone()));
+        }
+        val
+    }
+
+    pub(crate) fn ackermann_apply(
         &mut self,
         group_key: (bool, u32),
         args: Vec<TermVal>,
@@ -1004,7 +1053,7 @@ impl Smt2Ctx {
         }
     }
 
-    fn has_congruence_pairs(&self) -> bool {
+    pub(crate) fn has_congruence_pairs(&self) -> bool {
         if self.ack_sites.len() < 2 {
             return false;
         }
@@ -1281,6 +1330,91 @@ impl Smt2Ctx {
         }
     }
 
+    pub(crate) fn apply_extract(&mut self, bv: &Bv, hi: usize, lo: usize) -> Result<TermVal, LowerError> {
+        if hi < lo || hi >= bv.width() {
+            return Err(LowerError::Parse(format!(
+                "invalid extract params [{hi}, {lo}] for width {}",
+                bv.width()
+            )));
+        }
+        let out_bv = bv.extract(hi, lo);
+        if self.enable_ring && bv.width() <= 256 {
+            let mut src_meta = self.get_meta(bv);
+            let src_id = match src_meta.src_id {
+                Some(id) => id,
+                None => {
+                    let id = self.ring.register_source(
+                        bv,
+                        src_meta.poly.clone(),
+                        src_meta.interval,
+                    );
+                    src_meta.src_id = Some(id);
+                    self.record_meta(bv, src_meta.clone());
+                    id
+                }
+            };
+            let out_w = hi - lo + 1;
+            let interval = src_meta
+                .interval
+                .map(|iv| {
+                    let shifted = UInterval::lshr_const(iv, lo);
+                    if hi + 1 == bv.width() || shifted.hi <= U256::mask(out_w) {
+                        shifted
+                    } else {
+                        UInterval::full(out_w)
+                    }
+                })
+                .map(|iv| iv.tighten_known_bits(&out_bv))
+                .or_else(|| Some(UInterval::full(out_w).tighten_known_bits(&out_bv)));
+            let fits_in_out = src_meta
+                .interval
+                .is_some_and(|iv| iv.hi <= U256::mask(out_w));
+            let poly = if lo == 0 {
+                src_meta
+                    .poly
+                    .as_ref()
+                    .and_then(|p| self.ring.trunc_poly(p, out_w, fits_in_out))
+            } else {
+                src_meta
+                    .poly
+                    .as_ref()
+                    .and_then(|p| p.shr_const_exact(lo))
+                    .and_then(|sp| self.ring.trunc_poly(&sp, out_w, hi + 1 == bv.width()))
+            }
+            .or_else(|| Some(RingPoly::atom(out_w, self.ring.atom_for(&out_bv))));
+            self.record_meta(
+                &out_bv,
+                BvMeta {
+                    interval,
+                    poly,
+                    slice_of: Some((src_id, bv.width(), hi, lo)),
+                    src_id: None,
+                },
+            );
+        }
+        Ok(TermVal::Bv(out_bv))
+    }
+
+    pub(crate) fn apply_zero_extend(&mut self, bv: &Bv, pad: usize) -> TermVal {
+        let out_bv = bv.zero_ext(pad);
+        if self.enable_ring && out_bv.width() <= 256 {
+            let src_meta = self.get_meta(bv);
+            let zmeta = self.ring.zext_meta(bv, &src_meta, pad);
+            self.record_meta(&out_bv, zmeta);
+        }
+        TermVal::Bv(out_bv)
+    }
+
+    pub(crate) fn apply_sign_extend(&mut self, bv: &Bv, pad: usize) -> TermVal {
+        let out_bv = bv.sign_ext(pad);
+        if self.enable_ring && out_bv.width() <= 256 {
+            let src_meta = self.get_meta(bv);
+            let smeta = self.ring.sext_meta(bv, &src_meta, pad);
+            self.record_meta(&out_bv, smeta);
+        }
+        TermVal::Bv(out_bv)
+    }
+
     fn lower_indexed_op(
         &mut self,
         op: &str,
@@ -1297,96 +1431,25 @@ impl Smt2Ctx {
         let bv = val.as_bv()?;
         match op {
             "extract" => {
-                if params.len() != 2 || params[0] < params[1] || params[0] >= bv.width() {
+                if params.len() != 2 {
                     return Err(LowerError::Parse(format!(
                         "invalid extract params {params:?} for width {}",
                         bv.width()
                     )));
                 }
-                let hi = params[0];
-                let lo = params[1];
-                let out_bv = bv.extract(hi, lo);
-                if self.enable_ring && bv.width() <= 256 {
-                    let mut src_meta = self.get_meta(bv);
-                    let src_id = match src_meta.src_id {
-                        Some(id) => id,
-                        None => {
-                            let id = self.ring.register_source(
-                                bv,
-                                src_meta.poly.clone(),
-                                src_meta.interval,
-                            );
-                            src_meta.src_id = Some(id);
-                            self.record_meta(bv, src_meta.clone());
-                            id
-                        }
-                    };
-                    let out_w = hi - lo + 1;
-                    let interval = src_meta
-                        .interval
-                        .map(|iv| {
-                            let shifted = UInterval::lshr_const(iv, lo);
-                            if hi + 1 == bv.width() || shifted.hi <= U256::mask(out_w) {
-                                shifted
-                            } else {
-                                UInterval::full(out_w)
-                            }
-                        })
-                        .map(|iv| iv.tighten_known_bits(&out_bv))
-                        .or_else(|| Some(UInterval::full(out_w).tighten_known_bits(&out_bv)));
-                    let fits_in_out = src_meta
-                        .interval
-                        .is_some_and(|iv| iv.hi <= U256::mask(out_w));
-                    let poly = if lo == 0 {
-                        src_meta
-                            .poly
-                            .as_ref()
-                            .and_then(|p| self.ring.trunc_poly(p, out_w, fits_in_out))
-                    } else {
-                        src_meta
-                            .poly
-                            .as_ref()
-                            .and_then(|p| p.shr_const_exact(lo))
-                            .and_then(|sp| self.ring.trunc_poly(&sp, out_w, hi + 1 == bv.width()))
-                    }
-                    .or_else(|| Some(RingPoly::atom(out_w, self.ring.atom_for(&out_bv))));
-                    self.record_meta(
-                        &out_bv,
-                        BvMeta {
-                            interval,
-                            poly,
-                            slice_of: Some((src_id, bv.width(), hi, lo)),
-                            src_id: None,
-                        },
-                    );
-                }
-                Ok(TermVal::Bv(out_bv))
+                self.apply_extract(bv, params[0], params[1])
             }
             "zero_extend" => {
                 if params.len() != 1 {
                     return Err(LowerError::Parse("zero_extend expects 1 param".to_string()));
                 }
-                let pad = params[0];
-                let out_bv = bv.zero_ext(pad);
-                if self.enable_ring && out_bv.width() <= 256 {
-                    let src_meta = self.get_meta(bv);
-                    let zmeta = self.ring.zext_meta(bv, &src_meta, pad);
-                    self.record_meta(&out_bv, zmeta);
-                }
-                Ok(TermVal::Bv(out_bv))
+                Ok(self.apply_zero_extend(bv, params[0]))
             }
             "sign_extend" => {
                 if params.len() != 1 {
                     return Err(LowerError::Parse("sign_extend expects 1 param".to_string()));
                 }
-                let pad = params[0];
-                let out_bv = bv.sign_ext(pad);
-                if self.enable_ring && out_bv.width() <= 256 {
-                    let src_meta = self.get_meta(bv);
-                    let smeta = self.ring.sext_meta(bv, &src_meta, pad);
-                    self.record_meta(&out_bv, smeta);
-                }
-                Ok(TermVal::Bv(out_bv))
+                Ok(self.apply_sign_extend(bv, params[0]))
             }
             "repeat" => {
                 if params.len() != 1 || params[0] == 0 {
@@ -1410,6 +1473,720 @@ impl Smt2Ctx {
                 "unsupported indexed op '{op}'"
             )))),
         }
+    }
+
+    pub(crate) fn apply_bvnot(&mut self, ab: &Bv) -> TermVal {
+        let w = ab.width();
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(ab);
+            if let Some(p) = ma.poly.as_ref().and_then(|p| p.bit_not()) {
+                if let Some(rep) = self.try_ring_canon(&p, None) {
+                    return TermVal::Bv(rep);
+                }
+                let res = ab.bit_not();
+                let iv = UInterval::full(w).tighten_known_bits(&res);
+                self.record_meta(
+                    &res,
+                    BvMeta {
+                        interval: Some(iv),
+                        poly: Some(p),
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+                return TermVal::Bv(res);
+            }
+        }
+        let res = ab.bit_not();
+        if self.enable_ring && w <= 256 {
+            let iv = UInterval::full(w).tighten_known_bits(&res);
+            let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
+            self.record_meta(
+                &res,
+                BvMeta {
+                    interval: Some(iv),
+                    poly,
+                    slice_of: None,
+                    src_id: None,
+                },
+            );
+        }
+        TermVal::Bv(res)
+    }
+
+    pub(crate) fn apply_bvneg(&mut self, ab: &Bv) -> TermVal {
+        let w = ab.width();
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(ab);
+            if let Some(p) = ma.poly.map(|p| p.neg()) {
+                if let Some(rep) = self.try_ring_canon(&p, None) {
+                    return TermVal::Bv(rep);
+                }
+                let res = self.solver.bv_neg(ab);
+                let iv = UInterval::full(w).tighten_known_bits(&res);
+                self.record_meta(
+                    &res,
+                    BvMeta {
+                        interval: Some(iv),
+                        poly: Some(p),
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+                return TermVal::Bv(res);
+            }
+        }
+        let res = self.solver.bv_neg(ab);
+        if self.enable_ring && w <= 256 {
+            let iv = UInterval::full(w).tighten_known_bits(&res);
+            let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
+            self.record_meta(
+                &res,
+                BvMeta {
+                    interval: Some(iv),
+                    poly,
+                    slice_of: None,
+                    src_id: None,
+                },
+            );
+        }
+        TermVal::Bv(res)
+    }
+
+    pub(crate) fn apply_bvadd_step(&mut self, acc: &Bv, rb: &Bv) -> Result<Bv, LowerError> {
+        if acc.width() != rb.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = acc.width();
+        let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(acc);
+            let mb = self.get_meta(rb);
+            let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                (Some(ia), Some(ib)) => UInterval::add(ia, ib, w),
+                _ => (UInterval::full(w), false),
+            };
+            let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                (Some(pa), Some(pb)) => pa.add(pb, no_ovf),
+                _ => None,
+            };
+            if let Some(ref p) = poly {
+                if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                    if no_ovf {
+                        self.record_mul_add_prov(acc, rb, &rep);
+                    }
+                    return Ok(rep);
+                }
+            }
+            pre_meta = Some((iv, no_ovf, poly));
+        }
+        let next = self.solver.bv_add_carry(acc, rb, Signal::FALSE).0;
+        if let Some((iv, no_ovf, poly)) = pre_meta {
+            if no_ovf {
+                self.record_mul_add_prov(acc, rb, &next);
+            }
+            let poly = poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+            self.record_meta(
+                &next,
+                BvMeta {
+                    interval: Some(iv.tighten_known_bits(&next)),
+                    poly,
+                    slice_of: None,
+                    src_id: None,
+                },
+            );
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn apply_bvmul_step(&mut self, acc: &Bv, rb_raw: &Bv) -> Result<Bv, LowerError> {
+        if acc.width() != rb_raw.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let rb = if self.enable_word_cuts {
+            self.try_canonicalize_word(rb_raw.clone(), 16, 128, 4_000)
+        } else {
+            rb_raw.clone()
+        };
+        let w = acc.width();
+
+        // Exact quotient-remainder inverse shortcut (100% unconditional even for d == 0!):
+        // `bvudiv(num, d) * d == num - bvurem(num, d)` and `bvsdiv(num, d) * d == num - bvsrem(num, d)`.
+        let div_hit = self
+            .div_mul_shortcuts
+            .get(&(acc.bits.clone(), rb.bits.clone()))
+            .or_else(|| self.div_mul_shortcuts.get(&(rb.bits.clone(), acc.bits.clone())))
+            .cloned();
+        if let Some((num_bv, rem_bv)) = div_hit {
+            let next = self.solver.bv_sub_borrow(&num_bv, &rem_bv).0;
+            if self.enable_ring && w <= 256 {
+                let mn = self.get_meta(&num_bv);
+                let mr = self.get_meta(&rem_bv);
+                let poly = match (mn.poly.as_ref(), mr.poly.as_ref()) {
+                    (Some(pn), Some(pr)) => pn.sub(pr, false),
+                    _ => None,
+                };
+                let iv = mn
+                    .interval
+                    .map(|in_iv| UInterval { lo: U256::ZERO, hi: in_iv.hi })
+                    .unwrap_or_else(|| UInterval::full(w))
+                    .tighten_known_bits(&next);
+                if let Some(ref p) = poly {
+                    if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                        return Ok(rep);
+                    }
+                }
+                let poly = poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+                self.record_meta(
+                    &next,
+                    BvMeta {
+                        interval: Some(iv),
+                        poly,
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+            }
+            return Ok(next);
+        }
+
+        // Compute RingPoly BEFORE Wallace bit-blasting so algebraically equivalent
+        // products unify in O(1) without constructing a 64×64 multiplier!
+        let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(acc);
+            let mb = self.get_meta(&rb);
+            let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                (Some(ia), Some(ib)) => UInterval::mul(ia, ib, w),
+                _ => (UInterval::full(w), false),
+            };
+            let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                (Some(pa), Some(pb)) => self.ring.mul_poly(pa, pb, no_ovf),
+                _ => None,
+            };
+            if let Some(ref p) = poly {
+                if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                    if no_ovf {
+                        self.mul_provenance
+                            .insert(rep.bits.clone(), (acc.clone(), rb.clone(), true));
+                    }
+                    return Ok(rep);
+                }
+            }
+            pre_meta = Some((iv, no_ovf, poly));
+        }
+
+        let next = self.solver.bv_mul(acc, &rb);
+        if let Some((iv, no_ovf, poly)) = pre_meta {
+            if no_ovf {
+                self.mul_provenance
+                    .insert(next.bits.clone(), (acc.clone(), rb.clone(), true));
+            }
+            let poly = poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+            self.record_meta(
+                &next,
+                BvMeta {
+                    interval: Some(iv.tighten_known_bits(&next)),
+                    poly,
+                    slice_of: None,
+                    src_id: None,
+                },
+            );
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn apply_bvmul_first(&mut self, first: &Bv) -> Bv {
+        if self.enable_word_cuts {
+            self.try_canonicalize_word(first.clone(), 16, 128, 4_000)
+        } else {
+            first.clone()
+        }
+    }
+
+    pub(crate) fn apply_bvsub_step(&mut self, acc: &Bv, rb: &Bv) -> Result<Bv, LowerError> {
+        self.apply_bv_meta_step(
+            acc,
+            rb,
+            |s, a, b| s.bv_sub_borrow(a, b).0,
+            |ma, mb, w| {
+                let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::sub(ia, ib, w),
+                    _ => (UInterval::full(w), false),
+                };
+                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                    (Some(pa), Some(pb)) => pa.sub(pb, no_ovf),
+                    _ => None,
+                };
+                BvMeta {
+                    interval: Some(iv),
+                    poly,
+                    slice_of: None,
+                    src_id: None,
+                }
+            },
+        )
+    }
+
+    pub(crate) fn apply_bvand_step(&mut self, acc: &Bv, rb: &Bv) -> Result<Bv, LowerError> {
+        self.apply_bv_meta_step(
+            acc,
+            rb,
+            |s, a, b| s.bv_and(a, b),
+            |ma, mb, w| {
+                let iv = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::bitand(ia, ib),
+                    _ => UInterval::full(w),
+                };
+                BvMeta {
+                    interval: Some(iv),
+                    poly: None,
+                    slice_of: None,
+                    src_id: None,
+                }
+            },
+        )
+    }
+
+    pub(crate) fn apply_bvor_step(&mut self, acc: &Bv, rb: &Bv) -> Result<Bv, LowerError> {
+        self.apply_bv_meta_step(
+            acc,
+            rb,
+            |s, a, b| s.bv_or(a, b),
+            |ma, mb, w| {
+                let iv = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::bitor(ia, ib, w),
+                    _ => UInterval::full(w),
+                };
+                BvMeta {
+                    interval: Some(iv),
+                    poly: None,
+                    slice_of: None,
+                    src_id: None,
+                }
+            },
+        )
+    }
+
+    fn apply_bv_meta_step(
+        &mut self,
+        acc: &Bv,
+        rb: &Bv,
+        f: fn(&mut BvSolver, &Bv, &Bv) -> Bv,
+        m_fn: fn(&BvMeta, &BvMeta, usize) -> BvMeta,
+    ) -> Result<Bv, LowerError> {
+        if acc.width() != rb.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = acc.width();
+        let mut pre_m: Option<BvMeta> = None;
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(acc);
+            let mb = self.get_meta(rb);
+            let m = m_fn(&ma, &mb, w);
+            if let Some(ref p) = m.poly {
+                if let Some(rep) = self.try_ring_canon(p, m.interval) {
+                    return Ok(rep);
+                }
+            }
+            pre_m = Some(m);
+        }
+        let next = f(&mut self.solver, acc, rb);
+        if let Some(mut m) = pre_m {
+            if next.bits == acc.bits {
+                // Identity op (e.g. redundant `bvand` mask / `+ 0`) preserves exact RingPoly!
+            } else if next.bits == rb.bits {
+                let mb = self.get_meta(rb);
+                self.record_meta(&next, mb);
+            } else {
+                m.interval = m
+                    .interval
+                    .map(|iv| iv.tighten_known_bits(&next))
+                    .or_else(|| Some(UInterval::full(w).tighten_known_bits(&next)));
+                if m.poly.is_none() {
+                    let aid = self.ring.atom_for(&next);
+                    m.poly = Some(RingPoly::atom(w, aid));
+                }
+                self.record_meta(&next, m);
+            }
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn apply_bvshl(&mut self, ab: &Bv, bb: &Bv) -> Result<TermVal, LowerError> {
+        if ab.width() != bb.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = ab.width();
+        if self.enable_ring && w <= 256 {
+            if let Some(sh) = bb.as_const() {
+                let sh_usize = sh.min(w as u64) as usize;
+                let ma = self.get_meta(ab);
+                let (iv, no_ovf) = match ma.interval {
+                    Some(ia) => UInterval::shl_const(ia, sh_usize, w),
+                    None => (UInterval::full(w), false),
+                };
+                let poly = ma.poly.map(|p| p.shl_const(sh_usize, no_ovf));
+                if let Some(ref p) = poly {
+                    if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                        return Ok(TermVal::Bv(rep));
+                    }
+                }
+                let res = self.solver.bv_shl_smt2(ab, bb);
+                self.record_meta(
+                    &res,
+                    BvMeta {
+                        interval: Some(iv.tighten_known_bits(&res)),
+                        poly,
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+                return Ok(TermVal::Bv(res));
+            }
+        }
+        Ok(TermVal::Bv(self.solver.bv_shl_smt2(ab, bb)))
+    }
+
+    pub(crate) fn apply_bvlshr(&mut self, ab: &Bv, bb: &Bv) -> Result<TermVal, LowerError> {
+        if ab.width() != bb.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let res = self.solver.bv_lshr_smt2(ab, bb);
+        if self.enable_ring && res.width() <= 256 {
+            if let Some(sh) = bb.as_const() {
+                let sh_usize = sh.min(res.width() as u64) as usize;
+                let ma = self.get_meta(ab);
+                let iv = ma
+                    .interval
+                    .map(|ia| UInterval::lshr_const(ia, sh_usize))
+                    .unwrap_or_else(|| UInterval::full(res.width()))
+                    .tighten_known_bits(&res);
+                let poly = ma
+                    .poly
+                    .as_ref()
+                    .and_then(|p| p.shr_const_exact(sh_usize))
+                    .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
+                self.record_meta(
+                    &res,
+                    BvMeta {
+                        interval: Some(iv),
+                        poly,
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+            }
+        }
+        Ok(TermVal::Bv(res))
+    }
+
+    pub(crate) fn apply_bvashr(&mut self, ab: &Bv, bb: &Bv) -> Result<TermVal, LowerError> {
+        if ab.width() != bb.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = ab.width();
+        let res = self.solver.bv_ashr_smt2(ab, bb);
+        if self.enable_ring && w <= 256 {
+            if let Some(sh) = bb.as_const() {
+                let sh_usize = sh.min(w as u64) as usize;
+                let ma = self.get_meta(ab);
+                let known_nonneg = ab.bits[w - 1] == Signal::FALSE
+                    || (w > 1 && ma.interval.is_some_and(|ia| ia.hi <= U256::mask(w - 1)));
+                if known_nonneg {
+                    let iv = ma
+                        .interval
+                        .map(|ia| UInterval::lshr_const(ia, sh_usize))
+                        .unwrap_or_else(|| UInterval::full(w))
+                        .tighten_known_bits(&res);
+                    let poly = ma
+                        .poly
+                        .as_ref()
+                        .and_then(|p| p.shr_const_exact(sh_usize))
+                        .or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&res))));
+                    self.record_meta(
+                        &res,
+                        BvMeta {
+                            interval: Some(iv),
+                            poly,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                } else if sh_usize > 0 && sh_usize < w {
+                    let lo_part = Bv {
+                        bits: res.bits[..(w - sh_usize)].to_vec(),
+                    };
+                    let lo_meta = self.get_meta(&lo_part);
+                    let smeta = self.ring.sext_meta(&lo_part, &lo_meta, sh_usize);
+                    self.record_meta(&res, smeta);
+                }
+            }
+        }
+        Ok(TermVal::Bv(res))
+    }
+
+    pub(crate) fn apply_concat_step(&mut self, acc: &Bv, rb: &Bv) -> Bv {
+        let next = Bv::concat(acc, rb);
+        if self.enable_ring && next.width() <= 256 {
+            let ma = self.get_meta(acc);
+            let mb = self.get_meta(rb);
+            let cm = self.ring.concat_meta(acc, &ma, rb, &mb, &next);
+            self.record_meta(&next, cm);
+        }
+        next
+    }
+
+    pub(crate) fn apply_udiv_or_urem(
+        &mut self,
+        a: &Bv,
+        b: &Bv,
+        want_quot: bool,
+    ) -> Result<TermVal, LowerError> {
+        if a.width() != b.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = a.width();
+
+        // Exact self-division shortcut: `a / a == ite(a == 0, all_ones, 1)`, `a % a == 0`.
+        if a.bits == b.bits {
+            if !want_quot {
+                return Ok(TermVal::Bv(Bv::zero(w)));
+            }
+            let zero = Bv::zero(w);
+            let is_z = self.solver.bv_eq(b, &zero);
+            let all_ones = Bv::all_ones(w);
+            let mut one_bits = vec![Signal::FALSE; w];
+            one_bits[0] = Signal::TRUE;
+            let one = Bv { bits: one_bits };
+            return Ok(TermVal::Bv(self.solver.bv_ite(is_z, &all_ones, &one)));
+        }
+
+        // Exact unsigned interval & Euclidean quotient-remainder shortcuts (100% sound!).
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(a);
+            let mb = self.get_meta(b);
+            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                if UInterval::provably_ult(ia, ib) == Some(true) {
+                    // `0 <= a < b` implies `b > 0`, `a / b == 0`, `a % b == a`!
+                    return Ok(TermVal::Bv(if want_quot {
+                        Bv::zero(w)
+                    } else {
+                        a.clone()
+                    }));
+                }
+                if !ib.lo.is_zero() {
+                    // `b >= 1` is guaranteed!
+                    if let Some((q0, d0, true)) = self.mul_provenance.get(&a.bits).cloned() {
+                        if d0.bits == b.bits {
+                            return Ok(TermVal::Bv(if want_quot { q0 } else { Bv::zero(w) }));
+                        }
+                        if q0.bits == b.bits {
+                            return Ok(TermVal::Bv(if want_quot { d0 } else { Bv::zero(w) }));
+                        }
+                    }
+                    if let Some((q0, d0, r0, true)) = self.mul_add_provenance.get(&a.bits).cloned()
+                    {
+                        let mr = self.get_meta(&r0);
+                        if let Some(ir) = mr.interval {
+                            if UInterval::provably_ult(ir, ib) == Some(true) {
+                                if d0.bits == b.bits {
+                                    return Ok(TermVal::Bv(if want_quot { q0 } else { r0 }));
+                                }
+                                if q0.bits == b.bits {
+                                    return Ok(TermVal::Bv(if want_quot { d0 } else { r0 }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let key = (a.bits.clone(), b.bits.clone());
+        let (q, r) = if let Some(cached) = self.udiv_cache.get(&key) {
+            cached.clone()
+        } else {
+            let (q, r) = self.solver.bv_udiv_urem(a, b);
+            self.udiv_cache.insert(key, (q.clone(), r.clone()));
+            self.div_mul_shortcuts
+                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
+            if self.enable_ring && w <= 256 {
+                let ma = self.get_meta(a);
+                let mb = self.get_meta(b);
+                if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                    let iq = UInterval::udiv(ia, ib, w).tighten_known_bits(&q);
+                    let ir = UInterval::urem(ia, ib, w).tighten_known_bits(&r);
+                    let pq = Some(RingPoly::atom(w, self.ring.atom_for(&q)));
+                    let pr = Some(RingPoly::atom(w, self.ring.atom_for(&r)));
+                    self.record_meta(
+                        &q,
+                        BvMeta {
+                            interval: Some(iq),
+                            poly: pq,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                    self.record_meta(
+                        &r,
+                        BvMeta {
+                            interval: Some(ir),
+                            poly: pr,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+            }
+            (q, r)
+        };
+        Ok(TermVal::Bv(if want_quot { q } else { r }))
+    }
+
+    pub(crate) fn apply_sdiv_or_srem(
+        &mut self,
+        a: &Bv,
+        b: &Bv,
+        want_quot: bool,
+    ) -> Result<TermVal, LowerError> {
+        if a.width() != b.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let key = (a.bits.clone(), b.bits.clone());
+        let (q, r) = if let Some(cached) = self.sdiv_cache.get(&key) {
+            cached.clone()
+        } else {
+            let (q, r) = self.solver.bv_sdiv_srem(a, b);
+            self.sdiv_cache.insert(key, (q.clone(), r.clone()));
+            self.div_mul_shortcuts
+                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
+            (q, r)
+        };
+        Ok(TermVal::Bv(if want_quot { q } else { r }))
+    }
+
+    pub(crate) fn apply_cmp_unsigned(
+        &mut self,
+        ab: &Bv,
+        bb: &Bv,
+        kind: UnsignedCmp,
+    ) -> Result<TermVal, LowerError> {
+        if ab.width() != bb.width() {
+            return Err(LowerError::Parse("BV comparison width mismatch".to_string()));
+        }
+        if self.enable_ring && !self.bypass_interval_cmp && ab.width() <= 256 {
+            let ma = self.get_meta(ab);
+            let mb = self.get_meta(bb);
+            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                let decided = match kind {
+                    UnsignedCmp::Ult => UInterval::provably_ult(ia, ib),
+                    UnsignedCmp::Ule => UInterval::provably_ule(ia, ib),
+                    UnsignedCmp::Ugt => UInterval::provably_ult(ib, ia),
+                    UnsignedCmp::Uge => UInterval::provably_ule(ib, ia),
+                };
+                if let Some(val) = decided {
+                    return Ok(TermVal::Bool(Signal::from_bool(val)));
+                }
+            }
+            // Exact overflow-free polynomial dominance (discharges `bvult(base + len, base)` in O(1)!):
+            if let (Some(pa), Some(pb)) = (ma.poly.as_ref(), mb.poly.as_ref()) {
+                let decided = match kind {
+                    UnsignedCmp::Ult => {
+                        if pa.provably_uge(pb) {
+                            Some(false)
+                        } else if pb.provably_ugt(pa) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Ule => {
+                        if pb.provably_uge(pa) {
+                            Some(true)
+                        } else if pa.provably_ugt(pb) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Ugt => {
+                        if pb.provably_uge(pa) {
+                            Some(false)
+                        } else if pa.provably_ugt(pb) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    UnsignedCmp::Uge => {
+                        if pa.provably_uge(pb) {
+                            Some(true)
+                        } else if pb.provably_ugt(pa) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(val) = decided {
+                    return Ok(TermVal::Bool(Signal::from_bool(val)));
+                }
+            }
+        }
+        let sig = match kind {
+            UnsignedCmp::Ult => self.solver.bv_ult(ab, bb),
+            UnsignedCmp::Ule => self.solver.bv_ule(ab, bb),
+            UnsignedCmp::Ugt => self.solver.bv_ugt(ab, bb),
+            UnsignedCmp::Uge => self.solver.bv_uge(ab, bb),
+        };
+        Ok(TermVal::Bool(sig))
+    }
+
+    pub(crate) fn apply_store(
+        &mut self,
+        arr: ArrayVal,
+        idx: Bv,
+        val: TermVal,
+    ) -> Result<TermVal, LowerError> {
+        if idx.width() != arr.key_width() {
+            return Err(LowerError::Parse(format!(
+                "store index width mismatch: expected {}, got {}",
+                arr.key_width(),
+                idx.width()
+            )));
+        }
+        let (val_is_bool, val_w) = arr.val_spec();
+        match (&val, val_is_bool) {
+            (TermVal::Bool(_), true) => {}
+            (TermVal::Bv(bv), false) if bv.width() == val_w => {}
+            _ => {
+                return Err(LowerError::Parse(
+                    "store value sort/width mismatch".to_string(),
+                ));
+            }
+        }
+        Ok(TermVal::Array(ArrayVal::Store {
+            prev: Box::new(arr),
+            idx,
+            val: Box::new(val),
+        }))
+    }
+
+    pub(crate) fn apply_select(
+        &mut self,
+        arr: &ArrayVal,
+        idx: &Bv,
+    ) -> Result<TermVal, LowerError> {
+        if idx.width() != arr.key_width() {
+            return Err(LowerError::Parse(format!(
+                "select index width mismatch: expected {}, got {}",
+                arr.key_width(),
+                idx.width()
+            )));
+        }
+        let mut steps = 0usize;
+        self.eval_select(arr, idx, &mut steps)
     }
 
     fn lower_op(&mut self, op: &str, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
@@ -1508,225 +2285,77 @@ impl Smt2Ctx {
                     return Err(LowerError::Parse("bvnot expects 1 arg".to_string()));
                 }
                 let a = self.lower_term(&args[0])?;
-                let ab = a.as_bv()?;
-                let w = ab.width();
-                if self.enable_ring && w <= 256 {
-                    let ma = self.get_meta(ab);
-                    if let Some(p) = ma.poly.as_ref().and_then(|p| p.bit_not()) {
-                        if let Some(rep) = self.try_ring_canon(&p, None) {
-                            return Ok(TermVal::Bv(rep));
-                        }
-                        let res = ab.bit_not();
-                        let iv = UInterval::full(w).tighten_known_bits(&res);
-                        self.record_meta(
-                            &res,
-                            BvMeta {
-                                interval: Some(iv),
-                                poly: Some(p),
-                                slice_of: None,
-                                src_id: None,
-                            },
-                        );
-                        return Ok(TermVal::Bv(res));
-                    }
-                }
-                let res = ab.bit_not();
-                if self.enable_ring && w <= 256 {
-                    let iv = UInterval::full(w).tighten_known_bits(&res);
-                    let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
-                    self.record_meta(
-                        &res,
-                        BvMeta {
-                            interval: Some(iv),
-                            poly,
-                            slice_of: None,
-                            src_id: None,
-                        },
-                    );
-                }
-                Ok(TermVal::Bv(res))
+                Ok(self.apply_bvnot(a.as_bv()?))
             }
             "bvneg" => {
                 if args.len() != 1 {
                     return Err(LowerError::Parse("bvneg expects 1 arg".to_string()));
                 }
                 let a = self.lower_term(&args[0])?;
-                let ab = a.as_bv()?;
-                let w = ab.width();
-                if self.enable_ring && w <= 256 {
-                    let ma = self.get_meta(ab);
-                    if let Some(p) = ma.poly.map(|p| p.neg()) {
-                        if let Some(rep) = self.try_ring_canon(&p, None) {
-                            return Ok(TermVal::Bv(rep));
-                        }
-                        let res = self.solver.bv_neg(ab);
-                        let iv = UInterval::full(w).tighten_known_bits(&res);
-                        self.record_meta(
-                            &res,
-                            BvMeta {
-                                interval: Some(iv),
-                                poly: Some(p),
-                                slice_of: None,
-                                src_id: None,
-                            },
-                        );
-                        return Ok(TermVal::Bv(res));
-                    }
+                Ok(self.apply_bvneg(a.as_bv()?))
+            }
+            "bvredor" => {
+                if args.len() != 1 {
+                    return Err(LowerError::Parse("bvredor expects 1 arg".to_string()));
                 }
-                let res = self.solver.bv_neg(ab);
-                if self.enable_ring && w <= 256 {
-                    let iv = UInterval::full(w).tighten_known_bits(&res);
-                    let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
-                    self.record_meta(
-                        &res,
-                        BvMeta {
-                            interval: Some(iv),
-                            poly,
-                            slice_of: None,
-                            src_id: None,
-                        },
-                    );
+                let a = self.lower_term(&args[0])?;
+                Ok(TermVal::Bv(self.solver.bv_redor(a.as_bv()?)))
+            }
+            "bvredand" => {
+                if args.len() != 1 {
+                    return Err(LowerError::Parse("bvredand expects 1 arg".to_string()));
                 }
-                Ok(TermVal::Bv(res))
+                let a = self.lower_term(&args[0])?;
+                Ok(TermVal::Bv(self.solver.bv_redand(a.as_bv()?)))
             }
 
             // --- Associative / Binary BV operators with Ring + Interval tracking ---
             "bvadd" => self.lower_bvadd(args),
-            "bvsub" => self.fold_bv_meta(args, |s, a, b| s.bv_sub_borrow(a, b).0, |ma, mb, w| {
-                let (iv, no_ovf) = match (ma.interval, mb.interval) {
-                    (Some(ia), Some(ib)) => UInterval::sub(ia, ib, w),
-                    _ => (UInterval::full(w), false),
-                };
-                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
-                    (Some(pa), Some(pb)) => pa.sub(pb, no_ovf),
-                    _ => None,
-                };
-                BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None }
-            }),
+            "bvsub" => {
+                if args.len() < 2 {
+                    return Err(LowerError::Parse("BV op expects >= 2 args".to_string()));
+                }
+                let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
+                for a in &args[1..] {
+                    let rhs = self.lower_term(a)?;
+                    acc = self.apply_bvsub_step(&acc, rhs.as_bv()?)?;
+                }
+                Ok(TermVal::Bv(acc))
+            }
             "bvmul" => {
                 if args.len() < 2 {
                     return Err(LowerError::Parse("bvmul expects >= 2 args".to_string()));
                 }
-                let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
-                if self.enable_word_cuts {
-                    acc = self.try_canonicalize_word(acc, 16, 128, 4_000);
-                }
+                let first = self.lower_term(&args[0])?.as_bv()?.clone();
+                let mut acc = self.apply_bvmul_first(&first);
                 for a in &args[1..] {
-                    let mut rb = self.lower_term(a)?.as_bv()?.clone();
-                    if acc.width() != rb.width() {
-                        return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-                    }
-                    if self.enable_word_cuts {
-                        rb = self.try_canonicalize_word(rb, 16, 128, 4_000);
-                    }
-                    let w = acc.width();
-
-                    // Exact quotient-remainder inverse shortcut (100% unconditional even for d == 0!):
-                    // `bvudiv(num, d) * d == num - bvurem(num, d)` and `bvsdiv(num, d) * d == num - bvsrem(num, d)`.
-                    let div_hit = self
-                        .div_mul_shortcuts
-                        .get(&(acc.bits.clone(), rb.bits.clone()))
-                        .or_else(|| self.div_mul_shortcuts.get(&(rb.bits.clone(), acc.bits.clone())))
-                        .cloned();
-                    if let Some((num_bv, rem_bv)) = div_hit {
-                        let next = self.solver.bv_sub_borrow(&num_bv, &rem_bv).0;
-                        if self.enable_ring && w <= 256 {
-                            let mn = self.get_meta(&num_bv);
-                            let mr = self.get_meta(&rem_bv);
-                            let poly = match (mn.poly.as_ref(), mr.poly.as_ref()) {
-                                (Some(pn), Some(pr)) => pn.sub(pr, false),
-                                _ => None,
-                            };
-                            let iv = mn
-                                .interval
-                                .map(|in_iv| UInterval { lo: U256::ZERO, hi: in_iv.hi })
-                                .unwrap_or_else(|| UInterval::full(w))
-                                .tighten_known_bits(&next);
-                            if let Some(ref p) = poly {
-                                if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
-                                    acc = rep;
-                                    continue;
-                                }
-                            }
-                            let poly = poly
-                                .or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
-                            self.record_meta(
-                                &next,
-                                BvMeta {
-                                    interval: Some(iv),
-                                    poly,
-                                    slice_of: None,
-                                    src_id: None,
-                                },
-                            );
-                        }
-                        acc = next;
-                        continue;
-                    }
-
-                    // Compute RingPoly BEFORE Wallace bit-blasting so algebraically equivalent
-                    // products unify in O(1) without constructing a 64×64 multiplier!
-                    let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
-                    if self.enable_ring && w <= 256 {
-                        let ma = self.get_meta(&acc);
-                        let mb = self.get_meta(&rb);
-                        let (iv, no_ovf) = match (ma.interval, mb.interval) {
-                            (Some(ia), Some(ib)) => UInterval::mul(ia, ib, w),
-                            _ => (UInterval::full(w), false),
-                        };
-                        let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
-                            (Some(pa), Some(pb)) => self.ring.mul_poly(pa, pb, no_ovf),
-                            _ => None,
-                        };
-                        if let Some(ref p) = poly {
-                            if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
-                                if no_ovf {
-                                    self.mul_provenance
-                                        .insert(rep.bits.clone(), (acc.clone(), rb.clone(), true));
-                                }
-                                acc = rep;
-                                continue;
-                            }
-                        }
-                        pre_meta = Some((iv, no_ovf, poly));
-                    }
-
-                    let next = self.solver.bv_mul(&acc, &rb);
-                    if let Some((iv, no_ovf, poly)) = pre_meta {
-                        if no_ovf {
-                            self.mul_provenance
-                                .insert(next.bits.clone(), (acc.clone(), rb.clone(), true));
-                        }
-                        let poly =
-                            poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
-                        self.record_meta(
-                            &next,
-                            BvMeta {
-                                interval: Some(iv.tighten_known_bits(&next)),
-                                poly,
-                                slice_of: None,
-                                src_id: None,
-                            },
-                        );
-                    }
-                    acc = next;
+                    let rhs = self.lower_term(a)?;
+                    acc = self.apply_bvmul_step(&acc, rhs.as_bv()?)?;
                 }
                 Ok(TermVal::Bv(acc))
             }
-            "bvand" => self.fold_bv_meta(args, |s, a, b| s.bv_and(a, b), |ma, mb, w| {
-                let iv = match (ma.interval, mb.interval) {
-                    (Some(ia), Some(ib)) => UInterval::bitand(ia, ib),
-                    _ => UInterval::full(w),
-                };
-                BvMeta { interval: Some(iv), poly: None, slice_of: None, src_id: None }
-            }),
-            "bvor" => self.fold_bv_meta(args, |s, a, b| s.bv_or(a, b), |ma, mb, w| {
-                let iv = match (ma.interval, mb.interval) {
-                    (Some(ia), Some(ib)) => UInterval::bitor(ia, ib, w),
-                    _ => UInterval::full(w),
-                };
-                BvMeta { interval: Some(iv), poly: None, slice_of: None, src_id: None }
-            }),
+            "bvand" => {
+                if args.len() < 2 {
+                    return Err(LowerError::Parse("BV op expects >= 2 args".to_string()));
+                }
+                let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
+                for a in &args[1..] {
+                    let rhs = self.lower_term(a)?;
+                    acc = self.apply_bvand_step(&acc, rhs.as_bv()?)?;
+                }
+                Ok(TermVal::Bv(acc))
+            }
+            "bvor" => {
+                if args.len() < 2 {
+                    return Err(LowerError::Parse("BV op expects >= 2 args".to_string()));
+                }
+                let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
+                for a in &args[1..] {
+                    let rhs = self.lower_term(a)?;
+                    acc = self.apply_bvor_step(&acc, rhs.as_bv()?)?;
+                }
+                Ok(TermVal::Bv(acc))
+            }
             "bvxor" => self.fold_bv(args, |s, a, b| s.bv_xor(a, b)),
             "bvnand" => self.bin_bv(args, |s, a, b| s.bv_and(a, b).bit_not()),
             "bvnor" => self.bin_bv(args, |s, a, b| s.bv_or(a, b).bit_not()),
@@ -1743,40 +2372,7 @@ impl Smt2Ctx {
                 }
                 let a = self.lower_term(&args[0])?;
                 let b = self.lower_term(&args[1])?;
-                let ab = a.as_bv()?;
-                let bb = b.as_bv()?;
-                if ab.width() != bb.width() {
-                    return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-                }
-                let w = ab.width();
-                if self.enable_ring && w <= 256 {
-                    if let Some(sh) = bb.as_const() {
-                        let sh_usize = sh.min(w as u64) as usize;
-                        let ma = self.get_meta(ab);
-                        let (iv, no_ovf) = match ma.interval {
-                            Some(ia) => UInterval::shl_const(ia, sh_usize, w),
-                            None => (UInterval::full(w), false),
-                        };
-                        let poly = ma.poly.map(|p| p.shl_const(sh_usize, no_ovf));
-                        if let Some(ref p) = poly {
-                            if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
-                                return Ok(TermVal::Bv(rep));
-                            }
-                        }
-                        let res = self.solver.bv_shl_smt2(ab, bb);
-                        self.record_meta(
-                            &res,
-                            BvMeta {
-                                interval: Some(iv.tighten_known_bits(&res)),
-                                poly,
-                                slice_of: None,
-                                src_id: None,
-                            },
-                        );
-                        return Ok(TermVal::Bv(res));
-                    }
-                }
-                Ok(TermVal::Bv(self.solver.bv_shl_smt2(ab, bb)))
+                self.apply_bvshl(a.as_bv()?, b.as_bv()?)
             }
             "bvlshr" => {
                 if args.len() != 2 {
@@ -1784,38 +2380,7 @@ impl Smt2Ctx {
                 }
                 let a = self.lower_term(&args[0])?;
                 let b = self.lower_term(&args[1])?;
-                let ab = a.as_bv()?;
-                let bb = b.as_bv()?;
-                if ab.width() != bb.width() {
-                    return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-                }
-                let res = self.solver.bv_lshr_smt2(ab, bb);
-                if self.enable_ring && res.width() <= 256 {
-                    if let Some(sh) = bb.as_const() {
-                        let sh_usize = sh.min(res.width() as u64) as usize;
-                        let ma = self.get_meta(ab);
-                        let iv = ma
-                            .interval
-                            .map(|ia| UInterval::lshr_const(ia, sh_usize))
-                            .unwrap_or_else(|| UInterval::full(res.width()))
-                            .tighten_known_bits(&res);
-                        let poly = ma
-                            .poly
-                            .as_ref()
-                            .and_then(|p| p.shr_const_exact(sh_usize))
-                            .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
-                        self.record_meta(
-                            &res,
-                            BvMeta {
-                                interval: Some(iv),
-                                poly,
-                                slice_of: None,
-                                src_id: None,
-                            },
-                        );
-                    }
-                }
-                Ok(TermVal::Bv(res))
+                self.apply_bvlshr(a.as_bv()?, b.as_bv()?)
             }
             "bvashr" => {
                 if args.len() != 2 {
@@ -1823,53 +2388,10 @@ impl Smt2Ctx {
                 }
                 let a = self.lower_term(&args[0])?;
                 let b = self.lower_term(&args[1])?;
-                let ab = a.as_bv()?;
-                let bb = b.as_bv()?;
-                if ab.width() != bb.width() {
-                    return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-                }
-                let w = ab.width();
-                let res = self.solver.bv_ashr_smt2(ab, bb);
-                if self.enable_ring && w <= 256 {
-                    if let Some(sh) = bb.as_const() {
-                        let sh_usize = sh.min(w as u64) as usize;
-                        let ma = self.get_meta(ab);
-                        let known_nonneg = ab.bits[w - 1] == Signal::FALSE
-                            || (w > 1 && ma.interval.is_some_and(|ia| ia.hi <= U256::mask(w - 1)));
-                        if known_nonneg {
-                            let iv = ma
-                                .interval
-                                .map(|ia| UInterval::lshr_const(ia, sh_usize))
-                                .unwrap_or_else(|| UInterval::full(w))
-                                .tighten_known_bits(&res);
-                            let poly = ma
-                                .poly
-                                .as_ref()
-                                .and_then(|p| p.shr_const_exact(sh_usize))
-                                .or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&res))));
-                            self.record_meta(
-                                &res,
-                                BvMeta {
-                                    interval: Some(iv),
-                                    poly,
-                                    slice_of: None,
-                                    src_id: None,
-                                },
-                            );
-                        } else if sh_usize > 0 && sh_usize < w {
-                            // `bvashr(x, c)` is exact `sign_extend(c, res[w-1-c:0])`!
-                            // Collapses x86 `(x << c) >>a c` directly with `sign_extend(c, extract(...))`!
-                            let lo_part = Bv {
-                                bits: res.bits[..(w - sh_usize)].to_vec(),
-                            };
-                            let lo_meta = self.get_meta(&lo_part);
-                            let smeta = self.ring.sext_meta(&lo_part, &lo_meta, sh_usize);
-                            self.record_meta(&res, smeta);
-                        }
-                    }
-                }
-                Ok(TermVal::Bv(res))
+                self.apply_bvashr(a.as_bv()?, b.as_bv()?)
             }
+            "ext_rotate_left" => self.bin_bv(args, |s, a, b| s.bv_ext_rotate_left(a, b)),
+            "ext_rotate_right" => self.bin_bv(args, |s, a, b| s.bv_ext_rotate_right(a, b)),
 
             "bvcomp" => {
                 if args.len() != 2 {
@@ -1887,15 +2409,7 @@ impl Smt2Ctx {
                 let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
                 for a in &args[1..] {
                     let rhs = self.lower_term(a)?;
-                    let rb = rhs.as_bv()?;
-                    let next = Bv::concat(&acc, rb);
-                    if self.enable_ring && next.width() <= 256 {
-                        let ma = self.get_meta(&acc);
-                        let mb = self.get_meta(rb);
-                        let cm = self.ring.concat_meta(&acc, &ma, rb, &mb, &next);
-                        self.record_meta(&next, cm);
-                    }
-                    acc = next;
+                    acc = self.apply_concat_step(&acc, rhs.as_bv()?);
                 }
                 Ok(TermVal::Bv(acc))
             }
@@ -1919,7 +2433,7 @@ impl Smt2Ctx {
         }
     }
 
-    fn ite_term_val(&mut self, c: Signal, t: &TermVal, e: &TermVal) -> Result<TermVal, LowerError> {
+    pub(crate) fn ite_term_val(&mut self, c: Signal, t: &TermVal, e: &TermVal) -> Result<TermVal, LowerError> {
         match (t, e) {
             (TermVal::Bool(tb), TermVal::Bool(eb)) => {
                 Ok(TermVal::Bool(self.solver.circuit.ite(c, *tb, *eb)))
@@ -2001,28 +2515,7 @@ impl Smt2Ctx {
         let arr = self.lower_term(&args[0])?.as_array()?.clone();
         let idx = self.lower_term(&args[1])?.as_bv()?.clone();
         let val = self.lower_term(&args[2])?;
-        if idx.width() != arr.key_width() {
-            return Err(LowerError::Parse(format!(
-                "store index width mismatch: expected {}, got {}",
-                arr.key_width(),
-                idx.width()
-            )));
-        }
-        let (val_is_bool, val_w) = arr.val_spec();
-        match (&val, val_is_bool) {
-            (TermVal::Bool(_), true) => {}
-            (TermVal::Bv(bv), false) if bv.width() == val_w => {}
-            _ => {
-                return Err(LowerError::Parse(
-                    "store value sort/width mismatch".to_string(),
-                ));
-            }
-        }
-        Ok(TermVal::Array(ArrayVal::Store {
-            prev: Box::new(arr),
-            idx,
-            val: Box::new(val),
-        }))
+        self.apply_store(arr, idx, val)
     }
 
     fn lower_select(&mut self, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
@@ -2031,15 +2524,7 @@ impl Smt2Ctx {
         }
         let arr = self.lower_term(&args[0])?.as_array()?.clone();
         let idx = self.lower_term(&args[1])?.as_bv()?.clone();
-        if idx.width() != arr.key_width() {
-            return Err(LowerError::Parse(format!(
-                "select index width mismatch: expected {}, got {}",
-                arr.key_width(),
-                idx.width()
-            )));
-        }
-        let mut steps = 0usize;
-        self.eval_select(&arr, &idx, &mut steps)
+        self.apply_select(&arr, &idx)
     }
 
     fn eval_select(
@@ -2098,7 +2583,7 @@ impl Smt2Ctx {
         }
     }
 
-    fn terms_eq(&mut self, a: &TermVal, b: &TermVal) -> Result<Signal, LowerError> {
+    pub(crate) fn terms_eq(&mut self, a: &TermVal, b: &TermVal) -> Result<Signal, LowerError> {
         match (a, b) {
             (TermVal::Bool(sa), TermVal::Bool(sb)) => Ok(self.solver.circuit.iff(*sa, *sb)),
             (TermVal::Bv(ba), TermVal::Bv(bb)) => {
@@ -2153,51 +2638,7 @@ impl Smt2Ctx {
         let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
         for a in &args[1..] {
             let rhs = self.lower_term(a)?;
-            let rb = rhs.as_bv()?;
-            if acc.width() != rb.width() {
-                return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-            }
-            let w = acc.width();
-            let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
-            if self.enable_ring && w <= 256 {
-                let ma = self.get_meta(&acc);
-                let mb = self.get_meta(rb);
-                let (iv, no_ovf) = match (ma.interval, mb.interval) {
-                    (Some(ia), Some(ib)) => UInterval::add(ia, ib, w),
-                    _ => (UInterval::full(w), false),
-                };
-                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
-                    (Some(pa), Some(pb)) => pa.add(pb, no_ovf),
-                    _ => None,
-                };
-                if let Some(ref p) = poly {
-                    if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
-                        if no_ovf {
-                            self.record_mul_add_prov(&acc, rb, &rep);
-                        }
-                        acc = rep;
-                        continue;
-                    }
-                }
-                pre_meta = Some((iv, no_ovf, poly));
-            }
-            let next = self.solver.bv_add_carry(&acc, rb, Signal::FALSE).0;
-            if let Some((iv, no_ovf, poly)) = pre_meta {
-                if no_ovf {
-                    self.record_mul_add_prov(&acc, rb, &next);
-                }
-                let poly = poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
-                self.record_meta(
-                    &next,
-                    BvMeta {
-                        interval: Some(iv.tighten_known_bits(&next)),
-                        poly,
-                        slice_of: None,
-                        src_id: None,
-                    },
-                );
-            }
-            acc = next;
+            acc = self.apply_bvadd_step(&acc, rhs.as_bv()?)?;
         }
         Ok(TermVal::Bv(acc))
     }
@@ -2222,101 +2663,7 @@ impl Smt2Ctx {
         }
         let a = self.lower_term(&args[0])?.as_bv()?.clone();
         let b = self.lower_term(&args[1])?.as_bv()?.clone();
-        if a.width() != b.width() {
-            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-        }
-        let w = a.width();
-
-        // Exact self-division shortcut: `a / a == ite(a == 0, all_ones, 1)`, `a % a == 0`.
-        if a.bits == b.bits {
-            if !want_quot {
-                return Ok(TermVal::Bv(Bv::zero(w)));
-            }
-            let zero = Bv::zero(w);
-            let is_z = self.solver.bv_eq(&b, &zero);
-            let all_ones = Bv::all_ones(w);
-            let mut one_bits = vec![Signal::FALSE; w];
-            one_bits[0] = Signal::TRUE;
-            let one = Bv { bits: one_bits };
-            return Ok(TermVal::Bv(self.solver.bv_ite(is_z, &all_ones, &one)));
-        }
-
-        // Exact unsigned interval & Euclidean quotient-remainder shortcuts (100% sound!).
-        if self.enable_ring && w <= 256 {
-            let ma = self.get_meta(&a);
-            let mb = self.get_meta(&b);
-            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
-                if UInterval::provably_ult(ia, ib) == Some(true) {
-                    // `0 <= a < b` implies `b > 0`, `a / b == 0`, `a % b == a`!
-                    return Ok(TermVal::Bv(if want_quot { Bv::zero(w) } else { a }));
-                }
-                if !ib.lo.is_zero() {
-                    // `b >= 1` is guaranteed!
-                    if let Some((q0, d0, true)) = self.mul_provenance.get(&a.bits).cloned() {
-                        if d0.bits == b.bits {
-                            return Ok(TermVal::Bv(if want_quot { q0 } else { Bv::zero(w) }));
-                        }
-                        if q0.bits == b.bits {
-                            return Ok(TermVal::Bv(if want_quot { d0 } else { Bv::zero(w) }));
-                        }
-                    }
-                    if let Some((q0, d0, r0, true)) = self.mul_add_provenance.get(&a.bits).cloned()
-                    {
-                        let mr = self.get_meta(&r0);
-                        if let Some(ir) = mr.interval {
-                            if UInterval::provably_ult(ir, ib) == Some(true) {
-                                if d0.bits == b.bits {
-                                    return Ok(TermVal::Bv(if want_quot { q0 } else { r0 }));
-                                }
-                                if q0.bits == b.bits {
-                                    return Ok(TermVal::Bv(if want_quot { d0 } else { r0 }));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let key = (a.bits.clone(), b.bits.clone());
-        let (q, r) = if let Some(cached) = self.udiv_cache.get(&key) {
-            cached.clone()
-        } else {
-            let (q, r) = self.solver.bv_udiv_urem(&a, &b);
-            self.udiv_cache.insert(key, (q.clone(), r.clone()));
-            self.div_mul_shortcuts
-                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
-            if self.enable_ring && w <= 256 {
-                let ma = self.get_meta(&a);
-                let mb = self.get_meta(&b);
-                if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
-                    let iq = UInterval::udiv(ia, ib, w).tighten_known_bits(&q);
-                    let ir = UInterval::urem(ia, ib, w).tighten_known_bits(&r);
-                    let pq = Some(RingPoly::atom(w, self.ring.atom_for(&q)));
-                    let pr = Some(RingPoly::atom(w, self.ring.atom_for(&r)));
-                    self.record_meta(
-                        &q,
-                        BvMeta {
-                            interval: Some(iq),
-                            poly: pq,
-                            slice_of: None,
-                            src_id: None,
-                        },
-                    );
-                    self.record_meta(
-                        &r,
-                        BvMeta {
-                            interval: Some(ir),
-                            poly: pr,
-                            slice_of: None,
-                            src_id: None,
-                        },
-                    );
-                }
-            }
-            (q, r)
-        };
-        Ok(TermVal::Bv(if want_quot { q } else { r }))
+        self.apply_udiv_or_urem(&a, &b, want_quot)
     }
 
     fn lower_sdiv_or_srem(
@@ -2329,74 +2676,7 @@ impl Smt2Ctx {
         }
         let a = self.lower_term(&args[0])?.as_bv()?.clone();
         let b = self.lower_term(&args[1])?.as_bv()?.clone();
-        if a.width() != b.width() {
-            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-        }
-        let key = (a.bits.clone(), b.bits.clone());
-        let (q, r) = if let Some(cached) = self.sdiv_cache.get(&key) {
-            cached.clone()
-        } else {
-            let (q, r) = self.solver.bv_sdiv_srem(&a, &b);
-            self.sdiv_cache.insert(key, (q.clone(), r.clone()));
-            self.div_mul_shortcuts
-                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
-            (q, r)
-        };
-        Ok(TermVal::Bv(if want_quot { q } else { r }))
-    }
-
-    fn fold_bv_meta(
-        &mut self,
-        args: &[Sexp<'_>],
-        f: fn(&mut BvSolver, &Bv, &Bv) -> Bv,
-        m_fn: fn(&BvMeta, &BvMeta, usize) -> BvMeta,
-    ) -> Result<TermVal, LowerError> {
-        if args.len() < 2 {
-            return Err(LowerError::Parse("BV op expects >= 2 args".to_string()));
-        }
-        let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
-        for a in &args[1..] {
-            let rhs = self.lower_term(a)?;
-            let rb = rhs.as_bv()?;
-            if acc.width() != rb.width() {
-                return Err(LowerError::Parse("BV operand width mismatch".to_string()));
-            }
-            let w = acc.width();
-            let mut pre_m: Option<BvMeta> = None;
-            if self.enable_ring && w <= 256 {
-                let ma = self.get_meta(&acc);
-                let mb = self.get_meta(rb);
-                let m = m_fn(&ma, &mb, w);
-                if let Some(ref p) = m.poly {
-                    if let Some(rep) = self.try_ring_canon(p, m.interval) {
-                        acc = rep;
-                        continue;
-                    }
-                }
-                pre_m = Some(m);
-            }
-            let next = f(&mut self.solver, &acc, rb);
-            if let Some(mut m) = pre_m {
-                if next.bits == acc.bits {
-                    // Identity op (e.g. redundant `bvand` mask / `+ 0`) preserves exact RingPoly!
-                } else if next.bits == rb.bits {
-                    let mb = self.get_meta(rb);
-                    self.record_meta(&next, mb);
-                } else {
-                    m.interval = m
-                        .interval
-                        .map(|iv| iv.tighten_known_bits(&next))
-                        .or_else(|| Some(UInterval::full(w).tighten_known_bits(&next)));
-                    if m.poly.is_none() {
-                        let aid = self.ring.atom_for(&next);
-                        m.poly = Some(RingPoly::atom(w, aid));
-                    }
-                    self.record_meta(&next, m);
-                }
-            }
-            acc = next;
-        }
-        Ok(TermVal::Bv(acc))
+        self.apply_sdiv_or_srem(&a, &b, want_quot)
     }
 
     fn cmp_bv_unsigned(&mut self, args: &[Sexp<'_>], kind: UnsignedCmp) -> Result<TermVal, LowerError> {
@@ -2405,77 +2685,7 @@ impl Smt2Ctx {
         }
         let a = self.lower_term(&args[0])?;
         let b = self.lower_term(&args[1])?;
-        let ab = a.as_bv()?;
-        let bb = b.as_bv()?;
-        if ab.width() != bb.width() {
-            return Err(LowerError::Parse("BV comparison width mismatch".to_string()));
-        }
-        if self.enable_ring && !self.bypass_interval_cmp && ab.width() <= 256 {
-            let ma = self.get_meta(ab);
-            let mb = self.get_meta(bb);
-            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
-                let decided = match kind {
-                    UnsignedCmp::Ult => UInterval::provably_ult(ia, ib),
-                    UnsignedCmp::Ule => UInterval::provably_ule(ia, ib),
-                    UnsignedCmp::Ugt => UInterval::provably_ult(ib, ia),
-                    UnsignedCmp::Uge => UInterval::provably_ule(ib, ia),
-                };
-                if let Some(val) = decided {
-                    return Ok(TermVal::Bool(Signal::from_bool(val)));
-                }
-            }
-            // Exact overflow-free polynomial dominance (discharges `bvult(base + len, base)` in O(1)!):
-            if let (Some(pa), Some(pb)) = (ma.poly.as_ref(), mb.poly.as_ref()) {
-                let decided = match kind {
-                    UnsignedCmp::Ult => {
-                        if pa.provably_uge(pb) {
-                            Some(false)
-                        } else if pb.provably_ugt(pa) {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    }
-                    UnsignedCmp::Ule => {
-                        if pb.provably_uge(pa) {
-                            Some(true)
-                        } else if pa.provably_ugt(pb) {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    }
-                    UnsignedCmp::Ugt => {
-                        if pb.provably_uge(pa) {
-                            Some(false)
-                        } else if pa.provably_ugt(pb) {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    }
-                    UnsignedCmp::Uge => {
-                        if pa.provably_uge(pb) {
-                            Some(true)
-                        } else if pb.provably_ugt(pa) {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some(val) = decided {
-                    return Ok(TermVal::Bool(Signal::from_bool(val)));
-                }
-            }
-        }
-        let sig = match kind {
-            UnsignedCmp::Ult => self.solver.bv_ult(ab, bb),
-            UnsignedCmp::Ule => self.solver.bv_ule(ab, bb),
-            UnsignedCmp::Ugt => self.solver.bv_ugt(ab, bb),
-            UnsignedCmp::Uge => self.solver.bv_uge(ab, bb),
-        };
-        Ok(TermVal::Bool(sig))
+        self.apply_cmp_unsigned(a.as_bv()?, b.as_bv()?, kind)
     }
 
     fn fold_bv(
@@ -2547,7 +2757,7 @@ impl Smt2Ctx {
         }
     }
 
-    fn extract_model(&self, input_model: &[bool]) -> BTreeMap<String, ModelVal> {
+    pub(crate) fn extract_model(&self, input_model: &[bool]) -> BTreeMap<String, ModelVal> {
         let mut out = BTreeMap::new();
         for (name, val) in &self.declared {
             match val {
@@ -2571,7 +2781,7 @@ impl Smt2Ctx {
         out
     }
 
-    fn extract_model_from_sat(&self) -> BTreeMap<String, ModelVal> {
+    pub(crate) fn extract_model_from_sat(&self) -> BTreeMap<String, ModelVal> {
         let mut out = BTreeMap::new();
         let eval_sig = |sig: Signal| -> bool {
             if let Some(b) = sig.const_bool() {
@@ -2599,7 +2809,7 @@ impl Smt2Ctx {
 
     /// Solve the current assertions incrementally with lazy CEGAR Ackermannization for
     /// bounded `QF_ABV` / `QF_UFBV` / `QF_AUFBV`.
-    fn solve_with_lazy_ackermann(&mut self, deadline: Option<Instant>) -> SolveStatus {
+    pub(crate) fn solve_with_lazy_ackermann(&mut self, deadline: Option<Instant>) -> SolveStatus {
         for &sig in &self.assertions {
             if sig == Signal::FALSE {
                 return SolveStatus::Unsat;
@@ -3250,11 +3460,11 @@ fn parse_bv_const_u256(sexp: &Sexp<'_>) -> Option<(U256, usize)> {
     }
 }
 
-struct NamedDef {
-    name: String,
-    def_order: usize,
-    width: usize,
-    val: TermVal,
+pub(crate) struct NamedDef {
+    pub(crate) name: String,
+    pub(crate) def_order: usize,
+    pub(crate) width: usize,
+    pub(crate) val: TermVal,
 }
 
 /// Iterative backward AST reachability from all `(assert ...)` expressions to find
@@ -3349,7 +3559,7 @@ fn collect_top_distinct_pairs<'a>(commands: &'a [Sexp<'a>]) -> HashSet<(&'a str,
 
 /// Discover bottom-up untrusted structural/simulation cut lemmas `(= lhs rhs)` across live
 /// named SSA `define-fun`s using a single 256-pattern x86-edge simulation pass.
-fn discover_cut_lemmas(
+pub(crate) fn discover_cut_lemmas(
     circuit: &crate::aig::Circuit,
     named_defs: &[NamedDef],
     top_goal_pairs: &HashSet<(&str, &str)>,
@@ -3619,6 +3829,35 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOpti
         std::mem::swap(&mut goal_asserts, &mut pre_asserts);
     }
 
+    build_cut_plan_from_parts(
+        &decl_order,
+        &decl_cmds,
+        &macro_cmds,
+        &def_order,
+        &defs,
+        &pre_asserts,
+        &goal_asserts,
+        cuts,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cut_plan_from_parts(
+    decl_order: &[String],
+    decl_cmds: &HashMap<String, String>,
+    macro_cmds: &HashMap<String, (String, OwnedSexp)>,
+    def_order: &[String],
+    defs: &HashMap<String, (OwnedSexp, OwnedSexp)>,
+    pre_asserts: &[OwnedSexp],
+    goal_asserts: &[OwnedSexp],
+    cuts: &[CutLemma],
+    opts: CutPlanOptions,
+) -> Vec<String> {
+    if cuts.is_empty() {
+        return Vec::new();
+    }
+
     // Topological wave leveling: group independent cuts across lanes into the same wave
     // even when SSA defines lanes sequentially (`stage1_lane0, stage2_lane0, stage1_lane1, ...`).
     // Guarantees every wave only depends on strictly earlier waves while maximizing coalescing!
@@ -3680,13 +3919,13 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOpti
             OwnedSexp::List(or_items)
         };
         let script = emit_minimal_smt2(
-            &decl_order,
-            &decl_cmds,
-            &macro_cmds,
-            &def_order,
-            &defs,
+            decl_order,
+            decl_cmds,
+            macro_cmds,
+            def_order,
+            defs,
             subst,
-            &pre_asserts,
+            pre_asserts,
             &[combined_goal],
         );
         plan.push(script);
@@ -3808,13 +4047,13 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOpti
         } else {
             // Isolated 1-per-script wide arithmetic cuts (`coalesce_lane_group == 1`).
             let script = emit_minimal_smt2(
-                &decl_order,
-                &decl_cmds,
-                &macro_cmds,
-                &def_order,
-                &defs,
+                decl_order,
+                decl_cmds,
+                macro_cmds,
+                def_order,
+                defs,
                 &subst,
-                &pre_asserts,
+                pre_asserts,
                 &[goal],
             );
             plan.push(script);
@@ -3841,13 +4080,13 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOpti
         .map(|g| subst_owned(g, &subst, &empty_bound))
         .collect();
     let final_script = emit_minimal_smt2(
-        &decl_order,
-        &decl_cmds,
-        &macro_cmds,
-        &def_order,
-        &defs,
+        decl_order,
+        decl_cmds,
+        macro_cmds,
+        def_order,
+        defs,
         &subst,
-        &pre_asserts,
+        pre_asserts,
         &reduced_goals,
     );
     plan.push(final_script);
@@ -3874,7 +4113,7 @@ fn is_bare_smt2_sym(s: &str) -> bool {
         })
 }
 
-fn sym_to_owned_sexp(s: &str) -> OwnedSexp {
+pub(crate) fn sym_to_owned_sexp(s: &str) -> OwnedSexp {
     if is_bare_smt2_sym(s) {
         OwnedSexp::Atom(s.to_string())
     } else {
@@ -3882,7 +4121,7 @@ fn sym_to_owned_sexp(s: &str) -> OwnedSexp {
     }
 }
 
-fn owned_sexp_to_smt2(s: &OwnedSexp) -> String {
+pub(crate) fn owned_sexp_to_smt2(s: &OwnedSexp) -> String {
     let mut out = String::new();
     write_owned_sexp(s, &mut out);
     out
@@ -4090,7 +4329,7 @@ fn emit_minimal_smt2(
     out
 }
 
-fn unsupported_result(
+pub(crate) fn unsupported_result(
     t0: Instant,
     ctx: &Smt2Ctx,
     dead_defs_sliced: usize,
