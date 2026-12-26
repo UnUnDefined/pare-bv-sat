@@ -1149,6 +1149,163 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             }
             Ok(Json::Object(m))
         }
+        "cegis_synth" => {
+            let parse_vars = |arr: &[Json], label: &str| -> Result<Vec<crate::smt2_parser::SynthVar>, String> {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        Json::Object(o) => {
+                            let name = o
+                                .get("name")
+                                .ok_or_else(|| format!("{label} entry missing 'name'"))?
+                                .as_str()?
+                                .to_string();
+                            let width = if let Some(w) = o.get("width") {
+                                w.as_u64()? as usize
+                            } else if let Some(s) = o.get("sort") {
+                                let st = s.as_str()?.trim();
+                                if st.eq_ignore_ascii_case("bool") {
+                                    0
+                                } else {
+                                    return Err(format!("{label} entry '{name}' has unsupported sort '{st}'; pass 'width'"));
+                                }
+                            } else {
+                                return Err(format!("{label} entry '{name}' missing 'width'"));
+                            };
+                            out.push(crate::smt2_parser::SynthVar { name, width });
+                        }
+                        Json::Array(pair) if pair.len() == 2 => {
+                            let name = pair[0].as_str()?.to_string();
+                            let width = pair[1].as_u64()? as usize;
+                            out.push(crate::smt2_parser::SynthVar { name, width });
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{label} entries must be {{\"name\": ..., \"width\": ...}} or [name, width]"
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            };
+
+            let params = parse_vars(
+                obj.get("params").ok_or("missing 'params'")?.as_array()?,
+                "params",
+            )?;
+            let inputs = match obj.get("inputs") {
+                Some(v) => parse_vars(v.as_array()?, "inputs")?,
+                None => Vec::new(),
+            };
+            let helpers_smt2 = obj
+                .get("helpers_smt2")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("")
+                .to_string();
+            let param_constraints_smt2 = obj
+                .get("param_constraints_smt2")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("")
+                .to_string();
+            let precond_smt2 = obj
+                .get("precond_smt2")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("")
+                .to_string();
+            let spec_smt2 = obj
+                .get("spec_smt2")
+                .ok_or("missing 'spec_smt2'")?
+                .as_str()?
+                .to_string();
+            let sketch_smt2 = obj
+                .get("sketch_smt2")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("")
+                .to_string();
+            let mut seed_inputs = Vec::new();
+            if let Some(seeds_json) = obj.get("seed_inputs") {
+                for s_item in seeds_json.as_array()? {
+                    let s_obj = s_item.as_obj()?;
+                    let mut map = BTreeMap::new();
+                    for (k, v) in s_obj {
+                        let raw = match v {
+                            Json::Str(s) => s.clone(),
+                            Json::Int(n) if *n >= 0 => n.to_string(),
+                            Json::Bool(b) => b.to_string(),
+                            _ => {
+                                return Err(format!(
+                                    "seed_inputs value for '{k}' must be string, nonnegative int, or bool"
+                                ));
+                            }
+                        };
+                        map.insert(k.clone(), raw);
+                    }
+                    seed_inputs.push(map);
+                }
+            }
+            let max_rounds = obj
+                .get("max_rounds")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .unwrap_or(64) as usize;
+            let timeout_ms = obj
+                .get("timeout_ms")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .unwrap_or(15_000);
+            let max_threads = obj
+                .get("max_threads")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .map(|n| n as usize)
+                .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
+
+            let req = crate::smt2_parser::CegisSynthRequest {
+                params,
+                inputs,
+                helpers_smt2,
+                param_constraints_smt2,
+                precond_smt2,
+                spec_smt2,
+                sketch_smt2,
+                seed_inputs,
+                max_rounds,
+                timeout_ms,
+                max_threads,
+            };
+            let res = crate::smt2_parser::cegis_synth(&req)?;
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("status".to_string(), Json::Str(status_to_str(res.status).to_string()));
+            if res.status == crate::sat::SolveStatus::Sat {
+                let mut pm = BTreeMap::new();
+                for (k, v) in res.params {
+                    match v {
+                        crate::smt2_parser::ModelVal::Bool(b) => {
+                            pm.insert(k, Json::Bool(b));
+                        }
+                        crate::smt2_parser::ModelVal::BvHex(hex) => {
+                            pm.insert(k, Json::Str(hex));
+                        }
+                    }
+                }
+                m.insert("params".to_string(), Json::Object(pm));
+            }
+            m.insert("rounds".to_string(), Json::Int(res.rounds as i128));
+            m.insert("cex_count".to_string(), Json::Int(res.cex_count as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(res.elapsed_us as f64 / 1000.0),
+            );
+            if let Some(reason) = res.reason {
+                m.insert("reason".to_string(), Json::Str(reason));
+            }
+            Ok(Json::Object(m))
+        }
         other => Err(format!("unknown command '{other}'")),
     }
 }

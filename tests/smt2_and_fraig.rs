@@ -1765,6 +1765,186 @@ fn smt2_track_c_bvmul_exhaustive_div_and_wide_cut_plan() {
     }
 }
 
+#[test]
+fn cegis_synth_x86_vpternlog_gfni_vpshufb_pclmul_magicdiv_and_unsat() {
+    use pare_bv_sat::json_cli::{handle_request_json, parse_json};
+    use pare_bv_sat::smt2_parser::{CegisSynthRequest, SynthVar, cegis_synth};
+
+    // 1. VPTERNLOGD imm8 synthesis: majority(a, b, c) -> 0xE8
+    let vpternlog_sketch = r#"
+(define-fun vptern ((imm (_ BitVec 8)) (a (_ BitVec 1)) (b (_ BitVec 1)) (c (_ BitVec 1))) (_ BitVec 1)
+  (let ((idx ((_ zero_extend 5) (concat a (concat b c)))))
+    ((_ extract 0 0) (bvlshr imm idx))))
+(vptern imm a b c)
+"#;
+    let r_maj = cegis_synth(&CegisSynthRequest {
+        params: vec![SynthVar { name: "imm".into(), width: 8 }],
+        inputs: vec![
+            SynthVar { name: "a".into(), width: 1 },
+            SynthVar { name: "b".into(), width: 1 },
+            SynthVar { name: "c".into(), width: 1 },
+        ],
+        helpers_smt2: String::new(),
+        param_constraints_smt2: String::new(),
+        precond_smt2: String::new(),
+        spec_smt2: "(bvor (bvand a b) (bvor (bvand a c) (bvand b c)))".into(),
+        sketch_smt2: vpternlog_sketch.into(),
+        seed_inputs: Vec::new(),
+        max_rounds: 32,
+        timeout_ms: 5_000,
+        max_threads: 0,
+    })
+    .unwrap();
+    assert_eq!(r_maj.status, SolveStatus::Sat);
+    assert_eq!(r_maj.params["imm"], ModelVal::BvHex("0xe8".to_string()));
+
+    // 2. GFNI `vgf2p8affineqb` 8x8 GF(2) affine matrix (BV64) + imm8 (BV8):
+    //    Synthesize bit-reverse(x) ^ 0x5A!
+    let mut gfni_rows = Vec::new();
+    for row in 0..8usize {
+        let base = row * 8;
+        let mut terms = Vec::new();
+        for col in 0..8usize {
+            let mbit = format!("((_ extract {} {}) M)", base + col, base + col);
+            let xbit = format!("((_ extract {} {}) x)", col, col);
+            terms.push(format!("(bvand {mbit} {xbit})"));
+        }
+        let mut acc = terms[0].clone();
+        for t in &terms[1..] {
+            acc = format!("(bvxor {acc} {t})");
+        }
+        gfni_rows.push(format!("(bvxor {acc} ((_ extract {row} {row}) imm))"));
+    }
+    gfni_rows.reverse();
+    let gfni_sketch = format!("(concat {})", gfni_rows.join(" "));
+    let bitrev_spec = "(bvxor #x5a (concat ((_ extract 0 0) x) ((_ extract 1 1) x) ((_ extract 2 2) x) ((_ extract 3 3) x) ((_ extract 4 4) x) ((_ extract 5 5) x) ((_ extract 6 6) x) ((_ extract 7 7) x)))";
+    let r_gfni = cegis_synth(&CegisSynthRequest {
+        params: vec![
+            SynthVar { name: "M".into(), width: 64 },
+            SynthVar { name: "imm".into(), width: 8 },
+        ],
+        inputs: vec![SynthVar { name: "x".into(), width: 8 }],
+        helpers_smt2: String::new(),
+        param_constraints_smt2: String::new(),
+        precond_smt2: String::new(),
+        spec_smt2: bitrev_spec.into(),
+        sketch_smt2: gfni_sketch.clone(),
+        seed_inputs: Vec::new(),
+        max_rounds: 32,
+        timeout_ms: 5_000,
+        max_threads: 0,
+    })
+    .unwrap();
+    assert_eq!(r_gfni.status, SolveStatus::Sat);
+    assert_eq!(r_gfni.params["imm"], ModelVal::BvHex("0x5a".to_string()));
+    assert_eq!(
+        r_gfni.params["M"],
+        ModelVal::BvHex("0x0102040810204080".to_string())
+    );
+
+    // 3. Infeasible UNSAT proof: NO GFNI 8x8 GF(2) affine transform computes non-linear `x & (x >> 1)`!
+    let r_unsat = cegis_synth(&CegisSynthRequest {
+        params: vec![
+            SynthVar { name: "M".into(), width: 64 },
+            SynthVar { name: "imm".into(), width: 8 },
+        ],
+        inputs: vec![SynthVar { name: "x".into(), width: 8 }],
+        helpers_smt2: String::new(),
+        param_constraints_smt2: String::new(),
+        precond_smt2: String::new(),
+        spec_smt2: "(bvand x (bvlshr x #x01))".into(),
+        sketch_smt2: gfni_sketch,
+        seed_inputs: Vec::new(),
+        max_rounds: 32,
+        timeout_ms: 5_000,
+        max_threads: 0,
+    })
+    .unwrap();
+    assert_eq!(r_unsat.status, SolveStatus::Unsat);
+
+    // 4. VPSHUFB 256-byte charset biclique (`lo_lut: BV128`, `hi_lut: BV128`) in predicate mode:
+    //    Classify ASCII hex digits `'0'..'9'` (0x30..0x39) | `'A'..'F'` (0x41..0x46) | `'a'..'f'` (0x61..0x66).
+    let lut_helper = r#"
+(define-fun lut16 ((lut (_ BitVec 128)) (nib (_ BitVec 4))) (_ BitVec 8)
+  ((_ extract 7 0) (bvlshr lut (bvshl ((_ zero_extend 124) nib) (_ bv3 128)))))
+"#;
+    let vpshufb_pred = r#"
+(let ((in_set (or (and (bvuge c #x30) (bvule c #x39))
+                  (and (bvuge c #x41) (bvule c #x46))
+                  (and (bvuge c #x61) (bvule c #x66))))
+      (lo (lut16 lo_lut ((_ extract 3 0) c)))
+      (hi (lut16 hi_lut ((_ extract 7 4) c))))
+  (= in_set (distinct (bvand lo hi) #x00)))
+"#;
+    let r_shuf = cegis_synth(&CegisSynthRequest {
+        params: vec![
+            SynthVar { name: "lo_lut".into(), width: 128 },
+            SynthVar { name: "hi_lut".into(), width: 128 },
+        ],
+        inputs: vec![SynthVar { name: "c".into(), width: 8 }],
+        helpers_smt2: lut_helper.into(),
+        param_constraints_smt2: String::new(),
+        precond_smt2: String::new(),
+        spec_smt2: vpshufb_pred.into(),
+        sketch_smt2: String::new(), // predicate mode!
+        seed_inputs: Vec::new(),
+        max_rounds: 64,
+        timeout_ms: 10_000,
+        max_threads: 0,
+    })
+    .unwrap();
+    assert_eq!(r_shuf.status, SolveStatus::Sat);
+
+    // 5. 64-bit PCLMUL / GF(2) shift-XOR constant synthesis across all 2^64 inputs!
+    //    Sketch: `XOR_{i=0..7} (ite k[i] (x << i) 0)` == `(x << 5) ^ (x << 2) ^ x` -> `k = 0x25`!
+    let mut clmul_terms = Vec::new();
+    for i in 0..8usize {
+        clmul_terms.push(format!(
+            "(ite (= ((_ extract {i} {i}) k) #b1) (bvshl x (_ bv{i} 64)) (_ bv0 64))"
+        ));
+    }
+    let mut clmul_sketch = clmul_terms[0].clone();
+    for t in &clmul_terms[1..] {
+        clmul_sketch = format!("(bvxor {clmul_sketch} {t})");
+    }
+    let r_clmul = cegis_synth(&CegisSynthRequest {
+        params: vec![SynthVar { name: "k".into(), width: 8 }],
+        inputs: vec![SynthVar { name: "x".into(), width: 64 }],
+        helpers_smt2: String::new(),
+        param_constraints_smt2: String::new(),
+        precond_smt2: String::new(),
+        spec_smt2: "(bvxor (bvshl x (_ bv5 64)) (bvxor (bvshl x (_ bv2 64)) x))".into(),
+        sketch_smt2: clmul_sketch,
+        seed_inputs: Vec::new(),
+        max_rounds: 16,
+        timeout_ms: 5_000,
+        max_threads: 0,
+    })
+    .unwrap();
+    assert_eq!(r_clmul.status, SolveStatus::Sat);
+    assert_eq!(r_clmul.params["k"], ModelVal::BvHex("0x25".to_string()));
+
+    // 6. 16-bit magic-constant division synthesis via JSON RPC:
+    //    `x / 10 == ((zext(x) * zext(M)) >> 19)[15:0]` for all u16 x -> M = 52429 (0x0cccd)!
+    let req_json = r##"{
+        "cmd": "cegis_synth",
+        "params": [["M", 17]],
+        "inputs": [{"name": "x", "width": 16}],
+        "spec_smt2": "(bvudiv x (_ bv10 16))",
+        "sketch_smt2": "((_ extract 15 0) (bvlshr (bvmul ((_ zero_extend 20) x) ((_ zero_extend 19) M)) (_ bv19 36)))",
+        "seed_inputs": [{"x": 10}, {"x": 65535}, {"x": 9}, {"x": 65530}],
+        "max_rounds": 32,
+        "timeout_ms": 10000
+    }"##;
+    let resp = parse_json(&handle_request_json(req_json, None)).unwrap();
+    let ro = resp.as_obj().unwrap();
+    assert_eq!(ro["ok"].as_bool().unwrap(), true);
+    assert_eq!(ro["status"].as_str().unwrap(), "sat");
+    let m_hex = ro["params"].as_obj().unwrap()["M"].as_str().unwrap();
+    assert_eq!(u32::from_str_radix(&m_hex[2..], 16).unwrap(), 52429);
+}
+
+
 
 
 

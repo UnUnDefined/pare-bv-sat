@@ -268,3 +268,42 @@ class PareBvSatClient:
             }
         )
 
+    def cegis_synth(
+        self,
+        params: list[dict[str, Any] | tuple[str, int]],
+        inputs: list[dict[str, Any] | tuple[str, int]],
+        spec_smt2: str,
+        sketch_smt2: str = "",
+        *,
+        helpers_smt2: str = "",
+        param_constraints_smt2: str = "",
+        precond_smt2: str = "",
+        seed_inputs: list[dict[str, Any]] | None = None,
+        max_rounds: int = 64,
+        timeout_ms: int = 15_000,
+        max_threads: int | None = None,
+    ) -> dict[str, Any]:
+        """Run native in-process CEGIS parameter synthesis (`params` verified across all `inputs`)."""
+        norm = lambda xs: [
+            {"name": x[0], "width": int(x[1])} if isinstance(x, (tuple, list)) else x
+            for x in xs
+        ]
+        req: dict[str, Any] = {
+            "cmd": "cegis_synth",
+            "params": norm(params),
+            "inputs": norm(inputs),
+            "spec_smt2": spec_smt2,
+            "sketch_smt2": sketch_smt2,
+            "helpers_smt2": helpers_smt2,
+            "param_constraints_smt2": param_constraints_smt2,
+            "precond_smt2": precond_smt2,
+            "max_rounds": max_rounds,
+            "timeout_ms": timeout_ms,
+        }
+        if seed_inputs is not None:
+            req["seed_inputs"] = seed_inputs
+        if max_threads is not None:
+            req["max_threads"] = max_threads
+        return self.call(req)
+
+

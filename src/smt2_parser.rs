@@ -5024,3 +5024,799 @@ pub fn abduce_interval_guard(
         )),
     }
 }
+
+/// Variable declaration for `cegis_synth` (`width == 0` denotes `Bool`, `width >= 1` denotes `(_ BitVec width)`).
+#[derive(Debug, Clone)]
+pub struct SynthVar {
+    pub name: String,
+    pub width: usize,
+}
+
+/// Request for native in-process Counterexample-Guided Inductive Synthesis (`cegis_synth`).
+#[derive(Debug, Clone)]
+pub struct CegisSynthRequest {
+    pub params: Vec<SynthVar>,
+    pub inputs: Vec<SynthVar>,
+    pub helpers_smt2: String,
+    pub param_constraints_smt2: String,
+    pub precond_smt2: String,
+    pub spec_smt2: String,
+    pub sketch_smt2: String,
+    pub seed_inputs: Vec<BTreeMap<String, String>>,
+    pub max_rounds: usize,
+    pub timeout_ms: u64,
+    pub max_threads: usize,
+}
+
+/// Result of `cegis_synth`:
+/// - `SolveStatus::Sat`: `params` are **formally verified** across all `inputs` satisfying `precond_smt2`.
+/// - `SolveStatus::Unsat`: **formally proved infeasible** (no `params` satisfy the discovered finite counterexample set).
+/// - `SolveStatus::Unknown`: timeout, round cap, or unsupported theory (fail-closed).
+#[derive(Debug, Clone)]
+pub struct CegisSynthResult {
+    pub status: SolveStatus,
+    pub params: BTreeMap<String, ModelVal>,
+    pub rounds: usize,
+    pub cex_count: usize,
+    pub elapsed_us: u128,
+    pub reason: Option<String>,
+}
+
+fn parse_const_term_val(raw: &str, width: usize) -> Result<TermVal, String> {
+    let s = raw.trim();
+    if width == 0 {
+        return match s {
+            "true" | "1" | "#b1" => Ok(TermVal::Bool(Signal::TRUE)),
+            "false" | "0" | "#b0" => Ok(TermVal::Bool(Signal::FALSE)),
+            _ => Err(format!("invalid Bool seed value '{s}'")),
+        };
+    }
+    let bv = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).or_else(|| s.strip_prefix("#x")) {
+        let mut parsed = Bv::from_hex_str(hex)?;
+        if parsed.width() < width {
+            parsed = parsed.zero_ext(width - parsed.width());
+        } else if parsed.width() > width {
+            parsed = parsed.extract(width - 1, 0);
+        }
+        parsed
+    } else if let Some(bin) = s.strip_prefix("#b").or_else(|| s.strip_prefix("0b")) {
+        let mut parsed = Bv::from_bin_str(bin)?;
+        if parsed.width() < width {
+            parsed = parsed.zero_ext(width - parsed.width());
+        } else if parsed.width() > width {
+            parsed = parsed.extract(width - 1, 0);
+        }
+        parsed
+    } else {
+        Bv::from_decimal_str(s, width)?
+    };
+    Ok(TermVal::Bv(bv))
+}
+
+fn model_val_to_const_term(mv: &ModelVal, width: usize) -> Result<TermVal, String> {
+    match (mv, width) {
+        (ModelVal::Bool(b), 0) => Ok(TermVal::Bool(Signal::from_bool(*b))),
+        (ModelVal::BvHex(hex), w) if w >= 1 => parse_const_term_val(hex, w),
+        _ => Err(format!("model value {mv:?} does not match width {width}")),
+    }
+}
+
+fn make_edge_const_term(width: usize, pattern_idx: usize, var_idx: usize) -> TermVal {
+    if width == 0 {
+        return TermVal::Bool(Signal::from_bool(((pattern_idx + var_idx) & 1) != 0));
+    }
+    let edge_bytes: [u8; 6] = [0x00, 0xFF, 0x01, 0x80, 0x55, 0xAA];
+    let byte = edge_bytes[(pattern_idx + var_idx) % edge_bytes.len()];
+    let mut bits = Vec::with_capacity(width);
+    for i in 0..width {
+        let b = if byte == 0x01 {
+            i == 0
+        } else if byte == 0x80 {
+            i == width - 1
+        } else {
+            ((byte >> (i & 7)) & 1) != 0
+        };
+        bits.push(Signal::from_bool(b));
+    }
+    TermVal::Bv(Bv { bits })
+}
+
+fn const_term_to_canonical_key(tv: &TermVal) -> String {
+    match tv {
+        TermVal::Bool(s) => {
+            if *s == Signal::TRUE {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        TermVal::Bv(bv) => {
+            let bits: Vec<bool> = bv.bits.iter().map(|&s| s == Signal::TRUE).collect();
+            bits_to_hex_string(&bits)
+        }
+        TermVal::Array(_) => "array".to_string(),
+    }
+}
+
+fn split_optional_defs_and_expr<'a>(
+    cmds: &'a [Sexp<'a>],
+    label: &str,
+) -> Result<(Vec<&'a Sexp<'a>>, &'a Sexp<'a>), String> {
+    if cmds.is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    let mut defs = Vec::new();
+    for c in &cmds[..cmds.len() - 1] {
+        let is_def = c
+            .as_list()
+            .and_then(|l| l.first())
+            .and_then(Sexp::sym)
+            .is_some_and(|h| matches!(h, "define-fun" | "set-logic" | "set-option" | "set-info"));
+        if !is_def {
+            return Err(format!(
+                "{label} may only contain leading define-fun helpers before the target expression"
+            ));
+        }
+        defs.push(c);
+    }
+    Ok((defs, &cmds[cmds.len() - 1]))
+}
+
+fn exec_helper_defs_in_ctx(ctx: &mut Smt2Ctx, cmds: &[&Sexp<'_>]) -> Result<Option<String>, String> {
+    for cmd in cmds {
+        let Some(items) = cmd.as_list() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(Sexp::sym) else {
+            continue;
+        };
+        if head != "define-fun" {
+            continue;
+        }
+        if items.len() != 5 {
+            return Err("define-fun expects 4 args".to_string());
+        }
+        let name = items[1]
+            .sym()
+            .ok_or_else(|| "define-fun name must be symbol".to_string())?;
+        let params_list = items[2]
+            .as_list()
+            .ok_or_else(|| "define-fun params must be list".to_string())?;
+        match ctx.parse_sort(&items[3]) {
+            Ok(_) => {}
+            Err(LowerError::Unsupported(u)) => return Ok(Some(u.0)),
+            Err(LowerError::Parse(e)) => return Err(e),
+        }
+        if params_list.is_empty() {
+            match ctx.lower_term(&items[4]) {
+                Ok(val) => {
+                    ctx.globals.insert(name.to_string(), val);
+                }
+                Err(LowerError::Unsupported(u)) => return Ok(Some(u.0)),
+                Err(LowerError::Parse(e)) => return Err(e),
+            }
+        } else {
+            let mut pnames = Vec::with_capacity(params_list.len());
+            for p in params_list {
+                let pair = p
+                    .as_list()
+                    .ok_or_else(|| "define-fun param must be (name sort)".to_string())?;
+                if pair.len() != 2 {
+                    return Err("define-fun param must have 2 elements".to_string());
+                }
+                pnames.push(
+                    pair[0]
+                        .sym()
+                        .ok_or_else(|| "define-fun param name must be symbol".to_string())?
+                        .to_string(),
+                );
+            }
+            ctx.macros.insert(
+                name.to_string(),
+                MacroDef {
+                    params: pnames,
+                    body: OwnedSexp::from_sexp(&items[4]),
+                },
+            );
+        }
+    }
+    Ok(None)
+}
+
+fn lower_constraint_list_in_ctx(
+    ctx: &mut Smt2Ctx,
+    cmds: &[Sexp<'_>],
+) -> Result<Result<Vec<Signal>, String>, String> {
+    let mut sigs = Vec::new();
+    for node in cmds {
+        let expr = if let Some(items) = node.as_list() {
+            if items.first().and_then(Sexp::sym) == Some("assert") && items.len() == 2 {
+                &items[1]
+            } else {
+                node
+            }
+        } else {
+            node
+        };
+        match ctx.lower_term(expr) {
+            Ok(val) => sigs.push(val.as_bool()?),
+            Err(LowerError::Unsupported(u)) => return Ok(Err(u.0)),
+            Err(LowerError::Parse(e)) => return Err(e),
+        }
+    }
+    Ok(Ok(sigs))
+}
+
+/// Native in-process Counterexample-Guided Inductive Synthesis (`cegis_synth`):
+///
+/// Finds concrete `params` such that for ALL `inputs`:
+/// - Equivalence mode (`sketch_smt2` non-empty): `precond(inputs) => sketch(params, inputs) == spec(inputs)`
+/// - Predicate mode (`sketch_smt2` empty):       `precond(inputs) => spec(params, inputs)`
+///
+/// Runs a persistent incremental CDCL synthesizer session (`synth_sess`, reusing learned clauses
+/// across all rounds while partially evaluating concrete counterexamples into pure param circuits)
+/// paired with a constant-specialized verifier (leveraging GF(2) XOR-cones, exact RingPoly CSE,
+/// 256-bit exhaustive evaluation for `<= 24`-bit input domains, and parallel COI FRAIG!).
+pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> {
+    let t0 = Instant::now();
+    let deadline = if req.timeout_ms > 0 {
+        Some(t0 + Duration::from_millis(req.timeout_ms))
+    } else {
+        None
+    };
+    let rem_ms = |dl: Option<Instant>| -> u64 {
+        match dl {
+            Some(d) => d.saturating_duration_since(Instant::now()).as_millis().max(1) as u64,
+            None => 0,
+        }
+    };
+
+    if req.params.is_empty() {
+        return Err("cegis_synth requires at least one parameter in 'params'".to_string());
+    }
+    let max_rounds = if req.max_rounds == 0 { 64 } else { req.max_rounds };
+
+    // Parse all SMT-LIB2 templates ONCE upfront (zero re-parsing across CEGIS rounds!).
+    let helper_cmds = if req.helpers_smt2.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_commands(&req.helpers_smt2)?
+    };
+    let helper_refs: Vec<&Sexp<'_>> = helper_cmds.iter().collect();
+    let param_constr_cmds = if req.param_constraints_smt2.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_commands(&req.param_constraints_smt2)?
+    };
+    let precond_cmds = if req.precond_smt2.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_commands(&req.precond_smt2)?
+    };
+    let spec_cmds = parse_commands(&req.spec_smt2)?;
+    let (spec_defs, spec_expr) = split_optional_defs_and_expr(&spec_cmds, "spec_smt2")?;
+    let predicate_mode = req.sketch_smt2.trim().is_empty();
+    let sketch_cmds = if predicate_mode {
+        Vec::new()
+    } else {
+        parse_commands(&req.sketch_smt2)?
+    };
+    let (sketch_defs, sketch_expr_opt) = if predicate_mode {
+        (Vec::new(), None)
+    } else {
+        let (d, e) = split_optional_defs_and_expr(&sketch_cmds, "sketch_smt2")?;
+        (d, Some(e))
+    };
+
+    // --- 1. Initialize persistent incremental synthesizer session (`synth_sess`) ---
+    let mut synth_sess = Smt2Session::new();
+    if let Some(u) = exec_helper_defs_in_ctx(&mut synth_sess.ctx, &helper_refs)? {
+        return Ok(CegisSynthResult {
+            status: SolveStatus::Unknown,
+            params: BTreeMap::new(),
+            rounds: 0,
+            cex_count: 0,
+            elapsed_us: t0.elapsed().as_micros(),
+            reason: Some(u),
+        });
+    }
+    for p in &req.params {
+        let sort = if p.width == 0 {
+            DeclSort::Bool
+        } else {
+            DeclSort::BitVec(p.width)
+        };
+        synth_sess.ctx.declare_var(&p.name, sort);
+    }
+    if !param_constr_cmds.is_empty() {
+        match lower_constraint_list_in_ctx(&mut synth_sess.ctx, &param_constr_cmds)? {
+            Ok(sigs) => {
+                for s in sigs {
+                    synth_sess.assert_signal(s);
+                }
+            }
+            Err(u) => {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unknown,
+                    params: BTreeMap::new(),
+                    rounds: 0,
+                    cex_count: 0,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: Some(u),
+                });
+            }
+        }
+    }
+
+    // Helper: instantiate one concrete counterexample `cex_map` into `synth_sess` via lexical
+    // constant binding (partially evaluates `spec(cex)` and `sketch(params, cex)`!).
+    // Returns `Ok(Ok(true))` if constraint was added, `Ok(Ok(false))` if `precond(cex)` was false,
+    // or `Ok(Err(reason))` on unsupported theory.
+    let add_cex_constraint =
+        |sess: &mut Smt2Session,
+         cex_map: &HashMap<String, TermVal>|
+         -> Result<Result<bool, String>, String> {
+            sess.ctx.scopes.push(cex_map.clone());
+            let mut pre_sig = Signal::TRUE;
+            if !precond_cmds.is_empty() {
+                match lower_constraint_list_in_ctx(&mut sess.ctx, &precond_cmds)? {
+                    Ok(sigs) => {
+                        for s in sigs {
+                            pre_sig = sess.ctx.solver.circuit.and(pre_sig, s);
+                        }
+                    }
+                    Err(u) => {
+                        sess.ctx.scopes.pop();
+                        return Ok(Err(u));
+                    }
+                }
+            }
+            if pre_sig == Signal::FALSE {
+                sess.ctx.scopes.pop();
+                return Ok(Ok(false));
+            }
+
+            // Evaluate any leading local `define-fun`s inside `spec_smt2` / `sketch_smt2` into the
+            // lexical scope so they bind to this concrete `cex` without leaking across rounds!
+            for def_cmd in spec_defs.iter().chain(sketch_defs.iter()) {
+                let Some(items) = def_cmd.as_list() else {
+                    continue;
+                };
+                if items.first().and_then(Sexp::sym) != Some("define-fun") || items.len() != 5 {
+                    continue;
+                }
+                let Some(name) = items[1].sym() else {
+                    continue;
+                };
+                if items[2].as_list().is_some_and(|l| l.is_empty()) {
+                    match sess.ctx.lower_term(&items[4]) {
+                        Ok(val) => {
+                            if let Some(top) = sess.ctx.scopes.last_mut() {
+                                top.insert(name.to_string(), val);
+                            }
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            sess.ctx.scopes.pop();
+                            return Ok(Err(u.0));
+                        }
+                        Err(LowerError::Parse(e)) => {
+                            sess.ctx.scopes.pop();
+                            return Err(e);
+                        }
+                    }
+                } else if let Some(u) = exec_helper_defs_in_ctx(&mut sess.ctx, &[def_cmd])? {
+                    sess.ctx.scopes.pop();
+                    return Ok(Err(u));
+                }
+            }
+
+            let spec_val = match sess.ctx.lower_term(spec_expr) {
+                Ok(v) => v,
+                Err(LowerError::Unsupported(u)) => {
+                    sess.ctx.scopes.pop();
+                    return Ok(Err(u.0));
+                }
+                Err(LowerError::Parse(e)) => {
+                    sess.ctx.scopes.pop();
+                    return Err(e);
+                }
+            };
+            let sat_sig = if let Some(sk_expr) = sketch_expr_opt {
+                let sk_val = match sess.ctx.lower_term(sk_expr) {
+                    Ok(v) => v,
+                    Err(LowerError::Unsupported(u)) => {
+                        sess.ctx.scopes.pop();
+                        return Ok(Err(u.0));
+                    }
+                    Err(LowerError::Parse(e)) => {
+                        sess.ctx.scopes.pop();
+                        return Err(e);
+                    }
+                };
+                match sess.ctx.terms_eq(&sk_val, &spec_val) {
+                    Ok(eq) => eq,
+                    Err(LowerError::Unsupported(u)) => {
+                        sess.ctx.scopes.pop();
+                        return Ok(Err(u.0));
+                    }
+                    Err(LowerError::Parse(e)) => {
+                        sess.ctx.scopes.pop();
+                        return Err(e);
+                    }
+                }
+            } else {
+                spec_val.as_bool()?
+            };
+            sess.ctx.scopes.pop();
+
+            // Assert `pre_sig => sat_sig`, i.e. `!pre_sig | sat_sig`.
+            let imp = sess.ctx.solver.circuit.or(pre_sig.inv(), sat_sig);
+            sess.assert_signal(imp);
+            Ok(Ok(true))
+        };
+
+    let mut cex_count = 0usize;
+    let mut seen_cex: HashSet<Vec<String>> = HashSet::new();
+
+    // --- 2. Seed Round 0 (caller seeds + x86-64 edge seeds) ---
+    if req.inputs.is_empty() {
+        let empty = HashMap::new();
+        if let Err(u) = add_cex_constraint(&mut synth_sess, &empty)? {
+            return Ok(CegisSynthResult {
+                status: SolveStatus::Unknown,
+                params: BTreeMap::new(),
+                rounds: 0,
+                cex_count: 0,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: Some(u),
+            });
+        }
+    } else {
+        // Caller-supplied seeds first
+        for seed in &req.seed_inputs {
+            let mut map = HashMap::with_capacity(req.inputs.len());
+            let mut key = Vec::with_capacity(req.inputs.len());
+            let mut complete = true;
+            for inp in &req.inputs {
+                if let Some(raw) = seed.get(&inp.name) {
+                    let tv = parse_const_term_val(raw, inp.width)?;
+                    key.push(const_term_to_canonical_key(&tv));
+                    map.insert(inp.name.clone(), tv);
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete && seen_cex.insert(key) {
+                match add_cex_constraint(&mut synth_sess, &map)? {
+                    Ok(added) => {
+                        if added {
+                            cex_count += 1;
+                        }
+                    }
+                    Err(u) => {
+                        return Ok(CegisSynthResult {
+                            status: SolveStatus::Unknown,
+                            params: BTreeMap::new(),
+                            rounds: 0,
+                            cex_count,
+                            elapsed_us: t0.elapsed().as_micros(),
+                            reason: Some(u),
+                        });
+                    }
+                }
+            }
+        }
+        // Automatic x86-64 edge seeds (up to 4 diverse seeds if caller provided none)
+        if req.seed_inputs.is_empty() {
+            for pat in 0..4usize {
+                let mut map = HashMap::with_capacity(req.inputs.len());
+                let mut key = Vec::with_capacity(req.inputs.len());
+                for (vi, inp) in req.inputs.iter().enumerate() {
+                    let tv = make_edge_const_term(inp.width, pat, vi);
+                    key.push(const_term_to_canonical_key(&tv));
+                    map.insert(inp.name.clone(), tv);
+                }
+                if seen_cex.insert(key) {
+                    match add_cex_constraint(&mut synth_sess, &map)? {
+                        Ok(added) => {
+                            if added {
+                                cex_count += 1;
+                            }
+                        }
+                        Err(u) => {
+                            return Ok(CegisSynthResult {
+                                status: SolveStatus::Unknown,
+                                params: BTreeMap::new(),
+                                rounds: 0,
+                                cex_count,
+                                elapsed_us: t0.elapsed().as_micros(),
+                                reason: Some(u),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 3. Main In-Process CEGIS Loop ---
+    for round in 1..=max_rounds {
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unknown,
+                    params: BTreeMap::new(),
+                    rounds: round - 1,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: Some("timeout".to_string()),
+                });
+            }
+        }
+
+        // 3a. Synthesize candidate `params` from persistent incremental CDCL session
+        let sres = synth_sess.check_sat(rem_ms(deadline), true);
+        match sres.status {
+            SolveStatus::Unsat => {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unsat,
+                    params: BTreeMap::new(),
+                    rounds: round,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: None,
+                });
+            }
+            SolveStatus::Unknown => {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unknown,
+                    params: BTreeMap::new(),
+                    rounds: round,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: sres.reason.or_else(|| Some("timeout".to_string())),
+                });
+            }
+            SolveStatus::Sat => {}
+        }
+
+        // Extract candidate parameter assignment
+        let mut cand_params: BTreeMap<String, ModelVal> = BTreeMap::new();
+        for p in &req.params {
+            let mv = sres.model.get(&p.name).cloned().unwrap_or_else(|| {
+                if p.width == 0 {
+                    ModelVal::Bool(false)
+                } else {
+                    ModelVal::BvHex(bits_to_hex_string(&vec![false; p.width]))
+                }
+            });
+            cand_params.insert(p.name.clone(), mv);
+        }
+
+        // Pure parameter synthesis with no universally quantified inputs is done immediately!
+        if req.inputs.is_empty() {
+            return Ok(CegisSynthResult {
+                status: SolveStatus::Sat,
+                params: cand_params,
+                rounds: round,
+                cex_count,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: None,
+            });
+        }
+
+        // 3b. Constant-specialized verification across ALL `inputs`:
+        //     ∃ inputs. precond(inputs) ∧ (sketch(cand_params, inputs) != spec(inputs))
+        let mut vctx = Smt2Ctx::new();
+        vctx.enable_ring = true;
+        if let Some(u) = exec_helper_defs_in_ctx(&mut vctx, &helper_refs)? {
+            return Ok(CegisSynthResult {
+                status: SolveStatus::Unknown,
+                params: BTreeMap::new(),
+                rounds: round,
+                cex_count,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: Some(u),
+            });
+        }
+        // Bind `cand_params` as exact constants so `sketch` constant-folds completely!
+        for p in &req.params {
+            let cval = model_val_to_const_term(&cand_params[&p.name], p.width)?;
+            vctx.globals.insert(p.name.clone(), cval);
+        }
+        // Declare universally quantified `inputs` as free variables!
+        for inp in &req.inputs {
+            let sort = if inp.width == 0 {
+                DeclSort::Bool
+            } else {
+                DeclSort::BitVec(inp.width)
+            };
+            vctx.declare_var(&inp.name, sort);
+        }
+        if !precond_cmds.is_empty() {
+            match lower_constraint_list_in_ctx(&mut vctx, &precond_cmds)? {
+                Ok(sigs) => vctx.assertions.extend(sigs),
+                Err(u) => {
+                    return Ok(CegisSynthResult {
+                        status: SolveStatus::Unknown,
+                        params: BTreeMap::new(),
+                        rounds: round,
+                        cex_count,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: Some(u),
+                    });
+                }
+            }
+        }
+        if let Some(u) = exec_helper_defs_in_ctx(&mut vctx, &spec_defs)? {
+            return Ok(CegisSynthResult {
+                status: SolveStatus::Unknown,
+                params: BTreeMap::new(),
+                rounds: round,
+                cex_count,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: Some(u),
+            });
+        }
+        if let Some(u) = exec_helper_defs_in_ctx(&mut vctx, &sketch_defs)? {
+            return Ok(CegisSynthResult {
+                status: SolveStatus::Unknown,
+                params: BTreeMap::new(),
+                rounds: round,
+                cex_count,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: Some(u),
+            });
+        }
+        let v_spec = match vctx.lower_term(spec_expr) {
+            Ok(v) => v,
+            Err(LowerError::Unsupported(u)) => {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unknown,
+                    params: BTreeMap::new(),
+                    rounds: round,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: Some(u.0),
+                });
+            }
+            Err(LowerError::Parse(e)) => return Err(e),
+        };
+        let v_bad = if let Some(sk_expr) = sketch_expr_opt {
+            let v_sk = match vctx.lower_term(sk_expr) {
+                Ok(v) => v,
+                Err(LowerError::Unsupported(u)) => {
+                    return Ok(CegisSynthResult {
+                        status: SolveStatus::Unknown,
+                        params: BTreeMap::new(),
+                        rounds: round,
+                        cex_count,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: Some(u.0),
+                    });
+                }
+                Err(LowerError::Parse(e)) => return Err(e),
+            };
+            match vctx.terms_eq(&v_sk, &v_spec) {
+                Ok(eq) => eq.inv(),
+                Err(LowerError::Unsupported(u)) => {
+                    return Ok(CegisSynthResult {
+                        status: SolveStatus::Unknown,
+                        params: BTreeMap::new(),
+                        rounds: round,
+                        cex_count,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: Some(u.0),
+                    });
+                }
+                Err(LowerError::Parse(e)) => return Err(e),
+            }
+        } else {
+            v_spec.as_bool()?.inv()
+        };
+        vctx.assertions.push(v_bad);
+
+        let (v_status, v_model) = if vctx.has_congruence_pairs() {
+            let st = vctx.solve_with_lazy_ackermann(deadline);
+            let m = if st == SolveStatus::Sat {
+                vctx.extract_model_from_sat()
+            } else {
+                BTreeMap::new()
+            };
+            (st, m)
+        } else {
+            let vres = coi_partition_and_solve_opts(
+                &vctx.solver.circuit,
+                &vctx.assertions,
+                deadline,
+                true,
+                req.max_threads,
+                true,
+            );
+            let m = if vres.status == SolveStatus::Sat {
+                vctx.extract_model(&vres.input_model)
+            } else {
+                BTreeMap::new()
+            };
+            (vres.status, m)
+        };
+
+        match v_status {
+            SolveStatus::Unsat => {
+                // Formally verified across ALL inputs!
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Sat,
+                    params: cand_params,
+                    rounds: round,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: None,
+                });
+            }
+            SolveStatus::Unknown => {
+                return Ok(CegisSynthResult {
+                    status: SolveStatus::Unknown,
+                    params: BTreeMap::new(),
+                    rounds: round,
+                    cex_count,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: Some("verification timeout".to_string()),
+                });
+            }
+            SolveStatus::Sat => {
+                // Extract concrete counterexample and add permanently to `synth_sess`!
+                let mut cex_map = HashMap::with_capacity(req.inputs.len());
+                let mut cex_key = Vec::with_capacity(req.inputs.len());
+                for inp in &req.inputs {
+                    let mv = v_model.get(&inp.name).cloned().unwrap_or_else(|| {
+                        if inp.width == 0 {
+                            ModelVal::Bool(false)
+                        } else {
+                            ModelVal::BvHex(bits_to_hex_string(&vec![false; inp.width]))
+                        }
+                    });
+                    let tv = model_val_to_const_term(&mv, inp.width)?;
+                    cex_key.push(const_term_to_canonical_key(&tv));
+                    cex_map.insert(inp.name.clone(), tv);
+                }
+                if !seen_cex.insert(cex_key) {
+                    return Ok(CegisSynthResult {
+                        status: SolveStatus::Unknown,
+                        params: BTreeMap::new(),
+                        rounds: round,
+                        cex_count,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: Some("duplicate counterexample in cegis_synth".to_string()),
+                    });
+                }
+                match add_cex_constraint(&mut synth_sess, &cex_map)? {
+                    Ok(added) => {
+                        if added {
+                            cex_count += 1;
+                        }
+                    }
+                    Err(u) => {
+                        return Ok(CegisSynthResult {
+                            status: SolveStatus::Unknown,
+                            params: BTreeMap::new(),
+                            rounds: round,
+                            cex_count,
+                            elapsed_us: t0.elapsed().as_micros(),
+                            reason: Some(u),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(CegisSynthResult {
+        status: SolveStatus::Unknown,
+        params: BTreeMap::new(),
+        rounds: max_rounds,
+        cex_count,
+        elapsed_us: t0.elapsed().as_micros(),
+        reason: Some(format!("max_rounds ({max_rounds}) reached")),
+    })
+}
