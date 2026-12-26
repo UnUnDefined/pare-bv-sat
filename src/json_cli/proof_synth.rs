@@ -55,8 +55,25 @@ pub(super) fn handle(
         .transpose()?
         .unwrap_or(15_000);
     let (emit, mut budget) = parse_emit_cert_opts(m)?;
-    let base = required(m, "smt2_base")?.as_str()?;
+    let base = required(
+        m,
+        if cmd == "craig_interpolate" {
+            "decls_smt2"
+        } else {
+            "smt2_base"
+        },
+    )?
+    .as_str()?;
     let query = match cmd {
+        "craig_interpolate" => Query::Craig {
+            a: required(m, "a_smt2")?.as_str()?.into(),
+            b: required(m, "b_smt2")?.as_str()?.into(),
+            shared: required(m, "shared_vars")?
+                .as_array()?
+                .iter()
+                .map(|s| s.as_str().map(str::to_owned))
+                .collect::<Result<_, _>>()?,
+        },
         "extract_mus_mcs" => {
             let mode = m
                 .get("mode")
@@ -106,6 +123,12 @@ pub(super) fn handle(
         ("status".into(), Json::Str(r.status.into())),
         ("sat_queries".into(), Json::Int(r.queries as i128)),
     ]);
+    if let Some(i) = r.interpolant {
+        out.insert("interpolant_smt2".into(), Json::Str(i));
+    }
+    if let Some(model) = r.model {
+        out.insert("counterexample".into(), model_json(model));
+    }
     if let Some(reason) = r.reason {
         out.insert("reason".into(), Json::Str(reason));
     }
@@ -155,6 +178,8 @@ pub(super) fn handle(
             let mut fields = Object::new();
             let evbd = match role {
                 "mcs_cert" => "mcs_evbd",
+                "cert_a" => "evbd_a",
+                "cert_b" => "evbd_b",
                 _ => "obligation_evbd",
             };
             insert_obligation_cert_fields_with_blobs(
@@ -184,4 +209,21 @@ pub(super) fn handle(
         Json::Float(start.elapsed().as_secs_f64() * 1000.),
     );
     Ok(Json::Object(out))
+}
+
+pub(super) fn model_json(model: BTreeMap<String, smt::ModelVal>) -> Json {
+    Json::Object(
+        model
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    match v {
+                        smt::ModelVal::Bool(b) => Json::Bool(b),
+                        smt::ModelVal::BvHex(s) => Json::Str(s),
+                    },
+                )
+            })
+            .collect(),
+    )
 }

@@ -980,7 +980,7 @@ fn handle_request_inner(
             m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("discovery_lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("binary_cert_framing_v1".to_string(), Json::Bool(true));
-            for capability in ["mus_mcs_v1", "backbone_equiv_v1"] {
+            for capability in ["mus_mcs_v1", "backbone_equiv_v1", "craig_interpolate_v1"] {
                 m.insert(capability.into(), Json::Bool(true));
             }
             m.insert("lrat_bve_trim_v1".to_string(), Json::Bool(true));
@@ -1828,7 +1828,7 @@ fn handle_request_inner(
             }
             Ok(Json::Object(m))
         }
-        "extract_mus_mcs" | "extract_backbone_equiv" => {
+        "extract_mus_mcs" | "extract_backbone_equiv" | "craig_interpolate" => {
             proof_synth::handle(cmd, obj, framing, &mut blobs)
         }
         "cegis_synth" => {

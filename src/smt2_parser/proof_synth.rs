@@ -1,5 +1,6 @@
 //! Untrusted discovery. Every certificate is rebuilt from the caller's
 //! declarations and a refutation in the original SMT vocabulary.
+mod interpolation;
 use super::*;
 use crate::sat::SatSolver;
 use abduction::{Proof, ProofSession, Stop};
@@ -11,6 +12,11 @@ pub(crate) struct Term {
 }
 
 pub(crate) enum Query {
+    Craig {
+        a: String,
+        b: String,
+        shared: Vec<String>,
+    },
     Subsets {
         terms: Vec<Term>,
         goal: String,
@@ -42,6 +48,8 @@ pub(crate) struct Report {
     pub pairs: Vec<[String; 2]>,
     pub claims: Vec<(&'static str, String)>,
     pub queries: usize,
+    pub interpolant: Option<String>,
+    pub model: Option<BTreeMap<String, ModelVal>>,
 }
 
 pub(crate) fn analyze(base: &str, query: Query, ms: u64) -> Result<Report, String> {
@@ -49,6 +57,9 @@ pub(crate) fn analyze(base: &str, query: Query, ms: u64) -> Result<Report, Strin
     let result = (|| {
         p.load(base)?;
         match query {
+            Query::Craig { a, b, shared } => {
+                interpolation::interpolate(&mut p, base, &a, &b, &shared)
+            }
             Query::Subsets {
                 terms,
                 goal,
