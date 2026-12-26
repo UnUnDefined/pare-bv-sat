@@ -4,7 +4,8 @@
 //! A node's clause blocks its input prefix, conditional on any gate values
 //! inherited from its parent. Leaves close against falsified assertions.
 //! An internal node propagates the inherited values its children need, then
-//! resolves their clauses on the next input. The root has no inherited gates.
+//! uses one child's clause to force the next input and replays its sibling
+//! directly. The root has no inherited gates.
 
 use super::{
     CanonicalCnf, GateDef, Instant, Lit, LratState, SatSolver, compute_active_gate_coi,
@@ -150,7 +151,8 @@ fn run(
     let mut needed = vec![0u64; n];
     let mut hints = vec![Vec::new(); 2 * leaves];
     let mut cuts = vec![Vec::new(); 2 * leaves];
-    let mut ids = vec![0; 2 * leaves];
+    let mut inline = vec![0; 2 * leaves];
+    let mut chain = Vec::new();
 
     // Heap indices 1..2*leaves, with bit zero reserved for the absent parent.
     let nodes = (u64::MAX >> (64 - 2 * leaves)) & !1;
@@ -247,16 +249,27 @@ fn run(
             }
         }
         for &(lit, id) in fixed {
-            push_hint(&mut hints, needed[lit.var()], id);
+            // A unit may be needed in several nodes on the same path. Hoist
+            // it just like a gate so an inlined child never repeats a hint.
+            let mask = lift(lit.var(), needed[lit.var()], &false_at, &mut cuts);
+            push_hint(&mut hints, mask, id);
         }
-        for node in (1..2 * leaves).rev() {
-            hints[node].reverse();
-            if node < leaves {
-                hints[node].extend_from_slice(&ids[node * 2..node * 2 + 2]);
-            }
-            ids[node] = proof.log_add(&cuts[node], &hints[node]);
+        // Under the parent's assumptions, the smaller child clause is
+        // unit on the split variable. Its sibling can continue the same
+        // RUP chain, saving the larger cut and a separate resolution step.
+        for node in (1..leaves).rev() {
+            let left = 2 * node;
+            let right = left + 1;
+            let (keep, skip) = if cuts[left].len() <= cuts[right].len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let id = emit(proof, keep, &cuts, &hints, &inline, &mut chain);
+            hints[node].insert(0, id);
+            inline[node] = skip;
         }
-        roots.push(ids[1]);
+        roots.push(emit(proof, 1, &cuts, &hints, &inline, &mut chain));
         if proof.budget_exceeded || proof.body.len() > budget {
             return None;
         }
@@ -275,6 +288,25 @@ fn run(
         roots.truncate(roots.len() / 2);
     }
     (!proof.budget_exceeded && proof.body.len() <= budget).then_some(roots[0])
+}
+
+/// Gate hints were collected in reverse topological order within each
+/// node. A path contains at most six nodes (one 32-leaf batch).
+fn emit(
+    proof: &mut LratState,
+    mut node: usize,
+    cuts: &[Vec<Lit>],
+    hints: &[Vec<u64>],
+    inline: &[usize],
+    chain: &mut Vec<u64>,
+) -> u64 {
+    let clause = &cuts[node];
+    chain.clear();
+    while node != 0 {
+        chain.extend(hints[node].iter().rev());
+        node = inline[node];
+    }
+    proof.log_add(clause, chain)
 }
 
 /// Visit one forcing clause per lane, in canonical order. A binary clause

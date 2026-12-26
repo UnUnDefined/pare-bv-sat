@@ -1353,7 +1353,11 @@ fn certified_input_tree_checks_all_leaves_and_falls_back_on_sat_or_budget() {
         assert_eq!(result.solve.status, SolveStatus::Unsat);
         let CertOutcome::Certified(art) = result.cert else { panic!("missing tree proof") };
         assert!(art.num_vars >= 4_000);
-        assert!(art.num_steps >= (2 << width) - 1);
+        // One clause per leaf, then resolve the roots of the 32-leaf batches.
+        let leaves = 1u64 << width;
+        let additions = leaves + leaves.div_ceil(32) - 1;
+        // The final trimming pass may also batch deletions.
+        assert!((additions..=additions + additions / 32).contains(&art.num_steps));
         if let Some(chk) = checker.as_mut() {
             chk.verify(&slab, &art.bytes).unwrap();
             assert!(chk.verify(&build(width, true), &art.bytes).is_err());
@@ -1439,7 +1443,7 @@ fn certified_shift_guard_needs_both_the_overflow_and_in_range_proofs() {
     };
     let result = solve(&slab);
     let CertOutcome::Certified(art) = result.cert else { panic!("missing shift proof") };
-    assert_eq!(art.num_steps, 1 + 2 * 64 - 1);
+    assert_eq!(art.num_steps, 1 + 64 + 1);
     if let Some(mut checker) = ExternalChecker::try_spawn() {
         checker.verify(&slab, &art.bytes).unwrap();
     }
