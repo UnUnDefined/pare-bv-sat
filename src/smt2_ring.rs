@@ -79,6 +79,21 @@ impl U256 {
         Some(Self { hi, lo })
     }
 
+    pub fn to_bv(self, width: usize) -> Bv {
+        let mut bits = Vec::with_capacity(width);
+        for i in 0..width {
+            let bit = if i < 128 {
+                ((self.lo >> i) & 1) != 0
+            } else if i < 256 {
+                ((self.hi >> (i - 128)) & 1) != 0
+            } else {
+                false
+            };
+            bits.push(Signal::from_bool(bit));
+        }
+        Bv { bits }
+    }
+
     #[inline]
     pub fn is_zero(self) -> bool {
         self.hi == 0 && self.lo == 0
@@ -355,6 +370,33 @@ impl UInterval {
         }
     }
 
+    pub fn udiv(a: Self, b: Self, width: usize) -> Self {
+        if b.lo.is_zero() {
+            return Self::full(width);
+        }
+        if width <= 128 && a.hi.hi == 0 && b.hi.hi == 0 {
+            let lo = a.lo.lo / b.hi.lo;
+            let hi = a.hi.lo / b.lo.lo;
+            return Self {
+                lo: U256::from_u128(lo),
+                hi: U256::from_u128(hi),
+            };
+        }
+        Self {
+            lo: U256::ZERO,
+            hi: a.hi,
+        }
+    }
+
+    pub fn urem(a: Self, b: Self, _width: usize) -> Self {
+        let hi = if b.lo.is_zero() {
+            a.hi
+        } else {
+            a.hi.min(b.hi.wrapping_sub(U256::ONE))
+        };
+        Self { lo: U256::ZERO, hi }
+    }
+
     pub fn join(a: Self, b: Self) -> Self {
         Self {
             lo: a.lo.min(b.lo),
@@ -433,7 +475,7 @@ impl UInterval {
     }
 }
 
-const MAX_RING_TERMS: usize = 64;
+const MAX_RING_TERMS: usize = 256;
 
 /// Exact polynomial in `Z / 2^width Z` (`1 <= width <= 256`) over sorted monomials of atom IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,6 +712,25 @@ impl RingPoly {
         })
     }
 
+    /// Return `Some(c)` if this polynomial is identically equal to constant `c`.
+    pub fn as_const(&self) -> Option<U256> {
+        if self.terms.is_empty() {
+            Some(U256::ZERO)
+        } else if self.terms.len() == 1 {
+            self.terms.get(&Vec::new()).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Canonical key ignoring `no_uoverflow` so algebraically identical polynomials unify in O(1).
+    pub fn canonical_key(&self) -> (usize, Vec<(Vec<u32>, U256)>) {
+        (
+            self.width,
+            self.terms.iter().map(|(m, &c)| (m.clone(), c)).collect(),
+        )
+    }
+
     /// Check if `self - other` is a known constant (`Some(0)` => identically equal,
     /// `Some(nonzero)` => identically distinct!).
     pub fn diff_const(&self, other: &Self) -> Option<U256> {
@@ -745,6 +806,10 @@ pub struct RingTable {
     bool_atoms: HashSet<u32>,
     /// Map `(src_id)` -> `(src_bits, src_poly, src_interval)` for carry-chain recombination in `concat`.
     sources: Vec<(Vec<Signal>, Option<RingPoly>, Option<UInterval>)>,
+    /// Exact algebraic CSE table: canonical `(width, terms)` -> first lowered `Bv` representative.
+    /// Unifies ring-equivalent sub-expressions (e.g. `x - y*c` vs `x + y*(-c)`) BEFORE non-ring ops
+    /// like `bvashr`, `bvlshr`, `ite`, or `bvmul`!
+    poly_canon: HashMap<(usize, Vec<(Vec<u32>, U256)>), Bv>,
 }
 
 impl RingTable {
@@ -754,7 +819,22 @@ impl RingTable {
             atom_to_bits: Vec::new(),
             bool_atoms: HashSet::new(),
             sources: Vec::new(),
+            poly_canon: HashMap::new(),
         }
+    }
+
+    pub fn lookup_poly(&self, poly: &RingPoly) -> Option<Bv> {
+        if poly.terms.len() > MAX_RING_TERMS {
+            return None;
+        }
+        self.poly_canon.get(&poly.canonical_key()).cloned()
+    }
+
+    pub fn register_poly(&mut self, poly: &RingPoly, bv: &Bv) {
+        if poly.terms.len() > MAX_RING_TERMS || self.poly_canon.len() >= 16_384 {
+            return;
+        }
+        self.poly_canon.entry(poly.canonical_key()).or_insert_with(|| bv.clone());
     }
 
     pub fn atom_for(&mut self, bv: &Bv) -> u32 {
@@ -855,10 +935,10 @@ impl RingTable {
         if pt.width != pe.width {
             return None;
         }
-        if pt == pe {
+        if pt.diff_const(pe) == Some(U256::ZERO) {
             return Some(pt.clone());
         }
-        if pt.terms.len() > 16 || pe.terms.len() > 16 {
+        if pt.terms.len() > 32 || pe.terms.len() > 32 {
             return None;
         }
         let diff = pt.sub(pe, false)?;

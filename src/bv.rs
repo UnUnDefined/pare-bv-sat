@@ -715,6 +715,49 @@ impl BvSolver {
             return self.bv_shl_const_raw(x, set_positions[0]);
         }
 
+        // Sign-negation canonicalization: if `c` is signed-negative (`MSB == 1`, and != 2^(w-1)
+        // since single-bit constants already returned above), canonicalize `x * c` as `-(x * (-c))`.
+        // Unifies scalar/AVX2 opposite-sign constant multiplies and shrinks dense negative constants.
+        if w >= 2 && c_bits[w - 1] {
+            let neg_c = twos_complement_bits(c_bits);
+            let pos_prod = self.bv_mul_const_bits(x, &neg_c);
+            return self.bv_neg(&pos_prod);
+        }
+
+        // Narrow sign-extended operand folding:
+        // For `x = sext_k(y)` (`1 <= k < w`), `x == x_lo - s * 2^(k-1) (mod 2^w)`, so
+        // `x * c == x_lo * c + s * (-(c << (k - 1)) mod 2^w)` — 1 sign row instead of `(w-k+1)*popcount(c)`.
+        if let OperandExt::Signed(k) = detect_extension(x) {
+            if k >= 1 && k < w {
+                let s = x.bits[k - 1];
+                let mut cols: Vec<Vec<Signal>> = vec![Vec::new(); w];
+                for &shift in &set_positions {
+                    let lim = (k - 1).min(w - shift);
+                    for j in 0..lim {
+                        if x.bits[j] != Signal::FALSE {
+                            cols[shift + j].push(x.bits[j]);
+                        }
+                    }
+                }
+                if s != Signal::FALSE {
+                    let mut shifted_c = vec![false; w];
+                    for &shift in &set_positions {
+                        let pos = shift + (k - 1);
+                        if pos < w {
+                            shifted_c[pos] = true;
+                        }
+                    }
+                    let neg_shifted = twos_complement_bits(&shifted_c);
+                    for (pos, &bit) in neg_shifted.iter().enumerate() {
+                        if bit {
+                            cols[pos].push(s);
+                        }
+                    }
+                }
+                return self.compress_columns(cols);
+            }
+        }
+
         let mut cols: Vec<Vec<Signal>> = vec![Vec::new(); w];
         for shift in set_positions {
             for j in 0..(w - shift) {
@@ -1492,4 +1535,16 @@ pub fn concrete_counterexample(
         }
     }
     None
+}
+
+/// Arbitrary-width LSB-first two's complement negation (`-c mod 2^w`).
+fn twos_complement_bits(bits: &[bool]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(bits.len());
+    let mut carry = true;
+    for &b in bits {
+        let inv = !b;
+        out.push(inv ^ carry);
+        carry = inv && carry;
+    }
+    out
 }

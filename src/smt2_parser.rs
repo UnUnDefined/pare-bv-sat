@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::aig::{Gate, Signal, coi_partition_and_solve_mt, eval_sig_sim, simulate_circuit_256};
+use crate::aig::{
+    Gate, Signal, coi_partition_and_solve_opts, eval_sig_sim, simulate_circuit_256,
+};
 use crate::bv::{Bv, BvSolver, bits_to_hex_string};
 use crate::sat::{Lit, SolveStatus};
 use crate::smt2_ring::{BvMeta, RingPoly, RingTable, U256, UInterval};
@@ -18,6 +20,27 @@ use crate::smt2_ring::{BvMeta, RingPoly, RingTable, U256, UInterval};
 pub enum ModelVal {
     Bool(bool),
     BvHex(String),
+}
+
+/// Controls wave-leveled lane coalescing in `build_cut_plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutPlanOptions {
+    /// Max independent wide (`>= 32`-bit) lane cuts to coalesce into one wave script.
+    /// Default: `1` (optimal for in-process solvers); pass `2`–`4` for subprocess-based solvers
+    /// to cut process-spawn overhead on AVX-512 (`16×32`) proofs!
+    pub coalesce_lane_group: usize,
+    /// Optional soft cap on total cut-plan lemma scripts (`0` = auto). When `> 0`, widens lane
+    /// grouping as needed to stay near this step budget.
+    pub coalesce_max_steps: usize,
+}
+
+impl Default for CutPlanOptions {
+    fn default() -> Self {
+        Self {
+            coalesce_lane_group: 1,
+            coalesce_max_steps: 0,
+        }
+    }
 }
 
 /// An untrusted structural/simulation-discovered cut lemma `(= lhs rhs)` ordered
@@ -434,6 +457,16 @@ struct Smt2Ctx {
     /// Set true while lowering top-level var-vs-const precondition assertions so SAT models
     /// always keep those constraints enforced!
     bypass_interval_cmp: bool,
+    /// Memoize `(a, b) -> (q, r)` for `bvudiv`/`bvurem` and `bvsdiv`/`bvsrem`.
+    udiv_cache: HashMap<(Vec<Signal>, Vec<Signal>), (Bv, Bv)>,
+    sdiv_cache: HashMap<(Vec<Signal>, Vec<Signal>), (Bv, Bv)>,
+    /// Exact quotient-remainder inverse table: `(q.bits, d.bits) -> (a, r)` so `bvmul(q, d)`
+    /// collapses directly to `bvsub(a, r)` without building a Wallace multiplier!
+    div_mul_shortcuts: HashMap<(Vec<Signal>, Vec<Signal>), (Bv, Bv)>,
+    /// Non-overflowing product provenance: `(q * d).bits -> (q, d, no_uoverflow)`.
+    mul_provenance: HashMap<Vec<Signal>, (Bv, Bv, bool)>,
+    /// Non-overflowing multiply-add provenance: `(q * d + r).bits -> (q, d, r, no_uoverflow)`.
+    mul_add_provenance: HashMap<Vec<Signal>, (Bv, Bv, Bv, bool)>,
 }
 
 impl Smt2Ctx {
@@ -461,6 +494,11 @@ impl Smt2Ctx {
             word_cut_deadline: None,
             var_bounds: HashMap::new(),
             bypass_interval_cmp: false,
+            udiv_cache: HashMap::new(),
+            sdiv_cache: HashMap::new(),
+            div_mul_shortcuts: HashMap::new(),
+            mul_provenance: HashMap::new(),
+            mul_add_provenance: HashMap::new(),
         }
     }
 
@@ -497,8 +535,49 @@ impl Smt2Ctx {
             && bv.width() <= 256
             && (meta.poly.is_some() || meta.interval.is_some() || meta.slice_of.is_some())
         {
+            if let Some(ref p) = meta.poly {
+                self.ring.register_poly(p, bv);
+            }
             self.bv_meta.insert(bv.bits.clone(), meta);
         }
+    }
+
+    /// Exact algebraic CSE via `RingTable::poly_canon`:
+    /// if `poly` is a known constant or already has a canonical lowered `Bv` representative,
+    /// return it directly (merging tighter interval / `no_uoverflow` metadata) with zero extra gates!
+    fn try_ring_canon(&mut self, poly: &RingPoly, interval: Option<UInterval>) -> Option<Bv> {
+        if !self.enable_ring || poly.width > 256 {
+            return None;
+        }
+        if let Some(c) = poly.as_const() {
+            let cbv = c.to_bv(poly.width);
+            self.record_meta(
+                &cbv,
+                BvMeta {
+                    interval: Some(UInterval::exact(c)),
+                    poly: Some(RingPoly::constant(poly.width, c)),
+                    slice_of: None,
+                    src_id: None,
+                },
+            );
+            return Some(cbv);
+        }
+        let rep = self.ring.lookup_poly(poly)?;
+        if let Some(existing) = self.bv_meta.get_mut(&rep.bits) {
+            if let (Some(iv_old), Some(iv_new)) = (existing.interval, interval) {
+                let lo = iv_old.lo.max(iv_new.lo);
+                let hi = iv_old.hi.min(iv_new.hi);
+                if lo <= hi {
+                    existing.interval = Some(UInterval { lo, hi });
+                }
+            }
+            if poly.no_uoverflow {
+                if let Some(ref mut ep) = existing.poly {
+                    ep.no_uoverflow = true;
+                }
+            }
+        }
+        Some(rep)
     }
 
     fn extend_sim_nodes(&mut self) {
@@ -1430,15 +1509,31 @@ impl Smt2Ctx {
                 }
                 let a = self.lower_term(&args[0])?;
                 let ab = a.as_bv()?;
-                let res = ab.bit_not();
-                if self.enable_ring && res.width() <= 256 {
+                let w = ab.width();
+                if self.enable_ring && w <= 256 {
                     let ma = self.get_meta(ab);
-                    let poly = ma
-                        .poly
-                        .as_ref()
-                        .and_then(|p| p.bit_not())
-                        .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
-                    let iv = UInterval::full(res.width()).tighten_known_bits(&res);
+                    if let Some(p) = ma.poly.as_ref().and_then(|p| p.bit_not()) {
+                        if let Some(rep) = self.try_ring_canon(&p, None) {
+                            return Ok(TermVal::Bv(rep));
+                        }
+                        let res = ab.bit_not();
+                        let iv = UInterval::full(w).tighten_known_bits(&res);
+                        self.record_meta(
+                            &res,
+                            BvMeta {
+                                interval: Some(iv),
+                                poly: Some(p),
+                                slice_of: None,
+                                src_id: None,
+                            },
+                        );
+                        return Ok(TermVal::Bv(res));
+                    }
+                }
+                let res = ab.bit_not();
+                if self.enable_ring && w <= 256 {
+                    let iv = UInterval::full(w).tighten_known_bits(&res);
+                    let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
                     self.record_meta(
                         &res,
                         BvMeta {
@@ -1457,14 +1552,31 @@ impl Smt2Ctx {
                 }
                 let a = self.lower_term(&args[0])?;
                 let ab = a.as_bv()?;
-                let res = self.solver.bv_neg(ab);
-                if self.enable_ring && res.width() <= 256 {
+                let w = ab.width();
+                if self.enable_ring && w <= 256 {
                     let ma = self.get_meta(ab);
-                    let poly = ma
-                        .poly
-                        .map(|p| p.neg())
-                        .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
-                    let iv = UInterval::full(res.width()).tighten_known_bits(&res);
+                    if let Some(p) = ma.poly.map(|p| p.neg()) {
+                        if let Some(rep) = self.try_ring_canon(&p, None) {
+                            return Ok(TermVal::Bv(rep));
+                        }
+                        let res = self.solver.bv_neg(ab);
+                        let iv = UInterval::full(w).tighten_known_bits(&res);
+                        self.record_meta(
+                            &res,
+                            BvMeta {
+                                interval: Some(iv),
+                                poly: Some(p),
+                                slice_of: None,
+                                src_id: None,
+                            },
+                        );
+                        return Ok(TermVal::Bv(res));
+                    }
+                }
+                let res = self.solver.bv_neg(ab);
+                if self.enable_ring && w <= 256 {
+                    let iv = UInterval::full(w).tighten_known_bits(&res);
+                    let poly = Some(RingPoly::atom(w, self.ring.atom_for(&res)));
                     self.record_meta(
                         &res,
                         BvMeta {
@@ -1479,17 +1591,7 @@ impl Smt2Ctx {
             }
 
             // --- Associative / Binary BV operators with Ring + Interval tracking ---
-            "bvadd" => self.fold_bv_meta(args, |s, a, b| s.bv_add_carry(a, b, Signal::FALSE).0, |ma, mb, w| {
-                let (iv, no_ovf) = match (ma.interval, mb.interval) {
-                    (Some(ia), Some(ib)) => UInterval::add(ia, ib, w),
-                    _ => (UInterval::full(w), false),
-                };
-                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
-                    (Some(pa), Some(pb)) => pa.add(pb, no_ovf),
-                    _ => None,
-                };
-                BvMeta { interval: Some(iv), poly, slice_of: None, src_id: None }
-            }),
+            "bvadd" => self.lower_bvadd(args),
             "bvsub" => self.fold_bv_meta(args, |s, a, b| s.bv_sub_borrow(a, b).0, |ma, mb, w| {
                 let (iv, no_ovf) = match (ma.interval, mb.interval) {
                     (Some(ia), Some(ib)) => UInterval::sub(ia, ib, w),
@@ -1518,7 +1620,53 @@ impl Smt2Ctx {
                         rb = self.try_canonicalize_word(rb, 16, 128, 4_000);
                     }
                     let w = acc.width();
-                    let next = self.solver.bv_mul(&acc, &rb);
+
+                    // Exact quotient-remainder inverse shortcut (100% unconditional even for d == 0!):
+                    // `bvudiv(num, d) * d == num - bvurem(num, d)` and `bvsdiv(num, d) * d == num - bvsrem(num, d)`.
+                    let div_hit = self
+                        .div_mul_shortcuts
+                        .get(&(acc.bits.clone(), rb.bits.clone()))
+                        .or_else(|| self.div_mul_shortcuts.get(&(rb.bits.clone(), acc.bits.clone())))
+                        .cloned();
+                    if let Some((num_bv, rem_bv)) = div_hit {
+                        let next = self.solver.bv_sub_borrow(&num_bv, &rem_bv).0;
+                        if self.enable_ring && w <= 256 {
+                            let mn = self.get_meta(&num_bv);
+                            let mr = self.get_meta(&rem_bv);
+                            let poly = match (mn.poly.as_ref(), mr.poly.as_ref()) {
+                                (Some(pn), Some(pr)) => pn.sub(pr, false),
+                                _ => None,
+                            };
+                            let iv = mn
+                                .interval
+                                .map(|in_iv| UInterval { lo: U256::ZERO, hi: in_iv.hi })
+                                .unwrap_or_else(|| UInterval::full(w))
+                                .tighten_known_bits(&next);
+                            if let Some(ref p) = poly {
+                                if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                                    acc = rep;
+                                    continue;
+                                }
+                            }
+                            let poly = poly
+                                .or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+                            self.record_meta(
+                                &next,
+                                BvMeta {
+                                    interval: Some(iv),
+                                    poly,
+                                    slice_of: None,
+                                    src_id: None,
+                                },
+                            );
+                        }
+                        acc = next;
+                        continue;
+                    }
+
+                    // Compute RingPoly BEFORE Wallace bit-blasting so algebraically equivalent
+                    // products unify in O(1) without constructing a 64×64 multiplier!
+                    let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
                     if self.enable_ring && w <= 256 {
                         let ma = self.get_meta(&acc);
                         let mb = self.get_meta(&rb);
@@ -1529,8 +1677,28 @@ impl Smt2Ctx {
                         let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
                             (Some(pa), Some(pb)) => self.ring.mul_poly(pa, pb, no_ovf),
                             _ => None,
+                        };
+                        if let Some(ref p) = poly {
+                            if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                                if no_ovf {
+                                    self.mul_provenance
+                                        .insert(rep.bits.clone(), (acc.clone(), rb.clone(), true));
+                                }
+                                acc = rep;
+                                continue;
+                            }
                         }
-                        .or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+                        pre_meta = Some((iv, no_ovf, poly));
+                    }
+
+                    let next = self.solver.bv_mul(&acc, &rb);
+                    if let Some((iv, no_ovf, poly)) = pre_meta {
+                        if no_ovf {
+                            self.mul_provenance
+                                .insert(next.bits.clone(), (acc.clone(), rb.clone(), true));
+                        }
+                        let poly =
+                            poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
                         self.record_meta(
                             &next,
                             BvMeta {
@@ -1563,10 +1731,10 @@ impl Smt2Ctx {
             "bvnand" => self.bin_bv(args, |s, a, b| s.bv_and(a, b).bit_not()),
             "bvnor" => self.bin_bv(args, |s, a, b| s.bv_or(a, b).bit_not()),
             "bvxnor" => self.bin_bv(args, |s, a, b| s.bv_xor(a, b).bit_not()),
-            "bvudiv" => self.bin_bv(args, |s, a, b| s.bv_udiv_urem(a, b).0),
-            "bvurem" => self.bin_bv(args, |s, a, b| s.bv_udiv_urem(a, b).1),
-            "bvsdiv" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).0),
-            "bvsrem" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).1),
+            "bvudiv" => self.lower_udiv_or_urem(args, true),
+            "bvurem" => self.lower_udiv_or_urem(args, false),
+            "bvsdiv" => self.lower_sdiv_or_srem(args, true),
+            "bvsrem" => self.lower_sdiv_or_srem(args, false),
             "bvsmod" => self.bin_bv(args, |s, a, b| s.bv_smod(a, b)),
             // Strict SMT-LIB2 shift semantics (`shift >= width => 0 / sign-fill`)!
             "bvshl" => {
@@ -1580,16 +1748,22 @@ impl Smt2Ctx {
                 if ab.width() != bb.width() {
                     return Err(LowerError::Parse("BV operand width mismatch".to_string()));
                 }
-                let res = self.solver.bv_shl_smt2(ab, bb);
-                if self.enable_ring && res.width() <= 256 {
+                let w = ab.width();
+                if self.enable_ring && w <= 256 {
                     if let Some(sh) = bb.as_const() {
-                        let sh_usize = sh.min(res.width() as u64) as usize;
+                        let sh_usize = sh.min(w as u64) as usize;
                         let ma = self.get_meta(ab);
                         let (iv, no_ovf) = match ma.interval {
-                            Some(ia) => UInterval::shl_const(ia, sh_usize, res.width()),
-                            None => (UInterval::full(res.width()), false),
+                            Some(ia) => UInterval::shl_const(ia, sh_usize, w),
+                            None => (UInterval::full(w), false),
                         };
                         let poly = ma.poly.map(|p| p.shl_const(sh_usize, no_ovf));
+                        if let Some(ref p) = poly {
+                            if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                                return Ok(TermVal::Bv(rep));
+                            }
+                        }
+                        let res = self.solver.bv_shl_smt2(ab, bb);
                         self.record_meta(
                             &res,
                             BvMeta {
@@ -1599,9 +1773,10 @@ impl Smt2Ctx {
                                 src_id: None,
                             },
                         );
+                        return Ok(TermVal::Bv(res));
                     }
                 }
-                Ok(TermVal::Bv(res))
+                Ok(TermVal::Bv(self.solver.bv_shl_smt2(ab, bb)))
             }
             "bvlshr" => {
                 if args.len() != 2 {
@@ -1765,20 +1940,27 @@ impl Smt2Ctx {
                     // Algebraic collapse: if both branches have the identical mod-2^w RingPoly,
                     // `ite(c, tb, eb) == tb` with 0 mux gates!
                     if let (Some(pt), Some(pe)) = (mt.poly.as_ref(), me.poly.as_ref()) {
-                        if pt == pe {
+                        if pt.diff_const(pe) == Some(U256::ZERO) {
                             return Ok(TermVal::Bv(tb.clone()));
                         }
                     }
-                    let res = self.solver.bv_ite(c, tb, eb);
-                    let interval = match (mt.interval, me.interval) {
-                        (Some(it), Some(ie)) => Some(UInterval::join(it, ie).tighten_known_bits(&res)),
-                        _ => Some(UInterval::full(res.width()).tighten_known_bits(&res)),
-                    };
-                    let poly = match (mt.poly.as_ref(), me.poly.as_ref()) {
+                    let poly_opt = match (mt.poly.as_ref(), me.poly.as_ref()) {
                         (Some(pt), Some(pe)) => self.ring.ite_poly(c, pt, pe),
                         _ => None,
+                    };
+                    let joined_iv = match (mt.interval, me.interval) {
+                        (Some(it), Some(ie)) => Some(UInterval::join(it, ie)),
+                        _ => Some(UInterval::full(tb.width())),
+                    };
+                    if let Some(ref p) = poly_opt {
+                        if let Some(rep) = self.try_ring_canon(p, joined_iv) {
+                            return Ok(TermVal::Bv(rep));
+                        }
                     }
-                    .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
+                    let res = self.solver.bv_ite(c, tb, eb);
+                    let interval = joined_iv.map(|iv| iv.tighten_known_bits(&res));
+                    let poly = poly_opt
+                        .or_else(|| Some(RingPoly::atom(res.width(), self.ring.atom_for(&res))));
                     self.record_meta(
                         &res,
                         BvMeta {
@@ -1964,6 +2146,205 @@ impl Smt2Ctx {
         }
     }
 
+    fn lower_bvadd(&mut self, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
+        if args.len() < 2 {
+            return Err(LowerError::Parse("bvadd expects >= 2 args".to_string()));
+        }
+        let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
+        for a in &args[1..] {
+            let rhs = self.lower_term(a)?;
+            let rb = rhs.as_bv()?;
+            if acc.width() != rb.width() {
+                return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+            }
+            let w = acc.width();
+            let mut pre_meta: Option<(UInterval, bool, Option<RingPoly>)> = None;
+            if self.enable_ring && w <= 256 {
+                let ma = self.get_meta(&acc);
+                let mb = self.get_meta(rb);
+                let (iv, no_ovf) = match (ma.interval, mb.interval) {
+                    (Some(ia), Some(ib)) => UInterval::add(ia, ib, w),
+                    _ => (UInterval::full(w), false),
+                };
+                let poly = match (ma.poly.as_ref(), mb.poly.as_ref()) {
+                    (Some(pa), Some(pb)) => pa.add(pb, no_ovf),
+                    _ => None,
+                };
+                if let Some(ref p) = poly {
+                    if let Some(rep) = self.try_ring_canon(p, Some(iv)) {
+                        if no_ovf {
+                            self.record_mul_add_prov(&acc, rb, &rep);
+                        }
+                        acc = rep;
+                        continue;
+                    }
+                }
+                pre_meta = Some((iv, no_ovf, poly));
+            }
+            let next = self.solver.bv_add_carry(&acc, rb, Signal::FALSE).0;
+            if let Some((iv, no_ovf, poly)) = pre_meta {
+                if no_ovf {
+                    self.record_mul_add_prov(&acc, rb, &next);
+                }
+                let poly = poly.or_else(|| Some(RingPoly::atom(w, self.ring.atom_for(&next))));
+                self.record_meta(
+                    &next,
+                    BvMeta {
+                        interval: Some(iv.tighten_known_bits(&next)),
+                        poly,
+                        slice_of: None,
+                        src_id: None,
+                    },
+                );
+            }
+            acc = next;
+        }
+        Ok(TermVal::Bv(acc))
+    }
+
+    fn record_mul_add_prov(&mut self, a: &Bv, b: &Bv, sum: &Bv) {
+        if let Some((q, d, true)) = self.mul_provenance.get(&a.bits).cloned() {
+            self.mul_add_provenance
+                .insert(sum.bits.clone(), (q, d, b.clone(), true));
+        } else if let Some((q, d, true)) = self.mul_provenance.get(&b.bits).cloned() {
+            self.mul_add_provenance
+                .insert(sum.bits.clone(), (q, d, a.clone(), true));
+        }
+    }
+
+    fn lower_udiv_or_urem(
+        &mut self,
+        args: &[Sexp<'_>],
+        want_quot: bool,
+    ) -> Result<TermVal, LowerError> {
+        if args.len() != 2 {
+            return Err(LowerError::Parse("binary BV op expects 2 args".to_string()));
+        }
+        let a = self.lower_term(&args[0])?.as_bv()?.clone();
+        let b = self.lower_term(&args[1])?.as_bv()?.clone();
+        if a.width() != b.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let w = a.width();
+
+        // Exact self-division shortcut: `a / a == ite(a == 0, all_ones, 1)`, `a % a == 0`.
+        if a.bits == b.bits {
+            if !want_quot {
+                return Ok(TermVal::Bv(Bv::zero(w)));
+            }
+            let zero = Bv::zero(w);
+            let is_z = self.solver.bv_eq(&b, &zero);
+            let all_ones = Bv::all_ones(w);
+            let mut one_bits = vec![Signal::FALSE; w];
+            one_bits[0] = Signal::TRUE;
+            let one = Bv { bits: one_bits };
+            return Ok(TermVal::Bv(self.solver.bv_ite(is_z, &all_ones, &one)));
+        }
+
+        // Exact unsigned interval & Euclidean quotient-remainder shortcuts (100% sound!).
+        if self.enable_ring && w <= 256 {
+            let ma = self.get_meta(&a);
+            let mb = self.get_meta(&b);
+            if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                if UInterval::provably_ult(ia, ib) == Some(true) {
+                    // `0 <= a < b` implies `b > 0`, `a / b == 0`, `a % b == a`!
+                    return Ok(TermVal::Bv(if want_quot { Bv::zero(w) } else { a }));
+                }
+                if !ib.lo.is_zero() {
+                    // `b >= 1` is guaranteed!
+                    if let Some((q0, d0, true)) = self.mul_provenance.get(&a.bits).cloned() {
+                        if d0.bits == b.bits {
+                            return Ok(TermVal::Bv(if want_quot { q0 } else { Bv::zero(w) }));
+                        }
+                        if q0.bits == b.bits {
+                            return Ok(TermVal::Bv(if want_quot { d0 } else { Bv::zero(w) }));
+                        }
+                    }
+                    if let Some((q0, d0, r0, true)) = self.mul_add_provenance.get(&a.bits).cloned()
+                    {
+                        let mr = self.get_meta(&r0);
+                        if let Some(ir) = mr.interval {
+                            if UInterval::provably_ult(ir, ib) == Some(true) {
+                                if d0.bits == b.bits {
+                                    return Ok(TermVal::Bv(if want_quot { q0 } else { r0 }));
+                                }
+                                if q0.bits == b.bits {
+                                    return Ok(TermVal::Bv(if want_quot { d0 } else { r0 }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let key = (a.bits.clone(), b.bits.clone());
+        let (q, r) = if let Some(cached) = self.udiv_cache.get(&key) {
+            cached.clone()
+        } else {
+            let (q, r) = self.solver.bv_udiv_urem(&a, &b);
+            self.udiv_cache.insert(key, (q.clone(), r.clone()));
+            self.div_mul_shortcuts
+                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
+            if self.enable_ring && w <= 256 {
+                let ma = self.get_meta(&a);
+                let mb = self.get_meta(&b);
+                if let (Some(ia), Some(ib)) = (ma.interval, mb.interval) {
+                    let iq = UInterval::udiv(ia, ib, w).tighten_known_bits(&q);
+                    let ir = UInterval::urem(ia, ib, w).tighten_known_bits(&r);
+                    let pq = Some(RingPoly::atom(w, self.ring.atom_for(&q)));
+                    let pr = Some(RingPoly::atom(w, self.ring.atom_for(&r)));
+                    self.record_meta(
+                        &q,
+                        BvMeta {
+                            interval: Some(iq),
+                            poly: pq,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                    self.record_meta(
+                        &r,
+                        BvMeta {
+                            interval: Some(ir),
+                            poly: pr,
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+            }
+            (q, r)
+        };
+        Ok(TermVal::Bv(if want_quot { q } else { r }))
+    }
+
+    fn lower_sdiv_or_srem(
+        &mut self,
+        args: &[Sexp<'_>],
+        want_quot: bool,
+    ) -> Result<TermVal, LowerError> {
+        if args.len() != 2 {
+            return Err(LowerError::Parse("binary BV op expects 2 args".to_string()));
+        }
+        let a = self.lower_term(&args[0])?.as_bv()?.clone();
+        let b = self.lower_term(&args[1])?.as_bv()?.clone();
+        if a.width() != b.width() {
+            return Err(LowerError::Parse("BV operand width mismatch".to_string()));
+        }
+        let key = (a.bits.clone(), b.bits.clone());
+        let (q, r) = if let Some(cached) = self.sdiv_cache.get(&key) {
+            cached.clone()
+        } else {
+            let (q, r) = self.solver.bv_sdiv_srem(&a, &b);
+            self.sdiv_cache.insert(key, (q.clone(), r.clone()));
+            self.div_mul_shortcuts
+                .insert((q.bits.clone(), b.bits.clone()), (a.clone(), r.clone()));
+            (q, r)
+        };
+        Ok(TermVal::Bv(if want_quot { q } else { r }))
+    }
+
     fn fold_bv_meta(
         &mut self,
         args: &[Sexp<'_>],
@@ -1981,17 +2362,27 @@ impl Smt2Ctx {
                 return Err(LowerError::Parse("BV operand width mismatch".to_string()));
             }
             let w = acc.width();
-            let next = f(&mut self.solver, &acc, rb);
+            let mut pre_m: Option<BvMeta> = None;
             if self.enable_ring && w <= 256 {
+                let ma = self.get_meta(&acc);
+                let mb = self.get_meta(rb);
+                let m = m_fn(&ma, &mb, w);
+                if let Some(ref p) = m.poly {
+                    if let Some(rep) = self.try_ring_canon(p, m.interval) {
+                        acc = rep;
+                        continue;
+                    }
+                }
+                pre_m = Some(m);
+            }
+            let next = f(&mut self.solver, &acc, rb);
+            if let Some(mut m) = pre_m {
                 if next.bits == acc.bits {
                     // Identity op (e.g. redundant `bvand` mask / `+ 0`) preserves exact RingPoly!
                 } else if next.bits == rb.bits {
                     let mb = self.get_meta(rb);
                     self.record_meta(&next, mb);
                 } else {
-                    let ma = self.get_meta(&acc);
-                    let mb = self.get_meta(rb);
-                    let mut m = m_fn(&ma, &mb, w);
                     m.interval = m
                         .interval
                         .map(|iv| iv.tighten_known_bits(&next))
@@ -2305,6 +2696,27 @@ pub fn solve_smt2_full(
     enable_fraig: bool,
     emit_cuts: bool,
     max_threads: usize,
+) -> Result<Smt2SolveResult, String> {
+    solve_smt2_with_options(
+        smt2,
+        timeout_ms,
+        produce_model,
+        enable_fraig,
+        emit_cuts,
+        max_threads,
+        CutPlanOptions::default(),
+    )
+}
+
+/// Full `solve_smt2` entry point with explicit `CutPlanOptions` for wide-lane coalescing.
+pub fn solve_smt2_with_options(
+    smt2: &str,
+    timeout_ms: u64,
+    produce_model: bool,
+    enable_fraig: bool,
+    emit_cuts: bool,
+    max_threads: usize,
+    cut_opts: CutPlanOptions,
 ) -> Result<Smt2SolveResult, String> {
     let t0 = Instant::now();
     let deadline = if timeout_ms > 0 {
@@ -2621,12 +3033,13 @@ pub fn solve_smt2_full(
     }
 
     let aig_nodes = ctx.solver.circuit.num_nodes();
-    let res = coi_partition_and_solve_mt(
+    let res = coi_partition_and_solve_opts(
         &ctx.solver.circuit,
         &ctx.assertions,
         deadline,
         enable_fraig,
         max_threads,
+        !has_bvmul,
     );
 
     let model = if produce_model && res.status == SolveStatus::Sat {
@@ -2638,7 +3051,7 @@ pub fn solve_smt2_full(
     let (cuts, cut_plan) =
         if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2 && ctx.ack_sites.is_empty() {
             let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
-            let plan = build_cut_plan(active_cmds, &c);
+            let plan = build_cut_plan(active_cmds, &c, cut_opts);
             (c, plan)
         } else {
             (Vec::new(), Vec::new())
@@ -3121,7 +3534,7 @@ fn collect_coi_def_names(
 ///   sub-query to slash solver round-trip overhead on 512/1024-bit proofs, while wide arithmetic
 ///   cuts (`width > 16`) remain isolated 1-per-script to preserve full lane-isolation speedup.
 /// - Every script is 100% self-contained and verifiable in parallel with zero trust in `pare-bv-sat`.
-fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
+fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOptions) -> Vec<String> {
     if cuts.is_empty() {
         return Vec::new();
     }
@@ -3231,10 +3644,23 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
 
     const MAX_NARROW_BATCH: usize = 8;
     const MAX_NARROW_COI_DEFS: usize = 64;
+    let total_wide = cuts.iter().filter(|c| c.width > 16).count();
+    let mut max_wide_batch = opts.coalesce_lane_group.max(1);
+    if opts.coalesce_max_steps > 0 && total_wide > opts.coalesce_max_steps {
+        let target_group = (total_wide + opts.coalesce_max_steps - 1) / opts.coalesce_max_steps;
+        max_wide_batch = max_wide_batch.max(target_group);
+    }
+    let max_wide_coi_defs: usize = if opts.coalesce_max_steps > 0 {
+        (max_wide_batch * 48).max(160)
+    } else {
+        160
+    };
+
     let mut batch_goals: Vec<OwnedSexp> = Vec::new();
     let mut batch_pairs: Vec<(String, String)> = Vec::new();
     let mut batch_rhs: HashSet<String> = HashSet::new();
     let mut batch_coi_defs: HashSet<String> = HashSet::new();
+    let mut batch_is_wide = false;
 
     let flush_batch = |batch_goals: &mut Vec<OwnedSexp>,
                        batch_pairs: &mut Vec<(String, String)>,
@@ -3278,7 +3704,7 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
         if l == r {
             continue;
         }
-        // If this cut references any `rhs` sitting in the pending narrow batch, flush first
+        // If this cut references any `rhs` sitting in the pending batch, flush first
         // so the substitution `r_prev -> l_prev` takes effect before checking pruning!
         if !batch_rhs.is_empty() {
             let coi = collect_coi_def_names(&[&l, &r], &defs, &subst);
@@ -3326,7 +3752,20 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
             sym_to_owned_sexp(&r),
         ]);
 
-        if cut.width <= 16 {
+        let is_wide = cut.width > 16;
+        if !batch_goals.is_empty() && batch_is_wide != is_wide {
+            flush_batch(
+                &mut batch_goals,
+                &mut batch_pairs,
+                &mut batch_rhs,
+                &mut batch_coi_defs,
+                &mut subst,
+                &mut plan,
+            );
+        }
+        batch_is_wide = is_wide;
+
+        if !is_wide {
             let coi = collect_coi_def_names(&[&l, &r], &defs, &subst);
             let combined_defs = batch_coi_defs.len() + coi.len();
             if !batch_goals.is_empty()
@@ -3345,9 +3784,14 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
             batch_rhs.insert(r.clone());
             batch_pairs.push((l, r));
             batch_goals.push(goal);
-        } else {
-            // Wide arithmetic cuts (`>= 32` bits): flush narrow batch and emit isolated 1-per-script!
-            if !batch_goals.is_empty() {
+        } else if max_wide_batch > 1 {
+            // Coalesce up to `max_wide_batch` independent wide (`>= 32`-bit) lane cuts in the
+            // same topological wave (slashes Bitwuzla subprocess/parse calls on AVX-512!).
+            let coi = collect_coi_def_names(&[&l, &r], &defs, &subst);
+            let combined_defs = batch_coi_defs.len() + coi.len();
+            if !batch_goals.is_empty()
+                && (batch_goals.len() >= max_wide_batch || combined_defs > max_wide_coi_defs)
+            {
                 flush_batch(
                     &mut batch_goals,
                     &mut batch_pairs,
@@ -3357,6 +3801,12 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma]) -> Vec<String> {
                     &mut plan,
                 );
             }
+            batch_coi_defs.extend(coi);
+            batch_rhs.insert(r.clone());
+            batch_pairs.push((l, r));
+            batch_goals.push(goal);
+        } else {
+            // Isolated 1-per-script wide arithmetic cuts (`coalesce_lane_group == 1`).
             let script = emit_minimal_smt2(
                 &decl_order,
                 &decl_cmds,

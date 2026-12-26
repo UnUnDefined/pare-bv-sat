@@ -612,6 +612,18 @@ pub fn fraig_sweep_and_solve(
     deadline: Option<Instant>,
     enable_fraig: bool,
 ) -> FraigSolveResult {
+    fraig_sweep_and_solve_ex(orig, roots, deadline, enable_fraig, 0, true, false)
+}
+
+pub fn fraig_sweep_and_solve_ex(
+    orig: &Circuit,
+    roots: &[Signal],
+    deadline: Option<Instant>,
+    enable_fraig: bool,
+    max_threads_opt: usize,
+    allow_early_sat_probe: bool,
+    high_fraig_budget: bool,
+) -> FraigSolveResult {
     // Trivial constant checks on roots.
     for &r in roots {
         if r == Signal::FALSE {
@@ -627,6 +639,13 @@ pub fn fraig_sweep_and_solve(
 
     let order = orig.reachable_topo(roots);
     let num_inputs = orig.num_inputs() as usize;
+
+    // --- Stage 0: Exact 256-bit Bit-Sliced Exhaustive Evaluator for Tiny Input Domains (<= 24 bits) ---
+    // Proves exact UNSAT or finds an exact SAT model with ZERO SAT conflicts for narrow-input
+    // bit-vector miters (e.g. 16-bit magic division in <0.1ms, 3x8-bit YCbCr in ~5-15ms)!
+    if let Some(res) = try_exhaustive_eval_256(orig, roots, &order, deadline, max_threads_opt) {
+        return res;
+    }
 
     // Small circuit fast path: skip FRAIG overhead and solve directly.
     if !enable_fraig || order.len() < 96 {
@@ -682,6 +701,62 @@ pub fn fraig_sweep_and_solve(
         };
     }
 
+    // --- Stage 1b: Early Cheap CDCL Probe (<= 300 conflicts / <= 2 ms) ---
+    // Catches easy single-cone SAT counterexamples (like `yazi::decode_trees`) and easy UNSAT
+    // contracts before spending hundreds of milliseconds in FRAIG sweeping!
+    if allow_early_sat_probe && order.len() <= 30_000 {
+        let now = Instant::now();
+        let probe_dl = Some(match deadline {
+            Some(dl) => dl.min(now + std::time::Duration::from_millis(2)),
+            None => now + std::time::Duration::from_millis(2),
+        });
+        let mut probe_sat = SatSolver::new();
+        let mut probe_low = TseitinLowerer::new(&mut probe_sat);
+        let mut root_ok = true;
+        for &r in roots {
+            if r == Signal::TRUE {
+                continue;
+            }
+            let lit = probe_low.lower(orig, &mut probe_sat, r);
+            if !probe_sat.add_unit(lit) {
+                root_ok = false;
+                break;
+            }
+        }
+        if !root_ok {
+            return FraigSolveResult {
+                status: SolveStatus::Unsat,
+                merges: 0,
+                const_merges: 0,
+                sat_checks: 0,
+                input_model: Vec::new(),
+            };
+        }
+        match probe_sat.solve_with_assumptions_deadline(&[], Some(300), probe_dl) {
+            SolveStatus::Sat => {
+                let input_model =
+                    extract_input_model(orig, &order, &probe_low, &probe_sat, num_inputs);
+                return FraigSolveResult {
+                    status: SolveStatus::Sat,
+                    merges: 0,
+                    const_merges: 0,
+                    sat_checks: 0,
+                    input_model,
+                };
+            }
+            SolveStatus::Unsat => {
+                return FraigSolveResult {
+                    status: SolveStatus::Unsat,
+                    merges: 0,
+                    const_merges: 0,
+                    sat_checks: 0,
+                    input_model: Vec::new(),
+                };
+            }
+            SolveStatus::Unknown => {}
+        }
+    }
+
     // Count bucket sizes so we only attempt SAT sweeping on signatures that actually collide
     // (or look constant)! Unique simulation signatures need ZERO SAT checks!
     let mut norm_sig_counts: HashMap<[u64; SIM_WORDS], u32> = HashMap::with_capacity(order.len());
@@ -714,16 +789,24 @@ pub fn fraig_sweep_and_solve(
     let mut const_merges = 0usize;
     let mut sat_checks = 0usize;
     let fraig_conflict_limit: u64 = if order.len() < 400 { 24 } else { 32 };
-    const MAX_FRAIG_SAT_CHECKS: usize = 2_500;
-    // Cap total sweeping time to <= min(20% of remaining budget, 350 ms) so small hard
-    // arithmetic queries hand off promptly to CDCL without burning budget on futile merges!
+    let max_fraig_sat_checks: usize = if high_fraig_budget && order.len() >= 2_000 {
+        12_000
+    } else {
+        2_500
+    };
+    // Cap total sweeping time (lifted for large multiplier-free 128-bit `bvadd`+`ite` chains
+    // so multi-stage saturating lanes finish sweeping instead of aborting halfway!).
     let sweep_deadline = {
         let now = Instant::now();
-        let max_sweep = std::time::Duration::from_millis(350);
+        let (max_sweep, frac) = if high_fraig_budget && order.len() >= 2_000 {
+            (std::time::Duration::from_millis(1_200), 0.45f32)
+        } else {
+            (std::time::Duration::from_millis(350), 0.20f32)
+        };
         match deadline {
             Some(dl) => {
                 let rem = dl.saturating_duration_since(now);
-                Some(now + rem.mul_f32(0.20).min(max_sweep))
+                Some(now + rem.mul_f32(frac).min(max_sweep))
             }
             None => Some(now + max_sweep),
         }
@@ -773,7 +856,7 @@ pub fn fraig_sweep_and_solve(
         }
 
         if !sweep_aborted {
-            if sat_checks >= MAX_FRAIG_SAT_CHECKS {
+            if sat_checks >= max_fraig_sat_checks {
                 sweep_aborted = true;
             } else if let Some(sdl) = sweep_deadline {
                 if (pos & 31) == 0 && Instant::now() >= sdl {
@@ -1011,6 +1094,19 @@ pub fn coi_partition_and_solve_mt(
     enable_fraig: bool,
     max_threads_opt: usize,
 ) -> FraigSolveResult {
+    coi_partition_and_solve_opts(orig, roots, deadline, enable_fraig, max_threads_opt, false)
+}
+
+/// Same as `coi_partition_and_solve_mt`, with `high_fraig_budget` for large multiplier-free
+/// 128-bit `bvadd`+`ite` chains.
+pub fn coi_partition_and_solve_opts(
+    orig: &Circuit,
+    roots: &[Signal],
+    deadline: Option<Instant>,
+    enable_fraig: bool,
+    max_threads_opt: usize,
+    high_fraig_budget: bool,
+) -> FraigSolveResult {
     // 1. Flatten top-level conjunctions.
     let mut conjuncts: Vec<Signal> = Vec::new();
     let mut stack: Vec<Signal> = roots.iter().rev().copied().collect();
@@ -1051,10 +1147,26 @@ pub fn coi_partition_and_solve_mt(
 
     // Only partition when there is a meaningful multi-bit miter (>= 8 disjuncts).
     let Some(disj_idx) = best_disj_idx else {
-        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+        return fraig_sweep_and_solve_ex(
+            orig,
+            roots,
+            deadline,
+            enable_fraig,
+            max_threads_opt,
+            true,
+            high_fraig_budget,
+        );
     };
     if best_disj_terms.len() < 8 {
-        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+        return fraig_sweep_and_solve_ex(
+            orig,
+            roots,
+            deadline,
+            enable_fraig,
+            max_threads_opt,
+            true,
+            high_fraig_budget,
+        );
     }
 
     // If any disjunct is trivially TRUE, that disjunction is satisfied; solve remaining conjuncts.
@@ -1064,7 +1176,15 @@ pub fn coi_partition_and_solve_mt(
             .enumerate()
             .filter_map(|(i, &s)| if i != disj_idx { Some(s) } else { None })
             .collect();
-        return fraig_sweep_and_solve(orig, &rem, deadline, enable_fraig);
+        return fraig_sweep_and_solve_ex(
+            orig,
+            &rem,
+            deadline,
+            enable_fraig,
+            max_threads_opt,
+            true,
+            high_fraig_budget,
+        );
     }
     let diff_bits: Vec<Signal> = best_disj_terms
         .into_iter()
@@ -1098,12 +1218,26 @@ pub fn coi_partition_and_solve_mt(
         };
     }
 
+    // Tiny-domain exact exhaustive check on the full miter (e.g. 16b magic-div or 3x8b YCbCr)!
+    if let Some(res) = try_exhaustive_eval_256(orig, roots, &full_order, deadline, max_threads_opt)
+    {
+        return res;
+    }
+
     // Guard against heavy shared preconditions: if preconditions make up >20% of the full DAG,
     // duplicating & re-sweeping them across K sub-problems can cost more than solving once!
     if !preconditions.is_empty() {
         let pre_nodes = orig.reachable_topo(&preconditions).len();
         if pre_nodes * 5 > full_order.len() {
-            return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+            return fraig_sweep_and_solve_ex(
+                orig,
+                roots,
+                deadline,
+                enable_fraig,
+                max_threads_opt,
+                true,
+                high_fraig_budget,
+            );
         }
     }
 
@@ -1167,7 +1301,15 @@ pub fn coi_partition_and_solve_mt(
 
     // If all diff bits share one entangled input cone, solve directly with FRAIG.
     if comp_map.len() <= 1 {
-        return fraig_sweep_and_solve(orig, roots, deadline, enable_fraig);
+        return fraig_sweep_and_solve_ex(
+            orig,
+            roots,
+            deadline,
+            enable_fraig,
+            max_threads_opt,
+            true,
+            high_fraig_budget,
+        );
     }
 
     let mut components: Vec<Vec<Signal>> = comp_map.into_values().collect();
@@ -1199,6 +1341,7 @@ pub fn coi_partition_and_solve_mt(
                 comp,
                 deadline,
                 enable_fraig,
+                high_fraig_budget,
                 &stop_flag,
             );
             let done = r.status != SolveStatus::Unsat;
@@ -1233,6 +1376,7 @@ pub fn coi_partition_and_solve_mt(
                             &comps_ref[i],
                             deadline,
                             enable_fraig,
+                            high_fraig_budget,
                             stop_ref,
                         );
                         if r.status != SolveStatus::Unsat {
@@ -1414,6 +1558,7 @@ fn fraig_sweep_with_disjunction(
     disjuncts: &[Signal],
     deadline: Option<Instant>,
     enable_fraig: bool,
+    high_fraig_budget: bool,
     stop_flag: &std::sync::atomic::AtomicBool,
 ) -> FraigSolveResult {
     if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1468,11 +1613,260 @@ fn fraig_sweep_with_disjunction(
     let disj_root = sub.or_many(&sub_disj);
     sub_roots.push(disj_root);
 
-    let mut res = fraig_sweep_and_solve(&sub, &sub_roots, deadline, enable_fraig);
+    let mut res = fraig_sweep_and_solve_ex(
+        &sub,
+        &sub_roots,
+        deadline,
+        enable_fraig,
+        1,
+        false,
+        high_fraig_budget,
+    );
     if res.status == SolveStatus::Sat && res.input_model.len() < orig.num_inputs() as usize {
         res.input_model.resize(orig.num_inputs() as usize, false);
     }
     res
+}
+
+/// Compact L1-cache-friendly gate instruction for 256-bit bit-sliced exhaustive evaluation.
+/// Operands pack `(flat_idx << 1) | inv_bit` for branchless evaluation.
+#[derive(Clone, Copy)]
+enum FlatOp {
+    And(u32, u32),
+    Xor(u32, u32),
+    Ite(u32, u32, u32),
+}
+
+const TT_MASKS_256: [[u64; 4]; 8] = [
+    [0xAAAA_AAAA_AAAA_AAAA; 4],
+    [0xCCCC_CCCC_CCCC_CCCC; 4],
+    [0xF0F0_F0F0_F0F0_F0F0; 4],
+    [0xFF00_FF00_FF00_FF00; 4],
+    [0xFFFF_0000_FFFF_0000; 4],
+    [0xFFFF_FFFF_0000_0000; 4],
+    [0, u64::MAX, 0, u64::MAX],
+    [0, 0, u64::MAX, u64::MAX],
+];
+
+#[inline(always)]
+fn eval_flat_sig(vals: &[[u64; 4]], sig: u32) -> [u64; 4] {
+    let v = vals[(sig >> 1) as usize];
+    let m = 0u64.wrapping_sub((sig & 1) as u64);
+    [v[0] ^ m, v[1] ^ m, v[2] ^ m, v[3] ^ m]
+}
+
+/// Exact 256-bit bit-sliced exhaustive evaluator over all `2^k` assignments of the `k` reachable
+/// `Gate::Input` bits in `order` (`k <= 24`, bounded by gate-eval budget and wall-clock `deadline`).
+///
+/// Soundness:
+/// - Evaluates every single one of the `2^k` Boolean input combinations exactly.
+/// - Returns `Some(Sat)` with an exact verified input model immediately upon the first hitting lane.
+/// - Returns `Some(Unsat)` ONLY if all `2^k` assignments were evaluated with zero hitting lanes.
+/// - Returns `None` if `k > 24`, ops exceed budget, or `deadline` is reached (falls back to FRAIG/CDCL).
+fn try_exhaustive_eval_256(
+    orig: &Circuit,
+    roots: &[Signal],
+    order: &[usize],
+    deadline: Option<Instant>,
+    max_threads_opt: usize,
+) -> Option<FraigSolveResult> {
+    let mut input_nodes: Vec<(usize, u32)> = Vec::new();
+    for &n in order {
+        if let Gate::Input(id) = orig.gate(n) {
+            input_nodes.push((n, id));
+            if input_nodes.len() > 24 {
+                return None;
+            }
+        }
+    }
+    let k = input_nodes.len();
+    let hi_bits = k.saturating_sub(8);
+    let n_batches: usize = 1usize << hi_bits;
+    let num_gates = order.len().saturating_sub(k);
+    // Always run for k <= 16 (<= 256 batches, < 0.5 ms); for 17..=24 cap total 256-bit ops
+    // at 150M (~15–25 ms 1T / ~5 ms 4T) so 3×8-bit YCbCr miters run fast while giant DAGs skip.
+    if k > 16 && n_batches.saturating_mul(num_gates.max(1)) > 150_000_000 {
+        return None;
+    }
+
+    // Build compact flat-indexed circuit:
+    //   slot 0          = ConstFalse
+    //   slots 1..=k     = input_nodes[0..k]
+    //   slots (k+1)..   = FlatOp gates in topological order
+    let mut node_to_slot: Vec<u32> = vec![0; orig.num_nodes()];
+    for (idx, &(orig_node, _)) in input_nodes.iter().enumerate() {
+        node_to_slot[orig_node] = (idx + 1) as u32;
+    }
+    let mut ops: Vec<FlatOp> = Vec::with_capacity(num_gates);
+    let pack = |s: Signal, map: &[u32]| -> u32 { (map[s.node()] << 1) | (s.is_inv() as u32) };
+    for &n in order {
+        match orig.gate(n) {
+            Gate::ConstFalse | Gate::Input(_) => {}
+            Gate::And(a, b) => {
+                let slot = (k + 1 + ops.len()) as u32;
+                ops.push(FlatOp::And(pack(a, &node_to_slot), pack(b, &node_to_slot)));
+                node_to_slot[n] = slot;
+            }
+            Gate::Xor(a, b) => {
+                let slot = (k + 1 + ops.len()) as u32;
+                ops.push(FlatOp::Xor(pack(a, &node_to_slot), pack(b, &node_to_slot)));
+                node_to_slot[n] = slot;
+            }
+            Gate::Ite(c, t, e) => {
+                let slot = (k + 1 + ops.len()) as u32;
+                ops.push(FlatOp::Ite(
+                    pack(c, &node_to_slot),
+                    pack(t, &node_to_slot),
+                    pack(e, &node_to_slot),
+                ));
+                node_to_slot[n] = slot;
+            }
+        }
+    }
+    let flat_roots: Vec<u32> = roots.iter().map(|&r| pack(r, &node_to_slot)).collect();
+    let total_slots = k + 1 + ops.len();
+    let lo_bits = k.min(8);
+
+    let eval_range = |start_hi: usize,
+                      end_hi: usize,
+                      stop_flag: Option<&std::sync::atomic::AtomicBool>|
+     -> Option<Option<usize>> {
+        let mut vals: Vec<[u64; 4]> = vec![[0u64; 4]; total_slots];
+        for i in 0..lo_bits {
+            vals[1 + i] = TT_MASKS_256[i];
+        }
+        for hi in start_hi..end_hi {
+            if (hi & 511) == 0 {
+                if let Some(sf) = stop_flag {
+                    if sf.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
+                }
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        return None;
+                    }
+                }
+            }
+            for hb in 0..hi_bits {
+                let m = 0u64.wrapping_sub(((hi >> hb) & 1) as u64);
+                vals[1 + 8 + hb] = [m; 4];
+            }
+            for (oi, &op) in ops.iter().enumerate() {
+                let dst = k + 1 + oi;
+                vals[dst] = match op {
+                    FlatOp::And(a, b) => {
+                        let va = eval_flat_sig(&vals, a);
+                        let vb = eval_flat_sig(&vals, b);
+                        [va[0] & vb[0], va[1] & vb[1], va[2] & vb[2], va[3] & vb[3]]
+                    }
+                    FlatOp::Xor(a, b) => {
+                        let va = eval_flat_sig(&vals, a);
+                        let vb = eval_flat_sig(&vals, b);
+                        [va[0] ^ vb[0], va[1] ^ vb[1], va[2] ^ vb[2], va[3] ^ vb[3]]
+                    }
+                    FlatOp::Ite(c, t, e) => {
+                        let vc = eval_flat_sig(&vals, c);
+                        let vt = eval_flat_sig(&vals, t);
+                        let ve = eval_flat_sig(&vals, e);
+                        [
+                            ve[0] ^ (vc[0] & (vt[0] ^ ve[0])),
+                            ve[1] ^ (vc[1] & (vt[1] ^ ve[1])),
+                            ve[2] ^ (vc[2] & (vt[2] ^ ve[2])),
+                            ve[3] ^ (vc[3] & (vt[3] ^ ve[3])),
+                        ]
+                    }
+                };
+            }
+            let mut all_sat = [u64::MAX; 4];
+            for &fr in &flat_roots {
+                let vr = eval_flat_sig(&vals, fr);
+                all_sat[0] &= vr[0];
+                all_sat[1] &= vr[1];
+                all_sat[2] &= vr[2];
+                all_sat[3] &= vr[3];
+            }
+            for w in 0..4 {
+                if all_sat[w] != 0 {
+                    let bit = all_sat[w].trailing_zeros() as usize;
+                    let lo_state = w * 64 + bit;
+                    let full_state = (hi << 8) | lo_state;
+                    return Some(Some(full_state));
+                }
+            }
+        }
+        Some(None)
+    };
+
+    let auto_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let n_threads = if max_threads_opt == 0 {
+        auto_threads
+    } else {
+        max_threads_opt
+    }
+    .max(1);
+
+    let hit_opt: Option<Option<usize>> = if n_batches >= 2048 && n_threads > 1 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let chunk = (n_batches + n_threads - 1) / n_threads;
+        let parts: Vec<Option<Option<usize>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for t in 0..n_threads {
+                let st = t * chunk;
+                let en = ((t + 1) * chunk).min(n_batches);
+                if st >= en {
+                    continue;
+                }
+                let stop_ref = &stop;
+                let eval_ref = &eval_range;
+                handles.push(s.spawn(move || {
+                    let r = eval_ref(st, en, Some(stop_ref));
+                    if matches!(r, Some(Some(_)) | None) {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    r
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        if let Some(Some(Some(state))) = parts.iter().find(|p| matches!(p, Some(Some(_)))) {
+            Some(Some(*state))
+        } else if parts.iter().all(|p| matches!(p, Some(None))) {
+            Some(None)
+        } else {
+            None
+        }
+    } else {
+        eval_range(0, n_batches, None)
+    };
+
+    let hit = hit_opt?;
+    match hit {
+        Some(full_state) => {
+            let mut input_model = vec![false; orig.num_inputs() as usize];
+            for (idx, &(_, id)) in input_nodes.iter().enumerate() {
+                input_model[id as usize] = ((full_state >> idx) & 1) != 0;
+            }
+            Some(FraigSolveResult {
+                status: SolveStatus::Sat,
+                merges: 0,
+                const_merges: 0,
+                sat_checks: 0,
+                input_model,
+            })
+        }
+        None => Some(FraigSolveResult {
+            status: SolveStatus::Unsat,
+            merges: 0,
+            const_merges: 0,
+            sat_checks: 0,
+            input_model: Vec::new(),
+        }),
+    }
 }
 
 /// Collect up to `limit` lowered Tseitin variable IDs in a tiny BFS around `root`

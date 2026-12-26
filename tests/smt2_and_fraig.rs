@@ -340,13 +340,14 @@ fn smt2_handles_let_bindings_and_gracefully_rejects_arrays() {
 
 #[test]
 fn smt2_respects_wall_clock_timeout() {
-    // Hard 32-bit general symbolic division identity that won't finish in 50ms -> must return Unknown promptly!
+    // Hard 64-bit non-linear semiprime factoring query that won't finish in 120ms -> must return Unknown promptly!
     let hard = r#"
 (set-logic QF_BV)
-(declare-const a (_ BitVec 32))
-(declare-const b (_ BitVec 32))
-(assert (bvugt b (_ bv0 32)))
-(assert (distinct (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a))
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(assert (bvugt a (_ bv1 64)))
+(assert (bvugt b (_ bv1 64)))
+(assert (= (bvmul ((_ zero_extend 64) a) ((_ zero_extend 64) b)) #x0000000000000000fffffffb0000000d))
 (check-sat)
 "#;
     let t0 = std::time::Instant::now();
@@ -1531,6 +1532,237 @@ fn aig_mux_blend_and_majority3_carry_sharing() {
         "bv_uge must allocate ZERO extra nodes after bv_sub_borrow"
     );
     assert_ne!(uge_out, Signal::FALSE);
+}
+
+#[test]
+fn smt2_track_c_bvmul_exhaustive_div_and_wide_cut_plan() {
+    use pare_bv_sat::smt2_parser::{CutPlanOptions, solve_smt2_with_options};
+
+    // 1. Live `jpeg_decoder::color_convert_line_ycbcr` anatomy:
+    //    3 x 8-bit inputs (24 free bits), opposite-sign 32-bit constant multipliers + `bvashr 20` + clamp!
+    let q_jpeg = r#"
+(set-logic QF_BV)
+(declare-fun |stream1_0| () (_ BitVec 8))
+(declare-fun |stream2_0| () (_ BitVec 8))
+(declare-fun |stream3_0| () (_ BitVec 8))
+(define-fun y () (_ BitVec 32) ((_ zero_extend 24) |stream1_0|))
+(define-fun cb () (_ BitVec 32) (bvsub ((_ zero_extend 24) |stream2_0|) (_ bv128 32)))
+(define-fun cr () (_ BitVec 32) (bvsub ((_ zero_extend 24) |stream3_0|) (_ bv128 32)))
+;; Scalar side: y * 2^20 - cb * 360857 - cr * 748830 + 2^19
+(define-fun t0 () (_ BitVec 32) (bvshl y (_ bv20 32)))
+(define-fun t1 () (_ BitVec 32) (bvmul cr (_ bv748830 32)))
+(define-fun t2 () (_ BitVec 32) (bvmul cb (_ bv360857 32)))
+(define-fun t9 () (_ BitVec 32) (bvadd (bvsub (bvsub t0 t1) t2) (_ bv524288 32)))
+(define-fun t10 () (_ BitVec 32) (bvashr t9 (_ bv20 32)))
+(define-fun s_clamped () (_ BitVec 32)
+  (ite (bvslt t10 (_ bv0 32)) (_ bv0 32) (ite (bvsgt t10 (_ bv255 32)) (_ bv255 32) t10)))
+;; AVX2 side: negated constants (2^32 - 748830 = 4294218466, 2^32 - 360857 = 4294606439) + bvadd!
+(define-fun t55 () (_ BitVec 32) (bvmul cr (_ bv4294218466 32)))
+(define-fun t56 () (_ BitVec 32) (bvmul cb (_ bv4294606439 32)))
+(define-fun t59 () (_ BitVec 32) (bvadd (bvadd (bvadd t0 t55) t56) (_ bv524288 32)))
+(define-fun t60 () (_ BitVec 32) (bvashr t59 (_ bv20 32)))
+(define-fun v_clamped () (_ BitVec 32)
+  (ite (bvslt t60 (_ bv0 32)) (_ bv0 32) (ite (bvsgt t60 (_ bv255 32)) (_ bv255 32) t60)))
+(assert (distinct s_clamped v_clamped))
+(check-sat)
+"#;
+    let r_jpeg = solve_smt2(q_jpeg, 5000, false, true).unwrap();
+    assert_eq!(r_jpeg.status, SolveStatus::Unsat);
+    assert!(
+        r_jpeg.elapsed_us < 20_000,
+        "jpeg_decoder YCbCr should solve in < 20ms, got {} us",
+        r_jpeg.elapsed_us
+    );
+    // Mutant: off-by-1 constant in AVX2 side -> MUST be SAT with verified model!
+    let q_jpeg_bug = q_jpeg.replace("_ bv4294218466 32", "_ bv4294218465 32");
+    let r_jpeg_bug = solve_smt2(&q_jpeg_bug, 5000, true, true).unwrap();
+    assert_eq!(r_jpeg_bug.status, SolveStatus::Sat);
+
+    // 2. 16-bit magic-constant division (`x / 10 == (zext(x) * 52429) >> 19` for all 16-bit `x`):
+    //    Non-algebraic (shift after mul) -> cracked instantaneously by 256-bit exhaustive evaluator!
+    let q_magic16 = r#"
+(set-logic QF_BV)
+(declare-const x (_ BitVec 16))
+(define-fun q_div () (_ BitVec 16) (bvudiv x (_ bv10 16)))
+(define-fun q_mag () (_ BitVec 16)
+  ((_ extract 15 0) (bvlshr (bvmul ((_ zero_extend 16) x) (_ bv52429 32)) (_ bv19 32))))
+(assert (distinct q_div q_mag))
+(check-sat)
+"#;
+    let r_mag = solve_smt2(q_magic16, 5000, false, true).unwrap();
+    assert_eq!(r_mag.status, SolveStatus::Unsat);
+    assert!(
+        r_mag.elapsed_us < 20_000,
+        "16-bit magic division should solve in < 20ms, got {} us",
+        r_mag.elapsed_us
+    );
+    let q_magic16_bug = q_magic16.replace("_ bv52429 32", "_ bv52428 32");
+    let r_mag_bug = solve_smt2(&q_magic16_bug, 5000, true, true).unwrap();
+    assert_eq!(r_mag_bug.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hx) = r_mag_bug.model["x"] else {
+        panic!("expected hex model for x");
+    };
+    let xv = u64::from_str_radix(&hx[2..], 16).unwrap();
+    assert_ne!(xv / 10, (xv * 52428) >> 19, "exhaustive SAT model must be a true counterexample!");
+
+    // 3. Pure 64-bit >64-term polynomial (`(a0+a1+a2+a3)*(b0+b1+b2+b3)*(c0+c1+c2+c3)` -> 64 terms,
+    //    plus extra terms -> > 64 terms, verifying lifted MAX_RING_TERMS = 256!):
+    let q_poly_big = r#"
+(set-logic QF_BV)
+(declare-const a0 (_ BitVec 64)) (declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64)) (declare-const a3 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64)) (declare-const b1 (_ BitVec 64))
+(declare-const b2 (_ BitVec 64)) (declare-const b3 (_ BitVec 64))
+(define-fun s1 () (_ BitVec 64) (bvadd a0 (bvadd a1 (bvadd a2 (bvadd a3 (_ bv1 64))))))
+(define-fun s2 () (_ BitVec 64) (bvadd b0 (bvadd b1 (bvadd b2 (bvadd b3 (_ bv3 64))))))
+(define-fun lhs () (_ BitVec 64) (bvmul (bvmul s1 s2) (bvadd a0 (bvadd b0 (_ bv7 64)))))
+(define-fun rhs () (_ BitVec 64)
+  (bvadd (bvmul (bvmul s1 s2) a0)
+         (bvadd (bvmul (bvmul s2 s1) b0)
+                (bvmul (_ bv7 64) (bvmul s2 s1)))))
+(assert (distinct lhs rhs))
+(check-sat)
+"#;
+    let r_poly = solve_smt2(q_poly_big, 5000, false, true).unwrap();
+    assert_eq!(r_poly.status, SolveStatus::Unsat);
+    assert!(
+        r_poly.elapsed_us < 250_000,
+        "high-term 64-bit polynomial should collapse in < 250ms, got {} us",
+        r_poly.elapsed_us
+    );
+
+    // 4. Word-level `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem` quotient-remainder identities (32-bit & 64-bit!):
+    let q_div_id = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(assert (distinct (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a))
+(check-sat)
+"#;
+    let r_div_id = solve_smt2(q_div_id, 5000, false, true).unwrap();
+    assert_eq!(r_div_id.status, SolveStatus::Unsat);
+    assert!(
+        r_div_id.elapsed_us < 50_000,
+        "64-bit (a/b)*b + a%b == a should collapse in < 50ms, got {} us",
+        r_div_id.elapsed_us
+    );
+
+    let q_sdiv_id = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(assert (distinct (bvadd (bvmul (bvsdiv a b) b) (bvsrem a b)) a))
+(check-sat)
+"#;
+    assert_eq!(
+        solve_smt2(q_sdiv_id, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+
+    let q_euclid = r#"
+(set-logic QF_BV)
+(declare-const q (_ BitVec 32))
+(declare-const d (_ BitVec 32))
+(declare-const r (_ BitVec 32))
+(assert (bvule q (_ bv1000 32)))
+(assert (bvuge d (_ bv10 32)))
+(assert (bvule d (_ bv100 32)))
+(assert (bvult r (_ bv10 32)))
+(assert (distinct (bvudiv (bvadd (bvmul q d) r) d) q))
+(check-sat)
+"#;
+    assert_eq!(
+        solve_smt2(q_euclid, 5000, false, true).unwrap().status,
+        SolveStatus::Unsat
+    );
+
+    // 5. Exhaustive 8-bit check of narrow sign-extended constant multiplication across
+    //    negative/positive/power-of-two constants (including -1, -748830, 0x80000000)!
+    for c in [0u32, 1, 2, 3, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFC, 748_830, 4_294_218_466] {
+        let q_sext_c = format!(
+            "(set-logic QF_BV)\n\
+             (declare-const x (_ BitVec 8))\n\
+             (define-fun sx () (_ BitVec 32) ((_ sign_extend 24) x))\n\
+             (define-fun prod () (_ BitVec 32) (bvmul sx (_ bv{c} 32)))\n\
+             (define-fun ref () (_ BitVec 32) (bvmul (_ bv{c} 32) (ite (= ((_ extract 7 7) x) #b1) (bvor #xffffff00 ((_ zero_extend 24) x)) ((_ zero_extend 24) x))))\n\
+             (assert (distinct prod ref))\n(check-sat)\n"
+        );
+        assert_eq!(
+            solve_smt2(&q_sext_c, 5000, false, true).unwrap().status,
+            SolveStatus::Unsat,
+            "sext const mul mismatch for c={c:#x}"
+        );
+    }
+
+    // 6. Configurable wide-lane `cut_plan` coalescing (`coalesce_lane_group = 4` vs `1`):
+    let mut smt_w = String::from(
+        "(set-logic QF_BV)\n(declare-fun |a| () (_ BitVec 512))\n(declare-fun |b| () (_ BitVec 512))\n",
+    );
+    let (mut ol, mut nl) = (Vec::new(), Vec::new());
+    for i in 0..16 {
+        let (lo, hi) = (i * 32, i * 32 + 31);
+        smt_w.push_str(&format!(
+            "(define-fun a{i} () (_ BitVec 32) ((_ extract {hi} {lo}) |a|))\n\
+             (define-fun b{i} () (_ BitVec 32) ((_ extract {hi} {lo}) |b|))\n\
+             (define-fun mn{i} () (_ BitVec 32) (ite (bvult a{i} b{i}) a{i} b{i}))\n\
+             (define-fun ss{i} () (_ BitVec 32) (ite (bvult a{i} b{i}) (_ bv0 32) (bvsub a{i} b{i})))\n\
+             (define-fun r{i} () (_ BitVec 32) (bvadd mn{i} ss{i}))\n\
+             (define-fun o{i} () (_ BitVec 32) (bvand r{i} b{i}))\n\
+             (define-fun n{i} () (_ BitVec 32) (bvand a{i} b{i}))\n"
+        ));
+        ol.push(format!("o{i}"));
+        nl.push(format!("n{i}"));
+    }
+    ol.reverse();
+    nl.reverse();
+    smt_w.push_str(&format!(
+        "(define-fun old_z () (_ BitVec 512) (concat {}))\n\
+         (define-fun new_z () (_ BitVec 512) (concat {}))\n\
+         (assert (distinct old_z new_z))\n(check-sat)\n",
+        ol.join(" "),
+        nl.join(" ")
+    ));
+    let r_iso = solve_smt2_with_options(
+        &smt_w,
+        5000,
+        false,
+        true,
+        true,
+        0,
+        CutPlanOptions {
+            coalesce_lane_group: 1,
+            coalesce_max_steps: 0,
+        },
+    )
+    .unwrap();
+    let r_grp = solve_smt2_with_options(
+        &smt_w,
+        5000,
+        false,
+        true,
+        true,
+        0,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_iso.status, SolveStatus::Unsat);
+    assert_eq!(r_grp.status, SolveStatus::Unsat);
+    assert!(
+        r_grp.cut_plan.len() < r_iso.cut_plan.len() / 2,
+        "coalesce_lane_group=4 should cut plan steps by >2x: grp={} vs iso={}",
+        r_grp.cut_plan.len(),
+        r_iso.cut_plan.len()
+    );
+    for (idx, step) in r_grp.cut_plan.iter().enumerate() {
+        assert_eq!(
+            solve_smt2(step, 5000, false, true).unwrap().status,
+            SolveStatus::Unsat,
+            "wide-coalesced cut_plan step {idx} must be UNSAT"
+        );
+    }
 }
 
 

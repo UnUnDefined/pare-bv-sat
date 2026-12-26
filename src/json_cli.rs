@@ -891,14 +891,22 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .map(|n| n as usize)
                 .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
+            let mut cut_opts = crate::smt2_parser::CutPlanOptions::default();
+            if let Some(v) = obj.get("coalesce_lane_group") {
+                cut_opts.coalesce_lane_group = v.as_u64()? as usize;
+            }
+            if let Some(v) = obj.get("coalesce_max_steps") {
+                cut_opts.coalesce_max_steps = v.as_u64()? as usize;
+            }
 
-            let res = crate::smt2_parser::solve_smt2_full(
+            let res = crate::smt2_parser::solve_smt2_with_options(
                 smt2,
                 timeout_ms,
                 produce_model,
                 enable_fraig,
                 emit_cuts,
                 max_threads,
+                cut_opts,
             )?;
             let status_str = match res.status {
                 crate::sat::SolveStatus::Unsat => "unsat",

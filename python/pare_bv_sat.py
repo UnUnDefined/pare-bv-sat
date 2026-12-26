@@ -165,6 +165,8 @@ class PareBvSatClient:
         fraig: bool = True,
         emit_cuts: bool = False,
         max_threads: int | None = None,
+        coalesce_lane_group: int | None = None,
+        coalesce_max_steps: int | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {
             "cmd": "solve_smt2",
@@ -176,6 +178,10 @@ class PareBvSatClient:
         }
         if max_threads is not None:
             req["max_threads"] = max_threads
+        if coalesce_lane_group is not None:
+            req["coalesce_lane_group"] = coalesce_lane_group
+        if coalesce_max_steps is not None:
+            req["coalesce_max_steps"] = coalesce_max_steps
         return self.call(req)
 
     def session_open(self, base_smt2: str = "") -> int:

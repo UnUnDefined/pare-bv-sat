@@ -5,19 +5,21 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 ## Architecture
 
 - **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & zero-allocation short-clause (`<= 4` lits) / binary paths, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap with **BFS cone-focused variable boosting (`focus_vars`)** for incremental FRAIG checks, **Glucose fast/slow LBD EMA restarts alternating focused & stable modes**, **target-phase saving & periodic rephasing**, **DRAT-sound root-level failed-literal probing**, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
-- **Hash-consed AXIG + x86-64 SIMD/GF(2) Engine + Parallel COI FRAIG Sweeping (`src/aig.rs`)**:
+- **Hash-consed AXIG + x86-64 SIMD/GF(2) Engine + Exhaustive 256-bit Evaluator + Parallel COI FRAIG Sweeping (`src/aig.rs`)**:
   - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, **O(1) De Morgan MUX (`(c & x) | (!c & y)`) & XOR-blend (`a ^ (m & (a ^ b))`) → `Ite` canonicalization**, canonical sorted `majority3`/`full_adder` carry-chain sharing across `bvult`/`bvuge`/`bvsub` (zero duplicate borrow chains on Rust `saturating_sub`), O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
+  - **256-bit bit-sliced exact exhaustive evaluator (`try_exhaustive_eval_256`)**: solves any pure-`QF_BV` cone with `<= 24` reachable free input bits (e.g. 16-bit magic-constant division in **`1.68 ms` / `429×` vs Bitwuzla / `2,908×` vs Z3**, or `3×8`-bit YCbCr miters) with zero SAT conflicts and exact verified counterexample extraction.
+  - **Early cheap CDCL probe (`<= 300` conflicts / `<= 2 ms`)** before FRAIG on single-cone queries (catches easy `sat` outliers in `< 6 ms` instead of burning FRAIG time), plus **lifted multiplier-free FRAIG budget** (`12,000` checks / `1.2 s`) for deep 128-bit `bvadd`+`ite` chains.
   - **O(N) 512-leaf GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing `PCLMULQDQ` / `GF2P8AFFINEQB` / CRC32 parity miters before SAT starts).
   - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve_mt`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel (or sequentially with `--threads 1`).
-- **Exact 256-bit SMT-LIB2 Ring Normalizer + Known-Bits + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
-  - Exact mod-$2^w$ polynomial normalization up to 256 bits across `bvadd`/`bvsub`/`bvneg`/`bvnot` (`~x = -x - 1`), `bvmul` (with Boolean-atom idempotence $b^2 = b$), `bvshl`, exact non-overflowing `bvlshr`/`bvashr`, low-bit `extract(hi, 0)` homomorphism, `zero_extend`, exact `sign_extend` (`zext(x) + (2^W - 2^w) * sign`), and `ite` (`e + c*(t - e)`), plus known-bit interval tightening and `MULX`/`ADCX`/`ADOX` multi-limb carry-chain recombination.
-  - **Word-level `bvmul` operand cut proving**: incremental 256-pattern simulation + tiny isolated SAT checks unify equivalent non-ring operands (e.g. `(x | y) + (x & y) == x + y`) BEFORE Wallace multiplier bit-blasting (**8.3× vs Bitwuzla / >235× vs Z3** on 64-bit `bvmul`).
+- **Exact 256-bit SMT-LIB2 Ring Normalizer + Algebraic CSE + Known-Bits + Multi-Limb Carry-Chain Coalescing + Division/Bounds Rules (`src/smt2_ring.rs`, `src/smt2_parser.rs`)**:
+  - Exact mod-$2^w$ polynomial normalization up to 256 bits (`MAX_RING_TERMS = 256`) across `bvadd`/`bvsub`/`bvneg`/`bvnot` (`~x = -x - 1`), `bvmul` (with Boolean-atom idempotence $b^2 = b$), `bvshl`, exact non-overflowing `bvlshr`/`bvashr`, low-bit `extract(hi, 0)` homomorphism, `zero_extend`, exact `sign_extend` (`zext(x) + (2^W - 2^w) * sign`), and `ite` (`e + c*(t - e)`), plus **exact algebraic CSE (`RingTable::poly_canon`)** that unifies ring-equivalent sub-expressions (e.g. scalar vs. AVX2 negated-constant YCbCr before `bvashr(_, 20)`, or `min+sat_sub == a` before blending) in O(1) before Wallace bit-blasting or right-shifts!
+  - **Word-level `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem` quotient-remainder shortcuts** (`(a / b) * b → a - (a % b)` unconditionally even for `b == 0`, `(q * d + r) / d → q` under `d >= 1, r < d`, plus `(q, r)` memoization), plus **word-level `bvmul` operand cut proving** before Wallace multiplier bit-blasting.
   - Automatically gated off on large (`>= 100 KB`) pure-bitwise/XOR SIMD miters with zero `bvmul`/arrays/bounds to avoid metadata hashing overhead.
   - Exact unsigned interval & overflow-free monomial dominance pre-pass discharging x86-64 Family-5 64-bit pointer/page-safety no-wrap guards (`base + len <= page_end`, `bvult(base + len, base)`) in sub-millisecond time while preserving all bound constraints on SAT models.
-- **Arbitrary-width `QF_BV` & Bounded `QF_AUFBV` engine (`src/bv.rs`, `src/smt2_parser.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`/`bvsmod`, strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`), and **bounded `QF_ABV`/`QF_UFBV`/`QF_AUFBV`** via read-over-write elimination (`RingPoly::diff_const` non-aliasing shortcut + conditional `ArrayVal::Ite`) and **lazy CEGAR Ackermannization** (`<= 64` sites; cleanly fails closed to `Unknown` on `> 64` sites, array extensionality `(= m1 m2)`, or non-BV/nested sorts).
+- **Arbitrary-width `QF_BV` & Bounded `QF_AUFBV` engine (`src/bv.rs`, `src/smt2_parser.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression**, **sign-negation constant canonicalization (`x * (-c) → -(x * c)`) & narrow `sext` constant-mul folding**, zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`/`bvsmod`, strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`), and **bounded `QF_ABV`/`QF_UFBV`/`QF_AUFBV`** via read-over-write elimination (`RingPoly::diff_const` non-aliasing shortcut + conditional `ArrayVal::Ite`) and **lazy CEGAR Ackermannization** (`<= 64` sites; cleanly fails closed to `Unknown` on `> 64` sites, array extensionality `(= m1 m2)`, or non-BV/nested sorts).
 - **Zero-dependency SMT-LIB2 reader, Incremental Sessions, & Guard Abduction (`src/smt2_parser.rs`)**:
   - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models) with **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
-  - **Wave-leveled, coalesced, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`, up to 2,048 cuts)**: levels SSA cuts into topological dependency waves, coalesces narrow (`<= 16`-bit) independent AVX-512 byte cuts (`128 cuts → 17 steps`), and keeps wide (`>= 32`-bit) arithmetic lanes isolated so a second independent solver (Bitwuzla / Yices2) proves 256-bit and 512-bit AVX-512 SIMD miters **24×–47× faster** with zero TCB weakening.
+  - **Wave-leveled, coalesced, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`, up to 2,048 cuts)**: levels SSA cuts into topological dependency waves, coalesces narrow (`<= 16`-bit) independent AVX-512 byte cuts (`128 cuts → 17 steps`), and exposes **`coalesce_lane_group` / `coalesce_max_steps`** so subprocess-based 2nd solvers (Bitwuzla / Yices2) can also batch 2–4 independent `32`/`64`-bit lanes per wave step (`48 cuts → 13 steps`) with zero TCB weakening.
   - **Persistent incremental `push`/`pop`, `session_batch`, & `check_assumptions` (`Smt2Session`)**: parses and bit-blasts a shared `QF_BV`/`QF_AUFBV` base contract once and tests dozens–thousands of candidate assumptions reusing the AXIG, Tseitin variables, learned CDCL clauses, and learned theory congruence lemmas.
   - **Incremental guard abduction (`abduce_guard`)**: synthesizes the weakest sound unsigned entry precondition (`ule`, `uge`, or `nonzero`) over a `BitVec(1..=64)` variable using incremental binary search + counterexample jumping inside one `Smt2Session` (e.g., exact 64-bit pointer no-wrap guard in `8.1–9.0 ms`).
 - **Exact mod-$2^w$ Loop-IR ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
@@ -25,32 +27,36 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 
 ## Benchmarks
 
-### x86-64 128/256/512-bit SIMD, GF(2), Multi-Limb `MULX`/`ADCX`, Word-Level `bvmul`, & Bounds Miters (`solve_smt2`)
+### x86-64 128/256/512-bit SIMD, GF(2), Multi-Limb `MULX`/`ADCX`, Word-Level `bvmul`/`bvudiv`, & Bounds Miters (`solve_smt2`)
 
 | x86-64 Miter | Result | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
 |---|---|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | `unsat` | 3,711.04 ms | 3,100.55 ms | **24.05 ms** | **154× / 129×** |
-| `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **16.84 ms** | **>590× / >590×** |
-| `256b_avx2_32x8_hex_codec` | `unsat` | 77.57 ms | 4.31 ms | **2.92 ms** | **27× / 1.5×** |
-| `256b_2stage_sat_blend` | `unsat` | 414.11 ms | 1,083.99 ms | **15.84 ms** | **26× / 68×** |
-| `256b_vpshufb_hex_lut` | `unsat` | 40.63 ms | 23.38 ms | **3.36 ms** | **12× / 7.0×** |
-| `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **18.09 ms** | **>550× / >550×** |
+| `256b_ymm_8x32_sat_miter` | `unsat` | 3,589.42 ms | 3,185.63 ms | **18.43 ms** | **195× / 173×** |
+| `256b_2stage_sat_blend` | `unsat` | 427.92 ms | 1,081.01 ms | **2.44 ms** | **175× / 443×** |
+| `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **17.14 ms** | **>580× / >580×** |
+| `256b_avx2_32x8_hex_codec` | `unsat` | 81.02 ms | 4.24 ms | **6.31 ms** | **13× / 0.7×** |
+| `256b_vpshufb_hex_lut` | `unsat` | 40.28 ms | 23.26 ms | **12.22 ms** | **3.3× / 1.9×** |
+| `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **16.75 ms** | **>590× / >590×** |
 | `128b_mulx_adcx_2limb` | `unsat` | *TO (10s)* | *TO (10s)* | **25.19 ms** | **>397× / >397×** |
-| `64b_wordcut_or_and_mul` | `unsat` | *TO (5s)* | 169.59 ms | **21.21 ms** | **>235× / 8.0×** |
-| `64b_ashr_shl_sext_mul` | `unsat` | 23.44 ms | 103.37 ms | **4.73 ms** | **5.0× / 21.9×** |
-| `64b_ite_distrib_mul` | `unsat` | 1.70 ms | 72.30 ms | **16.26 ms** | **0.1× / 4.4×** |
-| `64b_bvnot_mul_ident` | `unsat` | *TO (5s)* | 0.83 ms | **12.08 ms** | **>414× / 0.1×** |
+| `jpeg_ycbcr_6xmul_24b` | `unsat` | 20.78 ms | *TO (5s)* | **0.85 ms** | **24× / >5,800×** |
+| `magic_div16_exh` (16-bit) | `unsat` | 4,885.34 ms | 720.88 ms | **1.68 ms** | **2,908× / 429×** |
+| `div64_qr_ident` (`(a/b)*b+a%b`) | `unsat` | *TO (5s)* | *TO (5s)* | **7.35 ms** | **>680× / >680×** |
+| `div32_euclid_bounds` | `unsat` | *TO (5s)* | *TO (5s)* | **0.98 ms** | **>5,100× / >5,100×** |
+| `64b_wordcut_or_and_mul` | `unsat` | *TO (5s)* | 167.23 ms | **20.16 ms** | **>248× / 8.3×** |
+| `64b_ashr_shl_sext_mul` | `unsat` | 18.19 ms | 88.18 ms | **3.13 ms** | **5.8× / 28.2×** |
 | `64b_fam5_ptr_nowrap` | `unsat` | 26.01 ms | 2.41 ms | **0.14 ms** | **186× / 17×** |
-| `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **2.13 ms** | **219× / 10×** |
+| `early_sat_12stage_cone` | `sat` | 321.36 ms | 322.93 ms | **5.93 ms** | **54× / 54×** |
+| `256b_avx2_buggy_lane_sat` | `sat` | 486.79 ms | 22.85 ms | **3.49 ms** | **139× / 6.5×** |
 
 ### Zero-Trust Dual-Solver `cut_plan` Handoff (256-bit AVX2 & 512-bit AVX-512)
 
 | SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Cuts → Steps | Cut-Plan Bitwuzla (1T) | Bitwuzla Speedup |
 |---|---:|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | **24.05 ms** | 24 → 17 | **94.83 ms** | **33.2×** |
-| `256b_2stage_sat_blend` | 1,059.02 ms | **15.84 ms** | 24 → 17 | **22.35 ms** | **47.4×** |
-| `avx512_64x8_2stage` | 92.66 ms | **14.97 ms** | 128 → 17 | **53.50 ms** | **1.7×** *(7.5× fewer steps)* |
-| `avx512_16x32_sat_miter` | *TO (5s)* | **89.12 ms** | 48 → 33 | **202.55 ms** | **>24×** *(rescued!)* |
+| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | **18.43 ms** | 24 → 17 | **94.83 ms** | **33.2×** |
+| `256b_2stage_sat_blend` | 1,059.02 ms | **2.44 ms** | 24 → 17 | **22.35 ms** | **47.4×** |
+| `avx512_64x8_2stage` | 90.89 ms | **16.53 ms** | 128 → 17 | **53.48 ms** | **1.7×** *(7.5× fewer steps)* |
+| `avx512_16x32_sat_miter` | *TO (5s)* | **63.25 ms** | 48 → 33 *(grp=1)* | **210.68 ms** | **>24×** *(rescued!)* |
+| `avx512_16x32_3stage` | *TO (5s)* | **34.14 ms** | 48 → 13 *(grp=4)* | **39.49 ms** | **>126×** *(rescued!)* |
 
 ### Bounded `QF_ABV` / `QF_AUFBV`, `bvsmod`, Layer-1 Hints, Incremental Sessions, & Pare Loop IR v2
 
