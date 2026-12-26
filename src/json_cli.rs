@@ -949,7 +949,11 @@ fn handle_request_inner(
 ) -> Result<(Json, CertFraming, Vec<BinaryBlob>, Option<u64>), String> {
     let root = parse_json(input)?;
     let obj = root.as_obj()?;
-    let cmd = obj.get("cmd").ok_or("request missing 'cmd'")?.as_str()?;
+    let cmd = match obj.get("cmd") {
+        Some(cmd) => cmd.as_str()?,
+        None if matches!(obj.get("op"), Some(Json::Str(op)) if op == "ping") => "ping",
+        None => return Err("request missing 'cmd'".into()),
+    };
     let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
     let framing = parse_cert_framing(obj, allow_binary, allow_memfd)?;
 
