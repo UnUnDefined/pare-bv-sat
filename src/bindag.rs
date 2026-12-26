@@ -2620,6 +2620,7 @@ fn write_framed_reply<W: Write>(
 }
 
 fn solve_slab_to_reply(
+    prefix: &mut Option<crate::bv_cert::BlastPrefix>,
     slab: &[u8],
     timeout_ms: u64,
     req_flags: u32,
@@ -2650,7 +2651,7 @@ fn solve_slab_to_reply(
     let max_threads = crate::json_cli::default_threads();
 
     if emit_cert {
-        return match crate::bv_cert::solve_evbd_certified(
+        return match crate::bv_cert::solve_evbd_certified_cached(
             slab,
             timeout_ms,
             produce_model,
@@ -2659,6 +2660,7 @@ fn solve_slab_to_reply(
             max_threads,
             cut_opts,
             cert_max_bytes,
+            Some(prefix),
         ) {
             Ok(res) => {
                 let (j, blobs) = crate::json_cli::format_certified_solve_result_with_blobs(
@@ -2819,6 +2821,7 @@ fn parse_optional_tail(
 /// Read and process one request from `reader` (Mode A `B ...`, path `M ...`, or NDJSON `{...}`).
 /// Returns `Ok(false)` on clean EOF.
 fn handle_one_stdin_request<R: BufRead, W: Write>(
+    prefix: &mut Option<crate::bv_cert::BlastPrefix>,
     reader: &mut R,
     out: &mut W,
     bitwuzla: Option<&BitwuzlaWorker>,
@@ -2878,6 +2881,7 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
             match (parsed_timeout, parsed_flags) {
                 (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
                     Ok((cut_opts, req_id, cert_max_bytes)) => solve_slab_to_reply(
+                        prefix,
                         &slab,
                         timeout_ms,
                         flags,
@@ -2907,6 +2911,7 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                     (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
                         Ok((cut_opts, req_id, cert_max_bytes)) => match load_slab_from_path(path) {
                             Ok(slab) => solve_slab_to_reply(
+                                prefix,
                                 slab.as_slice(),
                                 timeout_ms,
                                 flags,
@@ -2950,9 +2955,10 @@ pub fn run_serve_bin(
     let mut reader = BufReader::with_capacity(64 * 1024, stdin.lock());
     let mut stdout = std::io::stdout().lock();
     let mut line_buf = Vec::with_capacity(256);
+    let mut prefix = None;
 
     let Some(sfd) = sock_fd else {
-        while handle_one_stdin_request(&mut reader, &mut stdout, bitwuzla, &mut line_buf, None)? {}
+        while handle_one_stdin_request(&mut prefix, &mut reader, &mut stdout, bitwuzla, &mut line_buf, None)? {}
         return Ok(());
     };
 
@@ -2978,6 +2984,7 @@ pub fn run_serve_bin(
             // Drain any already-buffered stdin data before blocking in `poll`.
             if stdin_open && !reader.buffer().is_empty() {
                 if !handle_one_stdin_request(
+                    &mut prefix,
                     &mut reader,
                     &mut stdout,
                     bitwuzla,
@@ -3029,6 +3036,7 @@ pub fn run_serve_bin(
                                     Some(hdr.slab_bytes as usize),
                                 ) {
                                     Ok(slab) => solve_slab_to_reply(
+                                        &mut prefix,
                                         slab.as_slice(),
                                         hdr.timeout_ms as u64,
                                         hdr.req_flags,
@@ -3053,6 +3061,7 @@ pub fn run_serve_bin(
 
             if stdin_open && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
                 if !handle_one_stdin_request(
+                    &mut prefix,
                     &mut reader,
                     &mut stdout,
                     bitwuzla,
