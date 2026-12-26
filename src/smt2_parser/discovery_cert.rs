@@ -1027,6 +1027,25 @@ pub(super) fn certify_evbd_slab(
     }
 }
 
+/// Independently lower a synthesis claim from its SMT terms. Discovery
+/// literals, assumption selectors and interpolation labels never enter EVBD.
+pub(crate) fn certify_refutation(
+    base: &str,
+    formula: &str,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Result<ObligationCert, String> {
+    let mut low = Smt2EvbdLowerer::new();
+    let cmds = parse_commands(base)?;
+    let terms = parse_commands(formula)?;
+    match low.exec_commands(&cmds).and_then(|_| low.lower_constraint_list(&terms)) {
+        Ok(ids) => low.roots.extend(ids),
+        Err(EvbdLowerErr::Unsupported(r)) => return Ok(ObligationCert::unsupported(r)),
+        Err(EvbdLowerErr::Parse(e)) => return Err(e),
+    }
+    certify_evbd_slab(low.finish_slab(), timeout_ms, 1, max_bytes)
+}
+
 /// Build and certify the `abduce_guard` safety obligation `UNSAT(base && guard && bad)`
 /// as a standard `EVBD` v1 slab + `EVIS-CERT-v1` binary LRAT proof.
 pub fn certify_abduce_guard(

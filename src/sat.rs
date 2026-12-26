@@ -3966,6 +3966,45 @@ impl SatSolver {
         max_conflicts: Option<u64>,
         deadline: Option<std::time::Instant>,
     ) -> SolveStatus {
+        self.solve_with_core(assumptions, max_conflicts, deadline, None)
+    }
+
+    /// Trace the implication graph *before* backtracking. At the first
+    /// failed assumption all decisions are assumptions. Empty levels from
+    /// already-true literals do not contribute a decision.
+    fn failed_assumptions(&mut self, failed: Lit, core: &mut Vec<usize>) {
+        core.push(self.decision_level() as usize);
+        let stamp = self.next_seen_stamp();
+        let mut stack = vec![failed.var()];
+        while let Some(v) = stack.pop() {
+            if self.level[v] == 0 || self.seen[v] == stamp {
+                continue;
+            }
+            self.seen[v] = stamp;
+            let reason = self.reason[v];
+            if reason == REASON_DECISION {
+                core.push(self.level[v] as usize - 1);
+            } else if reason & REASON_BINARY_BIT != 0 {
+                stack.push(Lit(reason & !REASON_BINARY_BIT).var());
+            } else {
+                let clause = &self.clauses[reason as usize];
+                let start = clause.start as usize;
+                stack.extend(self.lit_pool[start..start + clause.len as usize].iter().map(|l| l.var()));
+            }
+        }
+        core.sort_unstable();
+    }
+
+    pub(crate) fn solve_with_core(
+        &mut self,
+        assumptions: &[Lit],
+        max_conflicts: Option<u64>,
+        deadline: Option<std::time::Instant>,
+        mut core: Option<&mut Vec<usize>>,
+    ) -> SolveStatus {
+        if let Some(out) = &mut core {
+            out.clear();
+        }
         self.cancel_until(0);
         if !self.ok {
             return SolveStatus::Unsat;
@@ -4194,7 +4233,9 @@ impl SatSolver {
                     if val == 1 {
                         self.new_decision_level();
                     } else if val == -1 {
-                        // Conflict directly with an assumption!
+                        if let Some(out) = core {
+                            self.failed_assumptions(p, out);
+                        }
                         self.cancel_until(0);
                         return SolveStatus::Unsat;
                     } else {

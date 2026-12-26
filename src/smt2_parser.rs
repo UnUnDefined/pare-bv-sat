@@ -5984,6 +5984,7 @@ impl Default for Smt2Session {
     }
 }
 
+pub(crate) mod proof_synth;
 mod abduction;
 pub use abduction::*;
 

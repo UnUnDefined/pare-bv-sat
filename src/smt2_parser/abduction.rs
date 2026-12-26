@@ -26,7 +26,7 @@ fn format_bv_smt2_const(val: u64, width: usize) -> String {
     }
 }
 
-enum Stop {
+pub(super) enum Stop {
     Invalid(String),
     Unknown(String),
 }
@@ -36,19 +36,19 @@ impl From<String> for Stop {
         Self::Invalid(e)
     }
 }
-type Proof<T> = Result<T, Stop>;
+pub(super) type Proof<T> = Result<T, Stop>;
 
 /// One budget and one base context across all obligations. Anything beyond
 /// the base is a temporary assumption. Read models before popping the frame.
-struct ProofSession {
-    sess: Smt2Session,
-    start: Instant,
-    deadline: Option<Instant>,
-    queries: usize,
+pub(super) struct ProofSession {
+    pub(super) sess: Smt2Session,
+    pub(super) start: Instant,
+    pub(super) deadline: Option<Instant>,
+    pub(super) queries: usize,
 }
 
 impl ProofSession {
-    fn new(ms: u64) -> Result<Self, String> {
+    pub(super) fn new(ms: u64) -> Result<Self, String> {
         let start = Instant::now();
         let deadline = if ms == 0 {
             None
@@ -67,7 +67,7 @@ impl ProofSession {
         })
     }
 
-    fn remaining(&self) -> Proof<u64> {
+    pub(super) fn remaining(&self) -> Proof<u64> {
         match self.deadline {
             None => Ok(0),
             Some(d) => {
@@ -80,7 +80,7 @@ impl ProofSession {
         }
     }
 
-    fn load(&mut self, base: &str) -> Proof<()> {
+    pub(super) fn load(&mut self, base: &str) -> Proof<()> {
         let cmds = parse_commands(base)?;
         let mut names = HashSet::new();
         for node in &cmds {
@@ -121,7 +121,7 @@ impl ProofSession {
         Ok(self.and(sigs))
     }
 
-    fn formula(&mut self, text: &str) -> Proof<Signal> {
+    pub(super) fn formula(&mut self, text: &str) -> Proof<Signal> {
         self.terms(&parse_commands(text)?)
     }
 
@@ -154,7 +154,7 @@ impl ProofSession {
         result
     }
 
-    fn sat(&mut self, assumptions: &[Signal]) -> Proof<bool> {
+    pub(super) fn sat(&mut self, assumptions: &[Signal]) -> Proof<bool> {
         Ok(self.probe(assumptions, |_| ())?.is_some())
     }
 
@@ -168,7 +168,7 @@ impl ProofSession {
     }
 }
 
-fn symbol(name: &str) -> Proof<String> {
+pub(super) fn symbol(name: &str) -> Proof<String> {
     if name.is_empty()
         || name.contains(['|', '\\'])
         || matches!(
@@ -428,7 +428,7 @@ struct Predicate {
 
 // Validate free state references. SMT-LIB let bindings are simultaneous,
 // so right-hand sides are evaluated outside the new scope.
-fn reject_free(node: &Sexp<'_>, forbidden: &HashSet<&str>, bound: &mut Vec<String>) -> Proof<()> {
+pub(super) fn reject_free(node: &Sexp<'_>, forbidden: &HashSet<&str>, bound: &mut Vec<String>) -> Proof<()> {
     if let Some(name) = node.sym() {
         if forbidden.contains(name) && !bound.iter().any(|b| b == name) {
             return Err(Stop::Invalid(format!(

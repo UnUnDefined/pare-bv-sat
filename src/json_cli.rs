@@ -10,6 +10,8 @@
 //!
 //! Supports both one-shot (`--json`) and persistent line-delimited (`--serve`) modes.
 
+mod proof_synth;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -960,7 +962,7 @@ fn handle_request_inner(
     let obj = root.as_obj()?;
     let cmd = match obj.get("cmd") {
         Some(cmd) => cmd.as_str()?,
-        None if matches!(obj.get("op"), Some(Json::Str(op)) if op == "ping") => "ping",
+        None if obj.contains_key("op") => obj["op"].as_str()?,
         None => return Err("request missing 'cmd'".into()),
     };
     let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
@@ -978,6 +980,9 @@ fn handle_request_inner(
             m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("discovery_lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("binary_cert_framing_v1".to_string(), Json::Bool(true));
+            for capability in ["mus_mcs_v1", "backbone_equiv_v1"] {
+                m.insert(capability.into(), Json::Bool(true));
+            }
             m.insert("lrat_bve_trim_v1".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
@@ -1822,6 +1827,9 @@ fn handle_request_inner(
                 attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
+        }
+        "extract_mus_mcs" | "extract_backbone_equiv" => {
+            proof_synth::handle(cmd, obj, framing, &mut blobs)
         }
         "cegis_synth" => {
             let t_req = std::time::Instant::now();
