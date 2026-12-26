@@ -3246,7 +3246,6 @@ impl SatSolver {
         &mut self,
         start_cref: u32,
         exclude_var: Option<usize>,
-        extra_l0_vars: &[usize],
         out_decisions: &mut Vec<Lit>,
         out_hints: &mut Vec<u64>,
     ) {
@@ -3262,7 +3261,7 @@ impl SatSolver {
 
         let s_start = self.clauses[start_cref as usize].start as usize;
         let s_end = s_start + self.clauses[start_cref as usize].len as usize;
-        let mut l0_vars_local: Vec<usize> = extra_l0_vars.to_vec();
+        let mut l0_vars_local = Vec::new();
 
         for idx in s_start..s_end {
             let q = self.lit_pool[idx];
@@ -3457,7 +3456,6 @@ impl SatSolver {
                         self.lrat_vivify_analyze(
                             r_lit,
                             Some(lit.var()),
-                            &[],
                             &mut used_decs,
                             &mut hints,
                         );
@@ -3485,10 +3483,22 @@ impl SatSolver {
                         self.lrat_vivify_analyze(
                             r_lit,
                             Some(lit.var()),
-                            &l0_dropped,
                             &mut used_decs,
                             &mut hints,
                         );
+                        // Under just the prefix decisions D, propagation proved !lit.
+                        // Negating the strengthened clause also assigns the suffix,
+                        // which could satisfy a hint or conflict early in that chain.
+                        // First prove (!D | !lit), then resolve it with the original
+                        // clause. Every decision in D falsifies a retained literal.
+                        new_clause.clear();
+                        new_clause.extend(used_decs.iter().map(|d| d.neg()));
+                        new_clause.push(lit.neg());
+                        let lrat = self.lrat.as_mut().unwrap();
+                        let lemma = lrat.log_add(&new_clause, &hints);
+                        hints.clear();
+                        hints.extend(l0_dropped.iter().map(|&v| lrat.unit_id[v]));
+                        hints.push(lemma);
                         hints.push(old_cid);
                         new_clause.clear();
                         for (j, &wl) in work.iter().enumerate() {
@@ -3513,7 +3523,6 @@ impl SatSolver {
                         self.lrat_vivify_analyze(
                             ccref,
                             None,
-                            &[],
                             &mut used_decs,
                             &mut hints,
                         );
