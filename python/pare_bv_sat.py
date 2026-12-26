@@ -254,16 +254,39 @@ class PareBvSatClient:
         var: str,
         *,
         mode: str = "ule",
+        var2: str | None = None,
         timeout_ms: int = 5_000,
     ) -> dict[str, Any]:
-        """Synthesize the weakest sound unsigned guard on `var` making `smt2 /\\ bad /\\ guard` UNSAT."""
+        """Find a sound guard with at least one feasible entry state."""
+        req = dict(cmd="abduce_guard", smt2=smt2, bad=bad, var=var,
+                   mode=mode, timeout_ms=timeout_ms)
+        if var2 is not None:
+            req["var2"] = var2
+        return self.call(req)
+
+    def abduce_invariant(
+        self,
+        base_smt2: str = "",
+        *,
+        init_smt2: str,
+        step_smt2: str,
+        bad_smt2: str,
+        phi_vars: list[dict[str, Any] | tuple[str, str, int]],
+        exit_smt2: str = "",
+        candidate_preds: list[str] | None = None,
+        timeout_ms: int = 5_000,
+    ) -> dict[str, Any]:
+        """Prove a loop invariant. A failed search does not imply unsafety."""
         return self.call(
             {
-                "cmd": "abduce_guard",
-                "smt2": smt2,
-                "bad": bad,
-                "var": var,
-                "mode": mode,
+                "cmd": "abduce_invariant",
+                "base_smt2": base_smt2,
+                "init_smt2": init_smt2,
+                "step_smt2": step_smt2,
+                "exit_smt2": exit_smt2,
+                "bad_smt2": bad_smt2,
+                "phi_vars": phi_vars,
+                "candidate_preds": candidate_preds or [],
                 "timeout_ms": timeout_ms,
             }
         )

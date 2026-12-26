@@ -1959,3 +1959,172 @@ fn cegis_synth_rejects_ambiguous_bindings_and_ignored_assertions() {
         assert!(!res.as_obj().unwrap()["ok"].as_bool().unwrap());
     }
 }
+
+#[test]
+fn abduce_guard_checks_feasibility_and_tightness() {
+    use pare_bv_sat::smt2_parser::abduce_interval_guard;
+    let guard = |base: &str, bad: &str, mode: &str| {
+        abduce_interval_guard(
+            &format!("(declare-const x (_ BitVec 8)){base}"),
+            bad,
+            "x",
+            mode,
+            5000,
+        )
+        .unwrap()
+    };
+    for mode in ["ule", "uge", "nonzero"] {
+        let r = guard("(assert (= x #x02))(assert (= x #x03))", "false", mode);
+        assert_eq!(r.status, "vacuous");
+        assert!(!r.non_vacuous && r.guard_smt2.is_none());
+    }
+    for (base, bad, mode, k) in [
+        ("(assert (bvuge x #x64))", "(bvugt x #x69)", "ule", 105),
+        ("(assert (bvule x #x08))", "(bvult x #x07)", "uge", 7),
+        ("", "(= x #x00)", "nonzero", 1),
+    ] {
+        let r = guard(base, bad, mode);
+        assert_eq!((r.status, r.bound), ("proved", Some(k)));
+        assert!(r.non_vacuous && r.exact);
+    }
+    for mode in ["ule", "uge", "nonzero"] {
+        let r = guard("(assert (= x #x00))", "(= x #x00)", mode);
+        assert_eq!(r.status, "unsatisfiable");
+        assert!(!r.non_vacuous && r.guard_smt2.is_none());
+    }
+    let r = guard("", "false", "nonzero");
+    assert_eq!(r.status, "always");
+    assert!(r.non_vacuous);
+}
+
+#[test]
+fn abduce_guard_relational_gap_and_headroom() {
+    use pare_bv_sat::smt2_parser::abduce_guard;
+    const BASE: &str = "(declare-const x (_ BitVec 8))(declare-const y (_ BitVec 8))";
+    for (mode, bad, k) in [
+        ("rel_ult", "(bvuge x y)", 0),
+        ("rel_ule", "(bvugt x y)", 0),
+        ("rel_ule", "(bvuge x y)", 1),
+        ("rel_ult", "(or (bvuge x y) (bvule (bvsub y x) #x03))", 3),
+        ("no_uadd_ovf", "(bvult (bvadd x y) x)", 0),
+        (
+            "no_uadd_ovf",
+            "(or (bvult (bvadd x y) x) (bvugt (bvadd x y) #xf7))",
+            8,
+        ),
+    ] {
+        let r = abduce_guard(BASE, bad, "x", mode, Some("y"), 5000).unwrap();
+        assert_eq!((r.status, r.bound), ("proved", Some(k)), "{r:?}");
+        assert!(r.non_vacuous && r.exact);
+    }
+    assert!(abduce_guard(BASE, "false", "x", "rel_ult", None, 5000).is_err());
+    assert!(
+        abduce_guard(
+            &format!("{BASE}(declare-const z (_ BitVec 7))"),
+            "false",
+            "x",
+            "rel_ult",
+            Some("z"),
+            5000
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn abduce_invariant_bounded_and_relational_loops() {
+    use pare_bv_sat::smt2_parser::{AbduceInvariantRequest, PhiVar, abduce_invariant};
+    let phi = |a: &str, b: &str| PhiVar {
+        name: a.into(),
+        next_name: b.into(),
+        width: 8,
+    };
+    let mut req = AbduceInvariantRequest {
+        phi_vars: vec![phi("i", "ii")],
+        base_smt2: "(declare-const n (_ BitVec 8))".into(),
+        init_smt2: "(assert (= i #x00))".into(),
+        step_smt2: "(= ii (bvadd i #x01))".into(),
+        exit_smt2: "(bvuge i n)".into(),
+        bad_smt2: "(bvugt i n)".into(),
+        timeout_ms: 5000,
+        ..Default::default()
+    };
+    let r = abduce_invariant(&req).unwrap();
+    assert_eq!(r.status, "proved", "{r:?}");
+    assert!(r.non_vacuous && r.predicates.contains(&"(bvule i n)".into()));
+    req.base_smt2.clear();
+    req.exit_smt2 = "(= i #x2a)".into();
+    req.bad_smt2 = "(bvugt i #x2a)".into();
+    assert_eq!(abduce_invariant(&req).unwrap().status, "proved");
+    req.exit_smt2.clear();
+    let r = abduce_invariant(&req).unwrap();
+    assert_eq!(r.status, "failed");
+    assert!(r.invariant_smt2.is_none() && r.non_vacuous);
+    req.init_smt2 = "(assert (= i #x01))(assert (= i #x02))".into();
+    let r = abduce_invariant(&req).unwrap();
+    assert_eq!(r.status, "vacuous");
+    assert!(!r.non_vacuous && r.invariant_smt2.is_none());
+
+    req.phi_vars = vec![phi("lo", "lo2"), phi("hi", "hi2")];
+    req.init_smt2 = "(bvult lo hi)".into();
+    req.step_smt2 = "(and (bvult lo hi) (= lo2 (bvadd lo #x01)) (= hi2 hi))".into();
+    req.bad_smt2 = "(bvugt lo hi)".into();
+    let r = abduce_invariant(&req).unwrap();
+    assert_eq!(r.status, "proved", "{r:?}");
+    assert!(r.rounds >= 2 && r.predicates.contains(&"(bvule lo hi)".into()));
+    assert!(!r.predicates.contains(&"(bvult lo hi)".into()));
+}
+
+#[test]
+fn abduce_invariant_scope_and_fail_closed() {
+    use pare_bv_sat::json_cli::{handle_request_json, parse_json};
+    let run = |pred: &str, step: &str| {
+        let req = format!(
+            r##"{{
+            "cmd":"abduce_invariant","phi_vars":[{{"name":"i","next_name":"ii","width":8}},["ix","ix2",8]],
+            "init_smt2":"(and (= i #x00) (= ix #x01))",
+            "step_smt2":"(and (= ii (bvadd i {step})) (= ix2 ix))",
+            "bad_smt2":"(= ((_ extract 0 0) i) #b1)",
+            "candidate_preds":["{pred}"]
+        }}"##
+        );
+        parse_json(&handle_request_json(&req, None)).unwrap()
+    };
+    // Inner ii must not capture the next-state value of i.
+    let pred = "(let ((ii #x00)) (= (bvand |i| ix) ii))";
+    let r = run("(let ((ii #x00)) (= (bvand |i| #x01) ii))", "#x02");
+    assert_eq!(r.as_obj().unwrap()["status"].as_str().unwrap(), "proved");
+    let r = run(pred, "#x01");
+    assert_eq!(r.as_obj().unwrap()["status"].as_str().unwrap(), "failed");
+    for pred in ["(= i ii)", "true false", "(= i #x00) (assert false)"] {
+        assert!(!run(pred, "#x01").as_obj().unwrap()["ok"].as_bool().unwrap());
+    }
+}
+
+#[test]
+fn abduce_invariant_rejects_hidden_assumptions_and_checks_empty_conjunction() {
+    use pare_bv_sat::smt2_parser::{AbduceInvariantRequest, PhiVar, abduce_invariant};
+    let mut req = AbduceInvariantRequest {
+        phi_vars: vec![PhiVar { name: "i".into(), next_name: "j".into(), width: 8 }],
+        init_smt2: "true".into(),
+        step_smt2: "(= j (bvadd i #x01))".into(),
+        bad_smt2: "false".into(),
+        timeout_ms: 5000,
+        ..Default::default()
+    };
+    let ok = abduce_invariant(&req).unwrap();
+    assert_eq!(ok.invariant_smt2.as_deref(), Some("true"));
+    assert!(ok.predicates.is_empty() && ok.non_vacuous);
+    for base in [
+        "(declare-const i (_ BitVec 16))",
+        "(assert (= i #x00))",
+        "(define-fun hidden () Bool (= j #x00))",
+    ] {
+        req.base_smt2 = base.into();
+        assert!(abduce_invariant(&req).is_err());
+    }
+    req.base_smt2 = "(declare-const unsupported Int)".into();
+    let unknown = abduce_invariant(&req).unwrap();
+    assert_eq!(unknown.status, "unknown");
+    assert!(unknown.invariant_smt2.is_none());
+}

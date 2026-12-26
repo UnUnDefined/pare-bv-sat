@@ -1123,12 +1123,14 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .map(|v| v.as_u64())
                 .transpose()?
                 .unwrap_or(5_000);
-            let res = crate::smt2_parser::abduce_interval_guard(
-                base_smt2, bad, var, mode, timeout_ms,
+            let var2 = obj.get("var2").map(Json::as_str).transpose()?;
+            let res = crate::smt2_parser::abduce_guard(
+                base_smt2, bad, var, mode, var2, timeout_ms,
             )?;
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("status".to_string(), Json::Str(res.status.to_string()));
+            m.insert("non_vacuous".into(), Json::Bool(res.non_vacuous));
             if let Some(g) = res.guard_smt2 {
                 m.insert("guard_smt2".to_string(), Json::Str(g));
             }
@@ -1146,6 +1148,58 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             );
             if let Some(reason) = res.reason {
                 m.insert("reason".to_string(), Json::Str(reason));
+            }
+            Ok(Json::Object(m))
+        }
+        "abduce_invariant" => {
+            use crate::smt2_parser::{AbduceInvariantRequest, PhiVar, abduce_invariant};
+            let mut phi_vars = Vec::new();
+            for item in obj.get("phi_vars").ok_or("missing 'phi_vars'")?.as_array()? {
+                let (name, next, width) = match item {
+                    Json::Object(v) => (
+                        v.get("name").ok_or("missing phi name")?,
+                        v.get("next_name").ok_or("missing phi next_name")?,
+                        v.get("width").ok_or("missing phi width")?,
+                    ),
+                    Json::Array(a) if a.len() == 3 => (&a[0], &a[1], &a[2]),
+                    _ => return Err("expected phi object or [name, next_name, width]".into()),
+                };
+                phi_vars.push(PhiVar {
+                    name: name.as_str()?.into(),
+                    next_name: next.as_str()?.into(),
+                    width: usize::try_from(width.as_u64()?).map_err(|_| "invalid phi width")?,
+                });
+            }
+            let mut candidate_preds = Vec::new();
+            if let Some(preds) = obj.get("candidate_preds") {
+                for pred in preds.as_array()? {
+                    candidate_preds.push(pred.as_str()?.to_owned());
+                }
+            }
+            let res = abduce_invariant(&AbduceInvariantRequest {
+                base_smt2: obj.get("base_smt2").map(Json::as_str).transpose()?.unwrap_or("").into(),
+                init_smt2: obj.get("init_smt2").ok_or("missing 'init_smt2'")?.as_str()?.into(),
+                step_smt2: obj.get("step_smt2").ok_or("missing 'step_smt2'")?.as_str()?.into(),
+                exit_smt2: obj.get("exit_smt2").map(Json::as_str).transpose()?.unwrap_or("").into(),
+                bad_smt2: obj.get("bad_smt2").ok_or("missing 'bad_smt2'")?.as_str()?.into(),
+                phi_vars,
+                candidate_preds,
+                timeout_ms: obj.get("timeout_ms").map(Json::as_u64).transpose()?.unwrap_or(5000),
+            })?;
+            let mut m = BTreeMap::from([
+                ("ok".into(), Json::Bool(true)),
+                ("status".into(), Json::Str(res.status.into())),
+                ("non_vacuous".into(), Json::Bool(res.non_vacuous)),
+                ("predicates".into(), Json::Array(res.predicates.into_iter().map(Json::Str).collect())),
+                ("rounds".into(), Json::Int(res.rounds as i128)),
+                ("sat_queries".into(), Json::Int(res.sat_queries as i128)),
+                ("elapsed_ms".into(), Json::Float(res.elapsed_us as f64 / 1000.0)),
+            ]);
+            if let Some(inv) = res.invariant_smt2 {
+                m.insert("invariant_smt2".into(), Json::Str(inv));
+            }
+            if let Some(reason) = res.reason {
+                m.insert("reason".into(), Json::Str(reason));
             }
             Ok(Json::Object(m))
         }

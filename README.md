@@ -21,7 +21,7 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
   - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models) with **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
   - **Wave-leveled, coalesced, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`, up to 2,048 cuts)**: levels SSA cuts into topological dependency waves, coalesces narrow (`<= 16`-bit) independent AVX-512 byte cuts (`128 cuts → 17 steps`), and exposes **`coalesce_lane_group` / `coalesce_max_steps`** so subprocess-based 2nd solvers (Bitwuzla / Yices2) can also batch 2–4 independent `32`/`64`-bit lanes per wave step (`48 cuts → 13 steps`) with zero TCB weakening.
   - **Persistent incremental `push`/`pop`, `session_batch`, & `check_assumptions` (`Smt2Session`)**: parses and bit-blasts a shared `QF_BV`/`QF_AUFBV` base contract once and tests dozens–thousands of candidate assumptions reusing the AXIG, Tseitin variables, learned CDCL clauses, and learned theory congruence lemmas.
-  - **Incremental guard abduction (`abduce_guard`)**: synthesizes the weakest sound unsigned entry precondition (`ule`, `uge`, or `nonzero`) over a `BitVec(1..=64)` variable using incremental binary search + counterexample jumping inside one `Smt2Session` (e.g., exact 64-bit pointer no-wrap guard in `8.1–9.0 ms`).
+  - **Guard and invariant inference** in `src/smt2_parser/abduction.rs` checks entry feasibility, searches unary and relational unsigned guards, and proves loop safety by inductive predicate elimination.
 - **Exact mod-$2^w$ Loop-IR ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
 - **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)** with `--threads N` / per-request `max_threads` control.
 
@@ -65,7 +65,7 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 | `qf_abv_memcpy8_row` (8-byte store/load) | 1.02 ms | 4.14 ms | **1.32 ms** | **3.1× vs BZ** |
 | `qf_aufbv_mem_uf_crc` (store + UF) | 1.47 ms | 1.33 ms | **0.74 ms** | **2.0× vs Z3 / 1.8× vs BZ** |
 | `check_assumptions` (50 `QF_AUFBV` hints) | 382.98 ms | 154.03 ms | **261.50 ms** | **1.5× vs Z3** |
-| `abduce_guard` (64-bit pointer no-wrap) | — | — | **8.96 ms** | 65 incremental queries (exact, Z3/BZ verified) |
+| `abduce_guard` (64-bit pointer no-wrap) | — | — | **11.226 ms** | 114 incremental queries including entry feasibility |
 | `session_batch` (2,048 queries on 1 shared DAG) | — | — | **1,134.52 ms** | **554 µs / query** |
 | Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **203.16 ms** | **34× vs Z3 / 12× vs BZ** |
 | Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **654.56 ms** | **8.3× vs Z3 / 21× vs BZ** |
@@ -115,7 +115,9 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
 ### Supported JSON Commands (`--json` / `--serve`)
 - `{"cmd": "solve_smt2", "smt2": "...", "timeout_ms": 15000, "produce_model": true, "fraig": true, "emit_cuts": false, "max_threads": 0}`
 - `{"cmd": "check_assumptions", "smt2": "<shared QF_BV/QF_AUFBV base>", "queries": ["<cond_1>", ...], "timeout_ms": 5000, "produce_model": false}`
-- `{"cmd": "abduce_guard", "smt2": "<base>", "bad": "<bad_cond>", "var": "<target_var>", "mode": "ule"|"uge"|"nonzero", "timeout_ms": 5000}`
+- `{"cmd": "abduce_guard", "smt2": "<base>", "bad": "<bad_cond>", "var": "<target_var>", "mode": "ule", "timeout_ms": 5000}`
+- [`abduce_invariant` and relational `abduce_guard`](#track-e--guards-and-inductive-invariants)
+- [`cegis_synth`](#track-d--parameter-synthesis)
 - `{"cmd": "session_open", "smt2": "<base decls/defs/asserts>"}`
 - `{"cmd": "session_exec", "session_id": 1, "smt2": "(push 1)(assert ...)(check-sat)(pop 1)", "timeout_ms": 5000, "produce_model": false}`
 - `{"cmd": "session_batch", "session_id": 1, "queries": ["...", ...], "timeout_ms": 5000, "produce_model": false}`
@@ -173,6 +175,84 @@ Median server time over five release runs per case, excluding transport and inde
 | Even-byte OR mask | 0x01 | 1 | 0.068 |
 
 The division case used seeds 10, 65535, 9 and 65530. The charset predicates classify all 256 byte values. GFNI results use logical bit rows with row zero in the low byte, so check byte order when encoding a hardware operand.
+
+## Track E • Guards and inductive invariants
+
+### Entry guards
+
+Use `abduce_guard` for a condition that admits at least one entry state while excluding every bad one. The Rust function `abduce_interval_guard` retains its original signature. The new `abduce_guard` accepts an extra `Option<&str>` before the timeout.
+
+```json
+{"cmd":"abduce_guard","smt2":"(declare-const idx (_ BitVec 8))(declare-const len (_ BitVec 8))","bad":"(bvuge idx len)","var":"idx","var2":"len","mode":"rel_ult"}
+```
+
+| Mode | Guard family | Meaning of bound |
+|---|---|---|
+| `ule`, `uge` | x ≤ b, x ≥ b | Largest upper or smallest lower bound |
+| `nonzero` | x ≠ 0 | 1 |
+| `rel_ult`, `rel_ule` | x + k < y, x + k ≤ y | Smallest gap k |
+| `no_uadd_ovf` | x + y ≤ MAX − k | Smallest extra headroom k |
+
+All comparisons are unsigned. Both additions must fit the operand width. Use 1–64 bits and matching widths for `var` and `var2`. The last two rows require `var2`.
+
+The guard search keeps base assertions separate from temporary obligations. A successful result requires SAT for base ∧ guard and UNSAT for base ∧ guard ∧ bad. An infeasible guard rules out all stronger choices while leaving weaker ones eligible.
+
+- `always` returns true when the base is feasible and already safe. `vacuous` means the base is inconsistent.
+- `proved` returns the weakest usable guard in this family. `proved_partial` returns a checked guard when the search stopped before establishing optimality.
+- `unsatisfiable` means the family contains no usable guard. `unknown` means the solver could not establish a result. Only use `guard_smt2` when `non_vacuous` is true.
+
+### Loop invariants
+
+```json
+{"cmd":"abduce_invariant","base_smt2":"(declare-const n (_ BitVec 8))","phi_vars":[["i","ii",8]],"init_smt2":"(= i #x00)","step_smt2":"(= ii (bvadd i #x01))","exit_smt2":"(bvuge i n)","bad_smt2":"(bvugt i n)"}
+```
+
+```python
+from pare_bv_sat import PareBvSatClient
+
+with PareBvSatClient() as client:
+    base = "(declare-const idx (_ BitVec 8))(declare-const len (_ BitVec 8))"
+    guard = client.abduce_guard(base, "(bvuge idx len)", "idx", var2="len", mode="rel_ult")
+    result = client.abduce_invariant(
+        "(declare-const n (_ BitVec 8))",
+        phi_vars=[("i", "ii", 8)], init_smt2="(= i #x00)",
+        step_smt2="(= ii (bvadd i #x01))", exit_smt2="(bvuge i n)",
+        bad_smt2="(bvugt i n)", candidate_preds=["(bvule i n)"],
+    )
+    assert result["status"] == "proved"
+    print(result["invariant_smt2"])  # (bvule i n)
+```
+
+List every changing variable in `phi_vars` as a triple or as `{"name":"i","next_name":"ii","width":8}`. Missing state declarations are supplied automatically. Use distinct names and widths from 1 to 4096. Other declarations represent shared constants. Keep base assertions independent of changing state and pass state explicitly to helper functions. Supply state constraints in `init_smt2` or `step_smt2`. These fields accept Boolean terms or assertions. Omit `exit_smt2` when the transition already includes the loop condition.
+
+Houdini starts with the optional `candidate_preds` and automatically tests nonzero, signed nonnegativity, unsigned pairwise comparisons, addition overflow and comparisons with shared limits. Single counters up to 64 bits also get interval candidates from the guard search. Each custom predicate is one Boolean term over current variables and shared constants. The solver binds state symbols to their next values simultaneously, respecting nested let scopes. It removes predicates contradicted at entry or by a transition and repeats until the conjunction is inductive.
+
+For `proved`, all four obligations must hold under the shared base.
+
+| Query | Required |
+|---|---|
+| init | SAT |
+| init ∧ ¬I | UNSAT |
+| I ∧ ¬exit ∧ step ∧ ¬I′ | UNSAT |
+| I ∧ bad | UNSAT |
+
+Safety includes exit states. This proves partial correctness and makes no termination claim. `vacuous` indicates no initial state. `failed` means the surviving conjunction was insufficient and leaves reachability unresolved. `unknown` includes timeouts and unsupported theory. The response reports `non_vacuous` for entry feasibility, `predicates`, `rounds`, `sat_queries`, `elapsed_ms`, optional `reason`, and `invariant_smt2` only for a proof. Both APIs default to a 5000 ms budget. Zero disables the deadline.
+
+### Guard and loop benchmarks
+
+Median server times over five release runs. Z3 4.16.0 and Bitwuzla 0.11.1 independently confirmed both guard queries and all four loop obligations for every successful benchmark result. An additional 144 generated three-bit guard cases matched exhaustive enumeration of all operand pairs and bounds, including 46 successes and 98 cases with no feasible sound guard.
+
+| Case | Result | SAT queries | ms |
+|---|---|---:|---:|
+| 64-bit pointer and length | len ≤ 0xffff800000000fff | 114 | 11.226 |
+| Strict slice index | idx < len | 4 | 0.022 |
+| Strict gap of three | idx + 3 < len | 18 | 1.249 |
+| 8-bit addition with headroom | sum ≤ 247 | 16 | 0.120 |
+| Counter with immutable limit | i ≤ n | 24 | 0.405 |
+| Counter with mined bound | i ≤ 42 and signed nonnegative | 27 | 0.140 |
+| Two-variable loop | lo ≤ hi and hi ≠ 0 | 14 | 0.376 |
+| Counter with no exit and bad above 42 | failed | 29 | 0.517 |
+| Contradictory initialization | vacuous | 1 | 0.281 |
 
 ## License
 
