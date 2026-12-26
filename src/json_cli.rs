@@ -125,6 +125,15 @@ impl Json {
 
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
+    // Long base64 blobs can be copied in bulk. A full byte scan can
+    // vectorize, and all characters that need escaping are single-byte.
+    if s.len() >= 256 && !s.bytes().fold(false, |escape, b| {
+        escape | matches!(b, 0..=31 | b'"' | b'\\')
+    }) {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -2160,4 +2169,13 @@ pub fn run_serve(bitwuzla: Option<&BitwuzlaWorker>) -> Result<(), String> {
         stdout.flush().map_err(|e| format!("failed flushing stdout: {e}"))?;
     }
     Ok(())
+}
+
+#[test]
+fn long_json_strings_preserve_utf8_and_escape_special_bytes() {
+    for tail in ["", "é", "\"", "\\", "\n", "\u{1f}"] {
+        let input = format!("{}{tail}xyz", "A".repeat(1024));
+        let encoded = Json::Str(input.clone()).to_json_string();
+        assert_eq!(parse_json(&encoded).unwrap().as_str().unwrap(), input);
+    }
 }
