@@ -238,27 +238,42 @@ pub struct LratState {
 
 #[inline(always)]
 fn read_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, CertFinishError> {
+    // Most literals and original clause IDs fit in two bytes.
+    if let Some(&[first, second, ..]) = data.get(*pos..) {
+        if first < 0x80 {
+            *pos += 1;
+            return Ok(first as u64);
+        }
+        if second < 0x80 {
+            *pos += 2;
+            return Ok(u64::from(first & 0x7f) | (u64::from(second) << 7));
+        }
+        if let Some(&third) = data.get(*pos + 2) {
+            if third < 0x80 {
+                *pos += 3;
+                return Ok(u64::from(first & 0x7f)
+                    | (u64::from(second & 0x7f) << 7)
+                    | (u64::from(third) << 14));
+            }
+        }
+    }
     let mut val = 0u64;
-    let mut shift = 0u32;
-    loop {
-        if *pos >= data.len() {
-            return Err(CertFinishError::IncompleteProof(
-                "unexpected EOF reading LRAT uleb128".to_string(),
-            ));
-        }
-        let b = data[*pos];
+    for shift in (0..64).step_by(7) {
+        let b = *data.get(*pos).ok_or_else(|| {
+            CertFinishError::IncompleteProof("unexpected EOF reading LRAT uleb128".to_string())
+        })?;
         *pos += 1;
-        if shift >= 64 {
-            return Err(CertFinishError::IncompleteProof(
-                "overflow reading LRAT uleb128".to_string(),
-            ));
+        if shift == 63 && b > 1 {
+            break;
         }
-        val |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 {
+        val |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
             return Ok(val);
         }
-        shift += 7;
     }
+    Err(CertFinishError::IncompleteProof(
+        "overflow reading LRAT uleb128".to_string(),
+    ))
 }
 
 /// Perform in-memory backward cone-of-influence (COI) trimming on a raw LRAT body
@@ -284,13 +299,17 @@ fn trim_lrat_stream(
         orig_id: u64,
         lits_start: usize,
         lits_end: usize,
+        hints_end: usize,
         hints_start: usize,
         hints_len: u32,
         is_empty: bool,
     }
 
-    let mut steps: Vec<AddStep> = Vec::new();
-    let mut all_hints: Vec<u64> = Vec::new();
+    // Reserve for typical multi-MiB proofs, bounding speculative space for
+    // larger streams whose bytes may mostly be literals or deletions.
+    let estimate = raw.len().min(4 * 1024 * 1024);
+    let mut steps: Vec<AddStep> = Vec::with_capacity(estimate / 128);
+    let mut all_hints: Vec<u64> = Vec::with_capacity(estimate / 4);
     let mut pos = CERT_HEADER_SIZE;
     let mut empty_step_idx: Option<usize> = None;
     let mut is_dense_sequential = true;
@@ -338,6 +357,7 @@ fn trim_lrat_stream(
                     orig_id: id,
                     lits_start,
                     lits_end,
+                    hints_end: pos,
                     hints_start,
                     hints_len,
                     is_empty,
@@ -362,8 +382,10 @@ fn trim_lrat_stream(
     };
 
     let n = end_idx + 1;
-    let mut needed = vec![false; n];
-    needed[end_idx] = true;
+    // In reverse order, the first retained reference to a clause is its
+    // last use. Record the original step index and skip a second hint scan.
+    let mut last_use = vec![usize::MAX; n];
+    last_use[end_idx] = end_idx;
 
     let find_step_idx = |cid: u64| -> Option<usize> {
         if cid <= num_orig {
@@ -379,23 +401,25 @@ fn trim_lrat_stream(
 
     // Backward COI mark pass from empty clause over hint dependencies.
     for i in (0..n).rev() {
-        if !needed[i] {
+        if last_use[i] == usize::MAX {
             continue;
         }
         let hs = steps[i].hints_start;
         let he = hs + steps[i].hints_len as usize;
         for &h in &all_hints[hs..he] {
             if let Some(pidx) = find_step_idx(h) {
-                needed[pidx] = true;
+                if last_use[pidx] == usize::MAX {
+                    last_use[pidx] = i;
+                }
             }
         }
     }
 
     // Dense renumbering of kept derived clauses (`1..=kept_count` -> `num_orig + 1 ..= num_orig + kept_count`).
     let mut old_to_kept: Vec<u32> = vec![u32::MAX; n];
-    let mut kept_steps: Vec<usize> = Vec::new();
+    let mut kept_steps = Vec::with_capacity(n);
     for i in 0..n {
-        if needed[i] {
+        if last_use[i] != usize::MAX {
             old_to_kept[i] = kept_steps.len() as u32;
             kept_steps.push(i);
         }
@@ -403,27 +427,13 @@ fn trim_lrat_stream(
     let kept_count = kept_steps.len();
     debug_assert!(kept_count >= 1 && steps[*kept_steps.last().unwrap()].is_empty);
 
-    // Track last-use kept step index for each kept derived clause to synthesize compact `d` batches.
-    let mut last_use: Vec<u32> = vec![0; kept_count];
-    for (k_idx, &old_i) in kept_steps.iter().enumerate() {
-        let hs = steps[old_i].hints_start;
-        let he = hs + steps[old_i].hints_len as usize;
-        for &h in &all_hints[hs..he] {
-            if let Some(pidx) = find_step_idx(h) {
-                let pk = old_to_kept[pidx] as usize;
-                debug_assert!(pk < k_idx);
-                last_use[pk] = k_idx as u32;
-            }
-        }
-    }
-
     // Group kept derived clauses by the kept step after which they become permanently dead.
     // Skip clauses whose last use is the final empty-clause step (no deletion needed after EOF).
     let final_k = kept_count - 1;
     let mut dead_head: Vec<u32> = vec![u32::MAX; kept_count];
     let mut dead_next: Vec<u32> = vec![u32::MAX; kept_count];
     for k in 0..final_k {
-        let lu = last_use[k] as usize;
+        let lu = old_to_kept[last_use[kept_steps[k]]] as usize;
         if lu < final_k {
             dead_next[k] = dead_head[lu];
             dead_head[lu] = k as u32;
@@ -441,21 +451,26 @@ fn trim_lrat_stream(
         let new_id = num_orig + 1 + (k_idx as u64);
         out.push(b'a');
         write_uleb128(&mut out, new_id);
-        // Copy pre-encoded literal ULEB128 bytes + terminating 0 directly (zero decode/re-encode!).
-        out.extend_from_slice(&raw[s.lits_start..s.lits_end]);
-        let hs = s.hints_start;
-        let he = hs + s.hints_len as usize;
-        for &h in &all_hints[hs..he] {
-            let mapped = if let Some(pidx) = find_step_idx(h) {
-                let pk = old_to_kept[pidx];
-                debug_assert_ne!(pk, u32::MAX);
-                num_orig + 1 + (pk as u64)
-            } else {
-                h
-            };
-            write_uleb128(&mut out, mapped);
+        if is_dense_sequential && kept_count == n {
+            // IDs are unchanged. Copy this addition through its hint terminator,
+            // excluding any old deletions between it and the next addition.
+            out.extend_from_slice(&raw[s.lits_start..s.hints_end]);
+        } else {
+            out.extend_from_slice(&raw[s.lits_start..s.lits_end]);
+            let hs = s.hints_start;
+            let he = hs + s.hints_len as usize;
+            for &h in &all_hints[hs..he] {
+                let mapped = if let Some(pidx) = find_step_idx(h) {
+                    let pk = old_to_kept[pidx];
+                    debug_assert_ne!(pk, u32::MAX);
+                    num_orig + 1 + (pk as u64)
+                } else {
+                    h
+                };
+                write_uleb128(&mut out, mapped);
+            }
+            out.push(0);
         }
-        out.push(0);
         emitted_steps += 1;
 
         // Collect newly dead derived clauses; flush in batches of >= 32 to keep checker RAM low
@@ -773,6 +788,78 @@ impl LratState {
     }
 }
 
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn uleb_boundaries_and_invalid_encodings() {
+        let values = [0, 1, 127, 128, 16383, 16384, 2097151, 2097152, u64::MAX, 0];
+        let mut data = Vec::new();
+        for value in values {
+            write_uleb128(&mut data, value);
+        }
+        let mut pos = 0;
+        for value in values {
+            assert_eq!(read_uleb128(&data, &mut pos).unwrap(), value);
+        }
+        assert_eq!(pos, data.len());
+        for invalid in [&[][..], &[128], &[255, 128], &[255; 10], &[128; 11]] {
+            assert!(read_uleb128(invalid, &mut 0).is_err());
+        }
+        let mut overflow = [0x80; 10];
+        overflow[9] = 2;
+        assert!(read_uleb128(&overflow, &mut 0).is_err());
+    }
+
+    fn body(bytes: &[u8]) -> Vec<u8> {
+        let mut data = vec![0; CERT_HEADER_SIZE];
+        data.extend_from_slice(bytes);
+        data
+    }
+
+    #[test]
+    fn dense_copy_stops_before_old_deletes_and_after_empty_clause() {
+        let first = [b'a', 128, 1, 128, 2, 0, 1, 0];
+        let last = [b'a', 129, 1, 0, 128, 1, 2, 0];
+        let raw = body(&[&first[..], &[b'd', 1, 0], &last, &[b'd', 2, 0]].concat());
+        let expected = body(&[first, last].concat());
+        assert!(trim_lrat_stream(&expected[..expected.len() - 1], 127).is_err());
+        assert_eq!(trim_lrat_stream(&raw, 127).unwrap(), (expected, 2));
+    }
+
+    #[test]
+    fn sparse_last_use_ignores_dead_steps_and_preserves_repeated_references() {
+        // Keep 32 clauses alive across an intermediate use. A dead addition
+        // creates a gap in the retained indices. Deleting these clauses at
+        // their first use instead of their last would move the whole batch.
+        let mut raw = body(&[]);
+        let mut expected = body(&[]);
+        for id in 0..32 {
+            raw.extend([b'a', 5 + id, 2, 0, 1, 0]);
+            expected.extend([b'a', 3 + id, 2, 0, 1, 0]);
+        }
+        for (old, new) in [(37, 35), (39, 36)] {
+            raw.extend([b'a', old, 4, 0]);
+            raw.extend(5..37);
+            expected.extend([b'a', new, 4, 0]);
+            expected.extend(3..35);
+            if old == 37 {
+                raw.extend([0, b'a', 38, 6, 0, 1, 0]);
+                expected.push(0);
+            } else {
+                raw.extend([37, 0]);
+                expected.extend([35, 0]);
+            }
+        }
+        raw.extend([b'a', 40, 0, 39, 2, 0]);
+        expected.push(b'd');
+        expected.extend((3..=35).rev());
+        expected.extend([0, b'a', 37, 0, 36, 2, 0]);
+        assert_eq!(trim_lrat_stream(&raw, 2).unwrap(), (expected, 36));
+    }
+}
 
 #[cfg(test)]
 mod sha256_tests {
