@@ -9,6 +9,7 @@
 //! - Full incremental solving (`solve_with_assumptions`) and optional RUP/DRAT proof logging.
 
 use crate::drat::{DratProof, ProofStep};
+use crate::lrat::LratState;
 
 /// Compact literal: `var = raw >> 1`, `is_neg = (raw & 1) != 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +49,21 @@ pub enum SolveStatus {
     Unknown,
 }
 
+/// Outcome of a conflict-budgeted assumption check (`prove_clause_lrat`) for certified FRAIG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProveClauseOutcome {
+    /// Target clause (or a stronger subclause/unit) was proved & permanently attached with LRAT hints.
+    Proved,
+    /// Target clause was already implied at level 0 or tautological.
+    AlreadyImplied,
+    /// Empty clause `[]` was legally derived and logged to LRAT (global UNSAT!).
+    GlobalUnsat,
+    /// Found a complete satisfying assignment of all clauses (global SAT!).
+    GlobalSat,
+    /// Hit conflict budget or wall-clock deadline (valid learned clauses preserved, solver clean at level 0).
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SolveStats {
     pub conflicts: u64,
@@ -58,6 +74,7 @@ pub struct SolveStats {
 }
 
 const BINARY_CREF: u32 = u32::MAX;
+const WATCH_BINARY_BIT: u32 = 1 << 31;
 const REASON_DECISION: u32 = u32::MAX;
 const REASON_BINARY_BIT: u32 = 1 << 31;
 
@@ -227,33 +244,41 @@ pub struct SatSolver {
     min_temp: Vec<usize>,
     orig_clauses_record: Option<Vec<Vec<Lit>>>,
     proof: Option<DratProof>,
+    lrat: Option<LratState>,
 
     pub stats: SolveStats,
 }
 
 impl SatSolver {
     pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    pub fn with_capacity(num_vars_hint: usize, num_clauses_hint: usize) -> Self {
         Self {
             ok: true,
             num_vars: 0,
-            assigns: Vec::new(),
-            level: Vec::new(),
-            reason: Vec::new(),
-            saved_phase: Vec::new(),
-            best_phase: Vec::new(),
-            activity: Vec::new(),
-            seen: Vec::new(),
+            assigns: Vec::with_capacity(num_vars_hint),
+            level: Vec::with_capacity(num_vars_hint),
+            reason: Vec::with_capacity(num_vars_hint),
+            saved_phase: Vec::with_capacity(num_vars_hint),
+            best_phase: Vec::with_capacity(num_vars_hint),
+            activity: Vec::with_capacity(num_vars_hint),
+            seen: Vec::with_capacity(num_vars_hint),
             seen_stamp: 0,
-            level_mark: Vec::new(),
+            level_mark: Vec::with_capacity(64),
             level_stamp: 0,
-            heap: VarHeap::default(),
-            trail: Vec::new(),
-            trail_lim: Vec::new(),
+            heap: VarHeap {
+                heap: Vec::with_capacity(num_vars_hint),
+                pos: Vec::with_capacity(num_vars_hint),
+            },
+            trail: Vec::with_capacity(num_vars_hint),
+            trail_lim: Vec::with_capacity(64),
             qhead: 0,
             best_trail_len: 0,
-            lit_pool: Vec::new(),
-            clauses: Vec::new(),
-            watches: Vec::new(),
+            lit_pool: Vec::with_capacity(num_clauses_hint * 3),
+            clauses: Vec::with_capacity(num_clauses_hint),
+            watches: Vec::with_capacity(num_vars_hint * 2),
             num_learnts_active: 0,
             max_learnts: 2000.0,
             var_inc: 1.0,
@@ -268,6 +293,7 @@ impl SatSolver {
             min_temp: Vec::with_capacity(64),
             orig_clauses_record: None,
             proof: None,
+            lrat: None,
             stats: SolveStats::default(),
         }
     }
@@ -284,6 +310,224 @@ impl SatSolver {
         match (self.orig_clauses_record.take(), self.proof.take()) {
             (Some(orig), Some(proof)) => Some((orig, proof)),
             _ => None,
+        }
+    }
+
+    /// Enable native streaming binary LRAT proof logging (`EVIS-CERT-v1`).
+    /// Must be called after creating variables and before calling `add_orig_clause_lrat`.
+    pub fn enable_lrat(&mut self, num_orig_clauses: u64, max_bytes: usize) {
+        let mut st = LratState::new(self.num_vars, num_orig_clauses, max_bytes);
+        st.clause_ids.reserve(num_orig_clauses as usize);
+        self.lrat = Some(st);
+    }
+
+    /// Pre-allocate `n` variables in one bulk pass (zero per-var heap resizing).
+    pub fn reserve_vars(&mut self, n: usize) {
+        let start = self.num_vars;
+        self.num_vars += n;
+        self.assigns.resize(self.num_vars, 0);
+        self.level.resize(self.num_vars, 0);
+        self.reason.resize(self.num_vars, REASON_DECISION);
+        self.saved_phase.resize(self.num_vars, false);
+        self.best_phase.resize(self.num_vars, false);
+        self.activity.resize(self.num_vars, 0.0);
+        self.seen.resize(self.num_vars, 0);
+        self.level_mark.resize(self.num_vars.max(self.level_mark.len()), 0);
+        self.watches.resize_with(self.num_vars * 2, Vec::new);
+        self.heap.pos.resize(self.num_vars, NOT_IN_HEAP);
+        for v in start..self.num_vars {
+            let idx = self.heap.heap.len();
+            self.heap.heap.push(v);
+            self.heap.pos[v] = idx as u32;
+        }
+        if let Some(ref mut lrat) = self.lrat {
+            for _ in 0..n {
+                lrat.on_new_var();
+            }
+        }
+    }
+
+    pub fn lrat_state(&self) -> Option<&LratState> {
+        self.lrat.as_ref()
+    }
+
+    pub fn take_lrat(&mut self) -> Option<LratState> {
+        self.lrat.take()
+    }
+
+    /// Add an original clause with explicit 1-based LRAT ID `cid` (used only when LRAT is enabled).
+    pub fn add_orig_clause_lrat(&mut self, cid: u64, lits: &[Lit]) -> bool {
+        debug_assert!(self.lrat.is_some());
+        if self.decision_level() != 0 {
+            self.cancel_until(0);
+        }
+        if !self.ok {
+            return false;
+        }
+
+        // Fast zero-allocation path for short clauses (<= 4 literals: 100% of canonical Tseitin CNF).
+        if lits.len() <= 4 {
+            let mut buf = [Lit(0); 4];
+            let mut n = 0usize;
+            let mut l0_hints = [0u64; 5];
+            let mut nh = 0usize;
+            let mut l0_stamp = 0u32;
+
+            for &lit in lits {
+                debug_assert!(lit.var() < self.num_vars);
+                let val = self.lit_val(lit);
+                if val == 1 {
+                    return true;
+                }
+                if val == -1 {
+                    let v = lit.var();
+                    let uid = self.lrat_ensure_l0_unit(v);
+                    let lrat = self.lrat.as_mut().unwrap();
+                    if l0_stamp == 0 {
+                        l0_stamp = lrat.next_l0_stamp();
+                    }
+                    if lrat.l0_seen[v] != l0_stamp {
+                        lrat.l0_seen[v] = l0_stamp;
+                        l0_hints[nh] = uid;
+                        nh += 1;
+                    }
+                    continue;
+                }
+                buf[n] = lit;
+                n += 1;
+            }
+            for i in 1..n {
+                let key = buf[i];
+                let mut j = i;
+                while j > 0 && buf[j - 1] > key {
+                    buf[j] = buf[j - 1];
+                    j -= 1;
+                }
+                buf[j] = key;
+            }
+            let mut u = 0usize;
+            for i in 0..n {
+                if u > 0 {
+                    if buf[i] == buf[u - 1] {
+                        continue;
+                    }
+                    if buf[i] == buf[u - 1].neg() {
+                        return true;
+                    }
+                }
+                buf[u] = buf[i];
+                u += 1;
+            }
+            return match u {
+                0 => {
+                    l0_hints[nh] = cid;
+                    nh += 1;
+                    self.lrat.as_mut().unwrap().log_add(&[], &l0_hints[..nh]);
+                    self.ok = false;
+                    false
+                }
+                1 => {
+                    let unit = buf[0];
+                    let eff_id = if nh == 0 && lits.len() == 1 {
+                        cid
+                    } else {
+                        l0_hints[nh] = cid;
+                        nh += 1;
+                        self.lrat.as_mut().unwrap().log_add(&[unit], &l0_hints[..nh])
+                    };
+                    self.lrat.as_mut().unwrap().unit_id[unit.var()] = eff_id;
+                    self.enqueue(unit, REASON_DECISION);
+                    if self.propagate().is_some() {
+                        self.ok = false;
+                        return false;
+                    }
+                    true
+                }
+                _ => {
+                    let eff_id = if nh == 0 && u == lits.len() {
+                        cid
+                    } else {
+                        l0_hints[nh] = cid;
+                        nh += 1;
+                        self.lrat.as_mut().unwrap().log_add(&buf[..u], &l0_hints[..nh])
+                    };
+                    let cref = self.attach_clause(&buf[..u], false, 0);
+                    let lrat = self.lrat.as_mut().unwrap();
+                    debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                    lrat.clause_ids.push(eff_id);
+                    true
+                }
+            };
+        }
+
+        // General path for > 4 literals.
+        let mut clean: Vec<Lit> = Vec::with_capacity(lits.len());
+        let mut l0_hints: Vec<u64> = Vec::new();
+        let l0_stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+
+        for &lit in lits {
+            debug_assert!(lit.var() < self.num_vars);
+            let val = self.lit_val(lit);
+            if val == 1 {
+                return true; // Satisfied at level 0.
+            }
+            if val == -1 {
+                let v = lit.var();
+                let uid = self.lrat_ensure_l0_unit(v);
+                let lrat = self.lrat.as_mut().unwrap();
+                if lrat.l0_seen[v] != l0_stamp {
+                    lrat.l0_seen[v] = l0_stamp;
+                    l0_hints.push(uid);
+                }
+                continue;
+            }
+            clean.push(lit);
+        }
+
+        clean.sort_unstable();
+        clean.dedup();
+        for w in clean.windows(2) {
+            if w[0] == w[1].neg() {
+                return true; // Tautology.
+            }
+        }
+
+        match clean.len() {
+            0 => {
+                l0_hints.push(cid);
+                self.lrat.as_mut().unwrap().log_add(&[], &l0_hints);
+                self.ok = false;
+                false
+            }
+            1 => {
+                let u = clean[0];
+                let eff_id = if l0_hints.is_empty() && lits.len() == 1 {
+                    cid
+                } else {
+                    l0_hints.push(cid);
+                    self.lrat.as_mut().unwrap().log_add(&[u], &l0_hints)
+                };
+                self.lrat.as_mut().unwrap().unit_id[u.var()] = eff_id;
+                self.enqueue(u, REASON_DECISION);
+                if self.propagate().is_some() {
+                    self.ok = false;
+                    return false;
+                }
+                true
+            }
+            _ => {
+                let eff_id = if l0_hints.is_empty() && clean.len() == lits.len() {
+                    cid
+                } else {
+                    l0_hints.push(cid);
+                    self.lrat.as_mut().unwrap().log_add(&clean, &l0_hints)
+                };
+                let cref = self.attach_clause(&clean, false, 0);
+                let lrat = self.lrat.as_mut().unwrap();
+                debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                lrat.clause_ids.push(eff_id);
+                true
+            }
         }
     }
 
@@ -305,6 +549,9 @@ impl SatSolver {
         self.watches.push(Vec::new());
         self.watches.push(Vec::new());
         self.heap.insert(v, &self.activity);
+        if let Some(ref mut lrat) = self.lrat {
+            lrat.on_new_var();
+        }
         v
     }
 
@@ -317,6 +564,86 @@ impl SatSolver {
     #[inline]
     pub fn model_value(&self, var: usize) -> bool {
         self.assigns[var] == 1
+    }
+
+    #[inline]
+    pub fn is_unassigned(&self, var: usize) -> bool {
+        self.assigns[var] == 0
+    }
+
+    /// Backtrack cleanly to decision level 0 (e.g. after inspecting a CEGAR counterexample).
+    pub fn reset_to_level0(&mut self) {
+        self.cancel_until(0);
+    }
+
+    /// Probe a specific list of variables at level 0 for 1-step failed literals (LRAT-sound).
+    /// Returns `false` if root-level UNSAT is derived.
+    pub fn probe_failed_vars(&mut self, vars: &[usize]) -> bool {
+        if self.decision_level() != 0 {
+            self.cancel_until(0);
+        }
+        if !self.ok {
+            return false;
+        }
+        for &v in vars {
+            if v >= self.num_vars || self.assigns[v] != 0 {
+                continue;
+            }
+            for sign in [true, false] {
+                if self.assigns[v] != 0 {
+                    break;
+                }
+                let probe_lit = if sign { Lit::pos(v) } else { Lit::neg_var(v) };
+                self.new_decision_level();
+                self.enqueue(probe_lit, REASON_DECISION);
+                let conflict = self.propagate();
+                let lrat_forced_id = if let (Some(Conflict::Clause(ccref)), true) =
+                    (conflict, self.lrat.is_some())
+                {
+                    self.lrat_log_failed_lit(probe_lit, ccref)
+                } else {
+                    0
+                };
+                self.cancel_until(0);
+                if conflict.is_some() {
+                    let forced = probe_lit.neg();
+                    if let Some(ref mut p) = self.proof {
+                        p.steps.push(ProofStep::Add(vec![forced]));
+                    }
+                    if self.lit_val(forced) == -1 {
+                        if self.lrat.is_some() {
+                            let existing = self.lrat_ensure_l0_unit(forced.var());
+                            self.lrat.as_mut().unwrap().log_add(&[], &[existing, lrat_forced_id]);
+                        }
+                        self.ok = false;
+                        return false;
+                    }
+                    if self.lit_val(forced) == 0 {
+                        if let Some(ref mut lrat) = self.lrat {
+                            lrat.unit_id[forced.var()] = lrat_forced_id;
+                        }
+                        self.enqueue(forced, REASON_DECISION);
+                        if self.propagate().is_some() {
+                            self.ok = false;
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Strongly prioritize branching on a small set of primary input variables (e.g. `<= 12`
+    /// unassigned inputs) in **MSB-first** order (`vars.last()` highest priority) so barrel
+    /// shifters and byte-lane trees collapse half the circuit at every upper decision level.
+    pub fn prioritize_small_inputs(&mut self, vars: &[usize]) {
+        for (i, &v) in vars.iter().enumerate() {
+            if v < self.num_vars && self.assigns[v] == 0 {
+                self.activity[v] = 1e30 + ((i + 1) as f64) * 1e24;
+                self.heap.bump(v, &self.activity);
+            }
+        }
     }
 
     #[inline]
@@ -337,6 +664,9 @@ impl SatSolver {
         self.level[v] = self.decision_level();
         self.reason[v] = reason;
         self.trail.push(lit);
+        if let Some(ref mut lrat) = self.lrat {
+            lrat.trail_pos[v] = (self.trail.len() - 1) as u32;
+        }
     }
 
     fn cancel_until(&mut self, target_level: u32) {
@@ -536,8 +866,13 @@ impl SatSolver {
         });
         let a = lits[0];
         let b = lits[1];
-        self.watches[a.0 as usize].push(Watch { blocker: b, cref });
-        self.watches[b.0 as usize].push(Watch { blocker: a, cref });
+        let wcref = if lits.len() == 2 {
+            cref | WATCH_BINARY_BIT
+        } else {
+            cref
+        };
+        self.watches[a.0 as usize].push(Watch { blocker: b, cref: wcref });
+        self.watches[b.0 as usize].push(Watch { blocker: a, cref: wcref });
         if learned {
             self.num_learnts_active += 1;
         }
@@ -610,16 +945,29 @@ impl SatSolver {
                     continue;
                 }
 
-                if w.cref == BINARY_CREF {
+                if (w.cref & WATCH_BINARY_BIT) != 0 {
                     ws[j] = w;
                     j += 1;
                     let val = self.lit_val(w.blocker);
-                    if val == -1 {
-                        conflict = Some(Conflict::Binary(false_lit, w.blocker));
-                        break;
-                    } else if val == 0 {
-                        let reason = REASON_BINARY_BIT | false_lit.0;
-                        self.enqueue(w.blocker, reason);
+                    if w.cref == BINARY_CREF {
+                        if val == -1 {
+                            conflict = Some(Conflict::Binary(false_lit, w.blocker));
+                            break;
+                        } else if val == 0 {
+                            let reason = REASON_BINARY_BIT | false_lit.0;
+                            self.enqueue(w.blocker, reason);
+                        }
+                    } else {
+                        let real_cref = w.cref & !WATCH_BINARY_BIT;
+                        if val == -1 {
+                            if self.lrat.is_some() && self.decision_level() == 0 {
+                                self.lrat_log_l0_conflict(real_cref);
+                            }
+                            conflict = Some(Conflict::Clause(real_cref));
+                            break;
+                        } else if val == 0 {
+                            self.enqueue(w.blocker, real_cref);
+                        }
                     }
                     continue;
                 }
@@ -670,9 +1018,14 @@ impl SatSolver {
                 j += 1;
                 let fval = self.lit_val(first);
                 if fval == -1 {
+                    if self.lrat.is_some() && self.decision_level() == 0 {
+                        self.lrat_log_l0_conflict(w.cref);
+                    }
                     conflict = Some(Conflict::Clause(w.cref));
                     break;
                 } else if fval == 0 {
+                    // Lazy LRAT level-0 unit logging: keep `w.cref` as reason and materialize
+                    // unit clauses only on demand (or collapse directly in `lrat_log_l0_conflict`).
                     self.enqueue(first, w.cref);
                 }
             }
@@ -733,11 +1086,600 @@ impl SatSolver {
         lbd.max(1)
     }
 
-    fn analyze(&mut self, conflict: Conflict) -> (u32, u32) {
+    /// Materialize a lazy level-0 unit clause on demand and return its 1-based LRAT ID.
+    /// Does not touch `lrat.l0_seen`, `lrat.hint_buf`, `lrat.res_vars`, or `self.analyze_stack`.
+    fn lrat_ensure_l0_unit(&mut self, var: usize) -> u64 {
+        let existing = self.lrat.as_ref().unwrap().unit_id[var];
+        if existing != 0 {
+            return existing;
+        }
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(16);
+        let mut hints: Vec<u64> = Vec::with_capacity(8);
+        stack.push((var, false));
+        while let Some((u, expanded)) = stack.pop() {
+            if self.lrat.as_ref().unwrap().unit_id[u] != 0 {
+                continue;
+            }
+            let r = self.reason[u];
+            debug_assert!(
+                r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0,
+                "unmaterialized level-0 var {u} missing clause reason"
+            );
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            if !expanded {
+                stack.push((u, true));
+                let lrat = self.lrat.as_ref().unwrap();
+                for idx in start..end {
+                    let qv = self.lit_pool[idx].var();
+                    if qv != u && lrat.unit_id[qv] == 0 {
+                        stack.push((qv, false));
+                    }
+                }
+            } else {
+                hints.clear();
+                let lrat = self.lrat.as_mut().unwrap();
+                for idx in start..end {
+                    let qv = self.lit_pool[idx].var();
+                    if qv != u {
+                        let uid = lrat.unit_id[qv];
+                        debug_assert!(uid != 0, "level-0 antecedent {qv} missing unit_id");
+                        hints.push(uid);
+                    }
+                }
+                hints.push(lrat.clause_ids[r as usize]);
+                let forced = if self.assigns[u] == 1 {
+                    Lit::pos(u)
+                } else {
+                    Lit::neg_var(u)
+                };
+                let new_id = lrat.log_add(&[forced], &hints);
+                lrat.unit_id[u] = new_id;
+            }
+        }
+        self.lrat.as_ref().unwrap().unit_id[var]
+    }
+
+    #[inline]
+    fn lrat_push_l0_unit(&mut self, var: usize, stamp: u32) {
+        if self.lrat.as_ref().unwrap().l0_seen[var] != stamp {
+            let uid = self.lrat_ensure_l0_unit(var);
+            let lrat = self.lrat.as_mut().unwrap();
+            lrat.l0_seen[var] = stamp;
+            lrat.hint_buf.push(uid);
+        }
+    }
+
+    fn lrat_log_l0_conflict(&mut self, ccref: u32) {
+        // Collapse all unmaterialized level-0 reasons directly into the single empty-clause step
+        // (avoids emitting tens of thousands of one-use level-0 unit clauses at the end of a proof).
+        let stamp = self.next_seen_stamp();
+        self.analyze_stack.clear();
+        self.lrat.as_mut().unwrap().res_vars.clear();
+
+        let c_start = self.clauses[ccref as usize].start as usize;
+        let c_end = c_start + self.clauses[ccref as usize].len as usize;
+        for idx in c_start..c_end {
+            let qv = self.lit_pool[idx].var();
+            if self.lrat.as_ref().unwrap().unit_id[qv] == 0 && self.seen[qv] != stamp {
+                self.seen[qv] = stamp;
+                self.analyze_stack.push(qv);
+                self.lrat.as_mut().unwrap().res_vars.push(qv);
+            }
+        }
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let qv = self.lit_pool[idx].var();
+                if qv != v && self.lrat.as_ref().unwrap().unit_id[qv] == 0 && self.seen[qv] != stamp {
+                    self.seen[qv] = stamp;
+                    self.analyze_stack.push(qv);
+                    self.lrat.as_mut().unwrap().res_vars.push(qv);
+                }
+            }
+        }
+
+        let lrat = self.lrat.as_mut().unwrap();
+        let trail_pos = &lrat.trail_pos;
+        lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
+        let res_vars = std::mem::take(&mut lrat.res_vars);
+        let l0_stamp = lrat.next_l0_stamp();
+        lrat.hint_buf.clear();
+
+        // 1. Existing materialized level-0 unit IDs referenced by `res_vars` reasons and `ccref`.
+        for &v in &res_vars {
+            let r = self.reason[v];
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let qv = self.lit_pool[idx].var();
+                if qv != v && lrat.unit_id[qv] != 0 {
+                    lrat.push_l0_unit_hint(qv, l0_stamp);
+                }
+            }
+        }
+        for idx in c_start..c_end {
+            let qv = self.lit_pool[idx].var();
+            if lrat.unit_id[qv] != 0 {
+                lrat.push_l0_unit_hint(qv, l0_stamp);
+            }
+        }
+        // 2. Unmaterialized level-0 reason clauses in ascending trail order (guaranteed forward UP).
+        for &v in &res_vars {
+            let r = self.reason[v];
+            lrat.hint_buf.push(lrat.clause_ids[r as usize]);
+        }
+        // 3. Conflict clause last.
+        lrat.hint_buf.push(lrat.clause_ids[ccref as usize]);
+
+        let hints = std::mem::take(&mut lrat.hint_buf);
+        lrat.log_add(&[], &hints);
+        lrat.hint_buf = hints;
+        lrat.res_vars = res_vars;
+    }
+
+    fn lrat_log_learnt_clause(&mut self, conflict: Conflict, lrat_minimized: bool) -> u64 {
+        let ccref = match conflict {
+            Conflict::Clause(c) => c,
+            Conflict::Binary(_, _) => unreachable!("BINARY_CREF is never used when LRAT is enabled"),
+        };
+
+        if !lrat_minimized {
+            // Fast O(N) zero-rescan path: `lrat.l0_vars` already holds all level-0 vars seen
+            // during the 1-UIP walk & conflict clause, and `lrat.res_cids` already holds all
+            // resolved reason clause IDs in strictly reverse trail order!
+            let (l0_vars, stamp) = {
+                let lrat = self.lrat.as_mut().unwrap();
+                lrat.res_cids.reverse();
+                let l0_vars = std::mem::take(&mut lrat.l0_vars);
+                let stamp = lrat.next_l0_stamp();
+                lrat.hint_buf.clear();
+                (l0_vars, stamp)
+            };
+            for &v in &l0_vars {
+                self.lrat_push_l0_unit(v, stamp);
+            }
+            let lrat = self.lrat.as_mut().unwrap();
+            let l0_hints = std::mem::take(&mut lrat.hint_buf);
+            let res_cids = std::mem::take(&mut lrat.res_cids);
+            let last_hint = lrat.clause_ids[ccref as usize];
+            let new_id = lrat.log_add_parts(&self.learnt_buf, &l0_hints, &res_cids, last_hint);
+            lrat.hint_buf = l0_hints;
+            lrat.res_cids = res_cids;
+            lrat.l0_vars = l0_vars;
+            return new_id;
+        }
+
+        let (res_vars, stamp) = {
+            let lrat = self.lrat.as_mut().unwrap();
+            let trail_pos = &lrat.trail_pos;
+            lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
+            lrat.res_vars.dedup();
+            let res_vars = std::mem::take(&mut lrat.res_vars);
+            let stamp = lrat.next_l0_stamp();
+            lrat.hint_buf.clear();
+            (res_vars, stamp)
+        };
+
+        // 1. Collect all unique level-0 unit clause IDs needed by resolved reasons & conflict.
+        for &v in &res_vars {
+            let r = self.reason[v];
+            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let q = self.lit_pool[idx];
+                if self.level[q.var()] == 0 {
+                    self.lrat_push_l0_unit(q.var(), stamp);
+                }
+            }
+        }
+        {
+            let start = self.clauses[ccref as usize].start as usize;
+            let end = start + self.clauses[ccref as usize].len as usize;
+            for idx in start..end {
+                let q = self.lit_pool[idx];
+                if self.level[q.var()] == 0 {
+                    self.lrat_push_l0_unit(q.var(), stamp);
+                }
+            }
+        }
+
+        // 2. Append resolved reason clause IDs in ascending trail order (guaranteed forward UP).
+        let lrat = self.lrat.as_mut().unwrap();
+        lrat.hint_buf.reserve(res_vars.len() + 1);
+        for &v in &res_vars {
+            let r = self.reason[v];
+            lrat.hint_buf.push(lrat.clause_ids[r as usize]);
+        }
+        // 3. Append the conflict clause ID last (triggers conflict).
+        lrat.hint_buf.push(lrat.clause_ids[ccref as usize]);
+
+        let hints = std::mem::take(&mut lrat.hint_buf);
+        let new_id = lrat.log_add(&self.learnt_buf, &hints);
+        lrat.hint_buf = hints;
+        lrat.res_vars = res_vars;
+        new_id
+    }
+
+    fn lrat_log_failed_lit(&mut self, probe_lit: Lit, ccref: u32) -> u64 {
+        let stamp = self.next_seen_stamp();
+        self.analyze_stack.clear();
+        self.seen[probe_lit.var()] = stamp;
+        let lrat = self.lrat.as_mut().unwrap();
+        lrat.res_vars.clear();
+
+        let c_start = self.clauses[ccref as usize].start as usize;
+        let c_end = c_start + self.clauses[ccref as usize].len as usize;
+        for idx in c_start..c_end {
+            let qv = self.lit_pool[idx].var();
+            if self.level[qv] == 1 && self.seen[qv] != stamp {
+                self.seen[qv] = stamp;
+                self.analyze_stack.push(qv);
+                self.lrat.as_mut().unwrap().res_vars.push(qv);
+            }
+        }
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let qv = self.lit_pool[idx].var();
+                if self.level[qv] == 1 && self.seen[qv] != stamp {
+                    self.seen[qv] = stamp;
+                    self.analyze_stack.push(qv);
+                    self.lrat.as_mut().unwrap().res_vars.push(qv);
+                }
+            }
+        }
+
+        let (res_vars, l0_stamp) = {
+            let lrat = self.lrat.as_mut().unwrap();
+            let trail_pos = &lrat.trail_pos;
+            lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
+            let res_vars = std::mem::take(&mut lrat.res_vars);
+            let l0_stamp = lrat.next_l0_stamp();
+            lrat.hint_buf.clear();
+            (res_vars, l0_stamp)
+        };
+
+        for &v in &res_vars {
+            let r = self.reason[v];
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let q = self.lit_pool[idx];
+                if self.level[q.var()] == 0 {
+                    self.lrat_push_l0_unit(q.var(), l0_stamp);
+                }
+            }
+        }
+        for idx in c_start..c_end {
+            let q = self.lit_pool[idx];
+            if self.level[q.var()] == 0 {
+                self.lrat_push_l0_unit(q.var(), l0_stamp);
+            }
+        }
+        let lrat = self.lrat.as_mut().unwrap();
+        for &v in &res_vars {
+            let r = self.reason[v];
+            lrat.hint_buf.push(lrat.clause_ids[r as usize]);
+        }
+        lrat.hint_buf.push(lrat.clause_ids[ccref as usize]);
+
+        let hints = std::mem::take(&mut lrat.hint_buf);
+        let forced = probe_lit.neg();
+        let new_id = lrat.log_add(&[forced], &hints);
+        lrat.hint_buf = hints;
+        lrat.res_vars = res_vars;
+        new_id
+    }
+
+    /// Derive binary clause `[!p1, !p2]` when `p1` is the sole decision at level 1 and `!p2`
+    /// was propagated at level 1 (`reason[p2.var()]` is a clause `cref`).
+    /// Returns `None` if `reason[p2.var()]` is ALREADY the exact binary clause `[!p1, !p2]`,
+    /// else returns `Some(new_lrat_id)` after logging `[!p1, !p2]` with exact LRAT hints.
+    fn lrat_log_implied_binary(&mut self, p1: Lit, p2: Lit) -> Option<u64> {
+        let r_p2 = self.reason[p2.var()];
+        debug_assert!(r_p2 != REASON_DECISION && (r_p2 & REASON_BINARY_BIT) == 0);
+        let r_start = self.clauses[r_p2 as usize].start as usize;
+        let r_len = self.clauses[r_p2 as usize].len as usize;
+        let r_end = r_start + r_len;
+
+        // Avoid emitting a duplicate binary clause if `r_p2` is already `{!p1, !p2}`.
+        if r_len == 2 {
+            let a = self.lit_pool[r_start];
+            let b = self.lit_pool[r_start + 1];
+            if (a == p2.neg() && b == p1.neg()) || (a == p1.neg() && b == p2.neg()) {
+                return None;
+            }
+        }
+
+        let stamp = self.next_seen_stamp();
+        self.analyze_stack.clear();
+        self.seen[p1.var()] = stamp;
+        self.seen[p2.var()] = stamp;
+        self.lrat.as_mut().unwrap().res_vars.clear();
+
+        for idx in r_start..r_end {
+            let qv = self.lit_pool[idx].var();
+            if self.level[qv] == 1 && self.seen[qv] != stamp {
+                self.seen[qv] = stamp;
+                self.analyze_stack.push(qv);
+                self.lrat.as_mut().unwrap().res_vars.push(qv);
+            }
+        }
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let qv = self.lit_pool[idx].var();
+                if self.level[qv] == 1 && self.seen[qv] != stamp {
+                    self.seen[qv] = stamp;
+                    self.analyze_stack.push(qv);
+                    self.lrat.as_mut().unwrap().res_vars.push(qv);
+                }
+            }
+        }
+
+        let (res_vars, l0_stamp) = {
+            let lrat = self.lrat.as_mut().unwrap();
+            let trail_pos = &lrat.trail_pos;
+            lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
+            let res_vars = std::mem::take(&mut lrat.res_vars);
+            let l0_stamp = lrat.next_l0_stamp();
+            lrat.hint_buf.clear();
+            (res_vars, l0_stamp)
+        };
+
+        for &v in &res_vars {
+            let r = self.reason[v];
+            let start = self.clauses[r as usize].start as usize;
+            let end = start + self.clauses[r as usize].len as usize;
+            for idx in start..end {
+                let q = self.lit_pool[idx];
+                if self.level[q.var()] == 0 {
+                    self.lrat_push_l0_unit(q.var(), l0_stamp);
+                }
+            }
+        }
+        for idx in r_start..r_end {
+            let q = self.lit_pool[idx];
+            if self.level[q.var()] == 0 {
+                self.lrat_push_l0_unit(q.var(), l0_stamp);
+            }
+        }
+        let lrat = self.lrat.as_mut().unwrap();
+        for &v in &res_vars {
+            let r = self.reason[v];
+            lrat.hint_buf.push(lrat.clause_ids[r as usize]);
+        }
+        lrat.hint_buf.push(lrat.clause_ids[r_p2 as usize]);
+
+        let hints = std::mem::take(&mut lrat.hint_buf);
+        let clause = [p1.neg(), p2.neg()];
+        let new_id = lrat.log_add(&clause, &hints);
+        lrat.hint_buf = hints;
+        lrat.res_vars = res_vars;
+        Some(new_id)
+    }
+
+    /// Conflict-budgeted LRAT-certified assumption check for a unit `[l]` or binary `[l1, l2]`
+    /// equivalence/implication clause (used by bottom-up Certified FRAIG with ZERO new TCB rules).
+    ///
+    /// Every learned clause derived during search is a genuine RUP consequence of the base
+    /// formula and is permanently retained with exact LRAT antecedent hints.
+    pub fn prove_clause_lrat(
+        &mut self,
+        target: &[Lit],
+        max_conflicts: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> ProveClauseOutcome {
+        debug_assert!(self.lrat.is_some());
+        debug_assert!(!target.is_empty() && target.len() <= 2);
+        self.cancel_until(0);
+        if !self.ok {
+            return ProveClauseOutcome::GlobalUnsat;
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return ProveClauseOutcome::Unknown;
+            }
+        }
+
+        // Clean `target` against level-0 units and build negated assumption cube `assumps`.
+        let mut assumps: [Lit; 2] = [Lit(0); 2];
+        let mut na = 0usize;
+        for &lit in target {
+            match self.lit_val(lit) {
+                1 => return ProveClauseOutcome::AlreadyImplied,
+                -1 => continue,
+                _ => {
+                    let neg = lit.neg();
+                    if na == 1 {
+                        if assumps[0] == neg {
+                            continue; // Duplicate literal in target.
+                        }
+                        if assumps[0] == lit {
+                            return ProveClauseOutcome::AlreadyImplied; // Tautology.
+                        }
+                    }
+                    assumps[na] = neg;
+                    na += 1;
+                }
+            }
+        }
+        if na == 0 {
+            return ProveClauseOutcome::Unknown;
+        }
+
+        let start_conflicts = self.stats.conflicts;
+        loop {
+            if let Some(conflict) = self.propagate() {
+                self.stats.conflicts += 1;
+                let cur_lvl = self.decision_level();
+                if cur_lvl == 0 {
+                    // `propagate()` already logged empty clause at level 0.
+                    self.ok = false;
+                    return ProveClauseOutcome::GlobalUnsat;
+                }
+                if cur_lvl == 1 {
+                    let ccref = match conflict {
+                        Conflict::Clause(c) => c,
+                        Conflict::Binary(_, _) => unreachable!(),
+                    };
+                    let p1 = assumps[0];
+                    let new_id = self.lrat_log_failed_lit(p1, ccref);
+                    self.cancel_until(0);
+                    let forced = p1.neg();
+                    if self.lit_val(forced) == -1 {
+                        let existing = self.lrat_ensure_l0_unit(forced.var());
+                        self.lrat.as_mut().unwrap().log_add(&[], &[existing, new_id]);
+                        self.ok = false;
+                        return ProveClauseOutcome::GlobalUnsat;
+                    }
+                    if self.lit_val(forced) == 0 {
+                        self.lrat.as_mut().unwrap().unit_id[forced.var()] = new_id;
+                        self.enqueue(forced, REASON_DECISION);
+                        if self.propagate().is_some() {
+                            self.ok = false;
+                            return ProveClauseOutcome::GlobalUnsat;
+                        }
+                    }
+                    return ProveClauseOutcome::Proved;
+                }
+
+                // Conflict at level >= 2: standard 1-UIP + exact LRAT logging.
+                let (bt_level, lbd, lrat_id) = self.analyze(conflict);
+                self.stats.learnt_clauses += 1;
+                self.cancel_until(bt_level);
+                match self.learnt_buf.len() {
+                    1 => {
+                        let u = self.learnt_buf[0];
+                        self.lrat.as_mut().unwrap().unit_id[u.var()] = lrat_id;
+                        self.enqueue(u, REASON_DECISION);
+                    }
+                    _ => {
+                        let first = self.learnt_buf[0];
+                        let learnt_tmp = std::mem::take(&mut self.learnt_buf);
+                        let cref = self.attach_clause(&learnt_tmp, true, lbd);
+                        self.learnt_buf = learnt_tmp;
+                        let lrat = self.lrat.as_mut().unwrap();
+                        debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                        lrat.clause_ids.push(lrat_id);
+                        self.cla_bump(cref);
+                        self.enqueue(first, cref);
+                    }
+                }
+                self.var_decay_activity();
+                self.cla_decay_activity();
+
+                if self.stats.conflicts - start_conflicts >= max_conflicts {
+                    self.cancel_until(0);
+                    return ProveClauseOutcome::Unknown;
+                }
+                if let Some(dl) = deadline {
+                    if (self.stats.conflicts & 63) == 0 && std::time::Instant::now() >= dl {
+                        self.cancel_until(0);
+                        return ProveClauseOutcome::Unknown;
+                    }
+                }
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                    self.cancel_until(0);
+                    return ProveClauseOutcome::Unknown;
+                }
+                continue;
+            }
+
+            // No conflict after BCP. If we backtracked to level 0, re-check `assumps`.
+            if self.decision_level() == 0 {
+                let mut write = 0usize;
+                for i in 0..na {
+                    let p = assumps[i];
+                    match self.lit_val(p) {
+                        -1 => return ProveClauseOutcome::Proved, // `!p` proved at level 0!
+                        1 => continue,                           // `p` fixed true at level 0.
+                        _ => {
+                            assumps[write] = p;
+                            write += 1;
+                        }
+                    }
+                }
+                na = write;
+                if na == 0 {
+                    return ProveClauseOutcome::Unknown;
+                }
+            }
+
+            let d = self.decision_level() as usize;
+            if d < na {
+                let p = assumps[d];
+                match self.lit_val(p) {
+                    0 => {
+                        self.new_decision_level();
+                        self.enqueue(p, REASON_DECISION);
+                        continue;
+                    }
+                    -1 => {
+                        if self.level[p.var()] == 0 {
+                            self.cancel_until(0);
+                            return ProveClauseOutcome::Proved;
+                        }
+                        debug_assert_eq!(d, 1);
+                        let p1 = assumps[0];
+                        let maybe_id = self.lrat_log_implied_binary(p1, p);
+                        self.cancel_until(0);
+                        if let Some(new_id) = maybe_id {
+                            let cl = [p1.neg(), p.neg()];
+                            let cref = self.attach_clause(&cl, true, 2);
+                            let lrat = self.lrat.as_mut().unwrap();
+                            debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                            lrat.clause_ids.push(new_id);
+                        }
+                        return ProveClauseOutcome::Proved;
+                    }
+                    _ => {
+                        // `p` already implied true at level 1 -> push empty decision level 2.
+                        self.new_decision_level();
+                        continue;
+                    }
+                }
+            }
+
+            if (self.num_learnts_active as f64) >= self.max_learnts {
+                self.reduce_db();
+            }
+            match self.pick_branch_lit() {
+                Some(next) => {
+                    self.stats.decisions += 1;
+                    self.new_decision_level();
+                    self.enqueue(next, REASON_DECISION);
+                }
+                None => {
+                    // Complete satisfying assignment of the full formula!
+                    return ProveClauseOutcome::GlobalSat;
+                }
+            }
+        }
+    }
+
+    fn analyze(&mut self, conflict: Conflict) -> (u32, u32, u64) {
         let cur_level = self.decision_level();
         let stamp = self.next_seen_stamp();
         self.learnt_buf.clear();
         self.learnt_buf.push(Lit(0)); // Slot for 1-UIP asserting literal.
+        let is_lrat = self.lrat.is_some();
+        if let Some(ref mut lrat) = self.lrat {
+            lrat.res_vars.clear();
+            lrat.res_cids.clear();
+            lrat.l0_vars.clear();
+        }
 
         let mut path_c = 0u32;
         let mut abstract_levels = 0u64;
@@ -769,7 +1711,13 @@ impl SatSolver {
                     let q = self.lit_pool[idx];
                     let v = q.var();
                     let lvl = self.level[v];
-                    if lvl == 0 || self.seen[v] == stamp {
+                    if lvl == 0 {
+                        if let Some(ref mut lrat) = self.lrat {
+                            lrat.l0_vars.push(v);
+                        }
+                        continue;
+                    }
+                    if self.seen[v] == stamp {
                         continue;
                     }
                     self.seen[v] = stamp;
@@ -786,6 +1734,7 @@ impl SatSolver {
 
         // Walk backwards on trail until 1-UIP (`path_c == 0`).
         let mut trail_idx = self.trail.len();
+        let mut resolved_cur: usize = 0;
         let uip = loop {
             trail_idx -= 1;
             let p = self.trail[trail_idx];
@@ -796,18 +1745,27 @@ impl SatSolver {
             if path_c == 0 {
                 break p;
             }
+            resolved_cur += 1;
             let r = self.reason[p.var()];
             debug_assert_ne!(r, REASON_DECISION);
+            if let Some(ref mut lrat) = self.lrat {
+                lrat.res_vars.push(p.var());
+                lrat.res_cids.push(lrat.clause_ids[r as usize]);
+            }
+            let skip_deep_bump = is_lrat && resolved_cur > 128;
             if (r & REASON_BINARY_BIT) != 0 {
                 let q = Lit(r & !REASON_BINARY_BIT);
                 let v = q.var();
                 let lvl = self.level[v];
                 if lvl > 0 && self.seen[v] != stamp {
                     self.seen[v] = stamp;
-                    self.var_bump(v);
                     if lvl == cur_level {
                         path_c += 1;
+                        if !skip_deep_bump {
+                            self.var_bump(v);
+                        }
                     } else {
+                        self.var_bump(v);
                         self.learnt_buf.push(q);
                         abstract_levels |= 1u64 << (lvl & 63);
                     }
@@ -816,17 +1774,23 @@ impl SatSolver {
                 self.cla_bump(r);
                 let start = self.clauses[r as usize].start as usize;
                 let end = start + self.clauses[r as usize].len as usize;
-                // lit_pool[start] is p itself.
-                for idx in (start + 1)..end {
+                for idx in start..end {
                     let q = self.lit_pool[idx];
                     let v = q.var();
                     let lvl = self.level[v];
-                    if lvl > 0 && self.seen[v] != stamp {
+                    if lvl == 0 {
+                        if let Some(ref mut lrat) = self.lrat {
+                            lrat.l0_vars.push(v);
+                        }
+                    } else if self.seen[v] != stamp {
                         self.seen[v] = stamp;
-                        self.var_bump(v);
                         if lvl == cur_level {
                             path_c += 1;
+                            if !skip_deep_bump {
+                                self.var_bump(v);
+                            }
                         } else {
+                            self.var_bump(v);
                             self.learnt_buf.push(q);
                             abstract_levels |= 1u64 << (lvl & 63);
                         }
@@ -838,23 +1802,31 @@ impl SatSolver {
         self.learnt_buf[0] = uip.neg();
 
         // Recursive self-subsuming clause minimization (MiniSat style).
-        // `seen[v] == stamp` is currently true for all literals in `learnt_buf` and resolved vars.
-        // We restrict minimization cleanly: mark ONLY `learnt_buf` vars with a fresh stamp!
-        let min_stamp = self.next_seen_stamp();
-        for &lit in &self.learnt_buf {
-            self.seen[lit.var()] = min_stamp;
-        }
-        let mut write = 1usize;
-        for read in 1..self.learnt_buf.len() {
-            let lit = self.learnt_buf[read];
-            if self.reason[lit.var()] == REASON_DECISION
-                || !self.lit_redundant(lit.var(), min_stamp, abstract_levels)
-            {
-                self.learnt_buf[write] = lit;
-                write += 1;
+        // When LRAT is active on a huge single-level gate chain (`resolved_cur > 256`), skip
+        // minimization so `lrat.res_vars` stays strictly reverse-sorted (O(N) reverse instead of
+        // O(N log N) sort) and avoids expanding thousands of lower-level circuit gates into hints.
+        let mut lrat_minimized = false;
+        if !(is_lrat && resolved_cur > 256) {
+            let min_stamp = self.next_seen_stamp();
+            for &lit in &self.learnt_buf {
+                self.seen[lit.var()] = min_stamp;
             }
+            let mut write = 1usize;
+            for read in 1..self.learnt_buf.len() {
+                let lit = self.learnt_buf[read];
+                if self.reason[lit.var()] == REASON_DECISION
+                    || !self.lit_redundant(lit.var(), min_stamp, abstract_levels)
+                {
+                    self.learnt_buf[write] = lit;
+                    write += 1;
+                } else if let Some(ref mut lrat) = self.lrat {
+                    lrat_minimized = true;
+                    lrat.res_vars.push(lit.var());
+                    lrat.res_vars.extend_from_slice(&self.min_temp);
+                }
+            }
+            self.learnt_buf.truncate(write);
         }
-        self.learnt_buf.truncate(write);
 
         // Compute backtrack level and place highest-level literal at index 1.
         let bt_level = if self.learnt_buf.len() == 1 {
@@ -875,14 +1847,22 @@ impl SatSolver {
 
         // Compute LBD of the learnt clause without allocating.
         let lbd = self.compute_learnt_lbd();
+        let lrat_id = if self.lrat.is_some() {
+            self.lrat_log_learnt_clause(conflict, lrat_minimized)
+        } else {
+            0
+        };
 
-        (bt_level, lbd)
+        (bt_level, lbd, lrat_id)
     }
 
     fn lit_redundant(&mut self, start_var: usize, stamp: u32, abstract_levels: u64) -> bool {
         self.analyze_stack.clear();
         self.min_temp.clear();
         self.analyze_stack.push(start_var);
+        // When LRAT logging is active, avoid deep recursive minimization across tens of
+        // thousands of lower-level circuit gates (which trades 1 literal for 50k+ extra LRAT hints).
+        let lrat_cap = if self.lrat.is_some() { 4 } else { usize::MAX };
 
         while let Some(v) = self.analyze_stack.pop() {
             let r = self.reason[v];
@@ -906,14 +1886,17 @@ impl SatSolver {
             } else {
                 let start = self.clauses[r as usize].start as usize;
                 let end = start + self.clauses[r as usize].len as usize;
-                for idx in (start + 1)..end {
+                for idx in start..end {
                     let q = self.lit_pool[idx];
                     let qv = q.var();
                     let lvl = self.level[qv];
                     if lvl == 0 || self.seen[qv] == stamp {
                         continue;
                     }
-                    if self.reason[qv] == REASON_DECISION || (abstract_levels & (1u64 << (lvl & 63))) == 0 {
+                    if self.reason[qv] == REASON_DECISION
+                        || (abstract_levels & (1u64 << (lvl & 63))) == 0
+                        || self.min_temp.len() >= lrat_cap
+                    {
                         for &tv in &self.min_temp {
                             self.seen[tv] = 0;
                         }
@@ -954,6 +1937,9 @@ impl SatSolver {
         });
 
         let to_remove = candidates.len() / 2;
+        if let Some(ref mut lrat) = self.lrat {
+            lrat.del_buf.clear();
+        }
         for &idx in &candidates[..to_remove] {
             let cl = &mut self.clauses[idx];
             cl.deleted = true;
@@ -963,6 +1949,18 @@ impl SatSolver {
                 let end = start + cl.len as usize;
                 p.steps.push(ProofStep::Del(self.lit_pool[start..end].to_vec()));
             }
+            if let Some(ref mut lrat) = self.lrat {
+                let cid = lrat.clause_ids[idx];
+                if cid != 0 {
+                    lrat.del_buf.push(cid);
+                    lrat.clause_ids[idx] = 0;
+                }
+            }
+        }
+        if let Some(ref mut lrat) = self.lrat {
+            let dels = std::mem::take(&mut lrat.del_buf);
+            lrat.log_delete_batch(&dels);
+            lrat.del_buf = dels;
         }
         self.max_learnts *= 1.15;
     }
@@ -1050,9 +2048,16 @@ impl SatSolver {
                 let probe_lit = if sign { Lit::pos(v) } else { Lit::neg_var(v) };
                 self.new_decision_level();
                 self.enqueue(probe_lit, REASON_DECISION);
-                let conflicted = self.propagate().is_some();
+                let conflict = self.propagate();
+                let lrat_forced_id = if let (Some(Conflict::Clause(ccref)), true) =
+                    (conflict, self.lrat.is_some())
+                {
+                    self.lrat_log_failed_lit(probe_lit, ccref)
+                } else {
+                    0
+                };
                 self.cancel_until(0);
-                if conflicted {
+                if conflict.is_some() {
                     // `probe_lit` directly causes a BCP conflict -> `!probe_lit` is a 1-step RUP unit!
                     let forced = probe_lit.neg();
                     if let Some(ref mut p) = self.proof {
@@ -1062,10 +2067,17 @@ impl SatSolver {
                         if let Some(ref mut p) = self.proof {
                             p.steps.push(ProofStep::Add(Vec::new()));
                         }
+                        if self.lrat.is_some() {
+                            let existing = self.lrat_ensure_l0_unit(forced.var());
+                            self.lrat.as_mut().unwrap().log_add(&[], &[existing, lrat_forced_id]);
+                        }
                         self.ok = false;
                         return false;
                     }
                     if self.lit_val(forced) == 0 {
+                        if let Some(ref mut lrat) = self.lrat {
+                            lrat.unit_id[forced.var()] = lrat_forced_id;
+                        }
                         self.enqueue(forced, REASON_DECISION);
                         if self.propagate().is_some() {
                             if let Some(ref mut p) = self.proof {
@@ -1168,7 +2180,7 @@ impl SatSolver {
                     }
                 }
 
-                let (bt_level, lbd) = self.analyze(conflict);
+                let (bt_level, lbd, lrat_id) = self.analyze(conflict);
                 self.stats.learnt_clauses += 1;
 
                 // Update Glucose/CaDiCaL fast & slow LBD EMAs with exact 1/n warmup!
@@ -1188,9 +2200,12 @@ impl SatSolver {
                 match self.learnt_buf.len() {
                     1 => {
                         let u = self.learnt_buf[0];
+                        if let Some(ref mut lrat) = self.lrat {
+                            lrat.unit_id[u.var()] = lrat_id;
+                        }
                         self.enqueue(u, REASON_DECISION);
                     }
-                    2 => {
+                    2 if self.lrat.is_none() => {
                         let a = self.learnt_buf[0];
                         let b = self.learnt_buf[1];
                         self.watches[a.0 as usize].push(Watch {
@@ -1208,6 +2223,10 @@ impl SatSolver {
                         let learnt_tmp = std::mem::take(&mut self.learnt_buf);
                         let cref = self.attach_clause(&learnt_tmp, true, lbd);
                         self.learnt_buf = learnt_tmp;
+                        if let Some(ref mut lrat) = self.lrat {
+                            debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                            lrat.clause_ids.push(lrat_id);
+                        }
                         self.cla_bump(cref);
                         self.enqueue(first, cref);
                     }

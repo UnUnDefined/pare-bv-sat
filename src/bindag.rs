@@ -109,6 +109,8 @@ pub const REQ_FLAG_EMIT_CUTS: u32 = 0x04;
 /// (`coalesce_lane_group`, `coalesce_max_steps`, `hard_max_cut_steps`, `max_cut_plan_bytes`)
 /// immediately follows the 16-byte `EvbdReqHdr`. Legacy 16-byte frames leave this bit 0.
 pub const REQ_FLAG_HAS_CUT_OPTS: u32 = 0x08;
+pub const REQ_FLAG_EMIT_CERT: u32 = 0x10;
+pub const EVBD_FLAG_EMIT_CERT: u32 = REQ_FLAG_EMIT_CERT;
 
 /// Maximum accepted inline/memfd EVBD slab size (512 MiB) to guard against bogus framing headers.
 pub const MAX_SLAB_BYTES: usize = 512 * 1024 * 1024;
@@ -1822,6 +1824,35 @@ fn build_evbd_cut_plan(
 // Zero-Dependency Base64 / Hex Decoders (for `--serve` `"cmd": "solve_bindag"`)
 // ---------------------------------------------------------------------------
 
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = [0u8; 4];
@@ -2374,11 +2405,35 @@ fn solve_slab_to_json_line(
     req_flags: u32,
     cut_opts: CutPlanOptions,
     req_id: Option<u64>,
+    cert_max_bytes: usize,
 ) -> String {
     let produce_model = (req_flags & REQ_FLAG_PRODUCE_MODEL) != 0;
     let enable_fraig = (req_flags & REQ_FLAG_FRAIG) != 0;
     let emit_cuts = (req_flags & REQ_FLAG_EMIT_CUTS) != 0;
+    let emit_cert = (req_flags & REQ_FLAG_EMIT_CERT) != 0;
     let max_threads = crate::json_cli::default_threads();
+
+    if emit_cert {
+        return match crate::bv_cert::solve_evbd_certified(
+            slab,
+            timeout_ms,
+            produce_model,
+            enable_fraig,
+            emit_cuts,
+            max_threads,
+            cut_opts,
+            cert_max_bytes,
+        ) {
+            Ok(res) => crate::json_cli::format_certified_solve_result_json(
+                res,
+                produce_model,
+                emit_cuts,
+                req_id,
+            )
+            .to_json_string(),
+            Err(msg) => error_json_line(&msg, req_id),
+        };
+    }
 
     match solve_evbd_with_options(
         slab,
@@ -2403,9 +2458,15 @@ fn parse_flags_hex(tok: &str) -> Result<u32, String> {
     u32::from_str_radix(s, 16).map_err(|_| format!("invalid flags_hex '{tok}'"))
 }
 
-fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), String> {
+fn parse_optional_tail(
+    parts: &[&str],
+    flags: u32,
+) -> Result<(CutPlanOptions, Option<u64>, usize), String> {
     let mut cut_opts = CutPlanOptions::default();
     let mut req_id = None;
+    let mut cert_max_bytes = crate::lrat::DEFAULT_CERT_MAX_BYTES;
+    let cert_only_pos3 =
+        (flags & REQ_FLAG_EMIT_CERT) != 0 && (flags & REQ_FLAG_EMIT_CUTS) == 0;
     let mut pos_idx = 0usize;
     for &tok in parts {
         if let Some((k, v)) = tok.split_once('=') {
@@ -2436,6 +2497,14 @@ fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), 
                             .map_err(|_| format!("invalid req_id '{v}'"))?,
                     );
                 }
+                "cert_max_bytes" | "max_cert_bytes" => {
+                    let parsed = v
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid cert_max_bytes '{v}'"))?;
+                    if parsed > 0 {
+                        cert_max_bytes = parsed;
+                    }
+                }
                 _ => return Err(format!("unknown --serve-bin header option '{k}'")),
             }
         } else {
@@ -2456,6 +2525,14 @@ fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), 
                             .map_err(|_| format!("invalid req_id '{tok}'"))?,
                     );
                 }
+                3 if cert_only_pos3 => {
+                    let parsed = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid cert_max_bytes '{tok}'"))?;
+                    if parsed > 0 {
+                        cert_max_bytes = parsed;
+                    }
+                }
                 3 => {
                     cut_opts.hard_max_cut_steps = tok
                         .parse::<usize>()
@@ -2466,12 +2543,20 @@ fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), 
                         .parse::<usize>()
                         .map_err(|_| format!("invalid max_cut_plan_bytes '{tok}'"))?;
                 }
+                5 => {
+                    let parsed = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid cert_max_bytes '{tok}'"))?;
+                    if parsed > 0 {
+                        cert_max_bytes = parsed;
+                    }
+                }
                 _ => return Err(format!("unexpected trailing --serve-bin header token '{tok}'")),
             }
             pos_idx += 1;
         }
     }
-    Ok((cut_opts, req_id))
+    Ok((cut_opts, req_id, cert_max_bytes))
 }
 
 /// Read and process one request from `reader` (Mode A `B ...`, path `M ...`, or NDJSON `{...}`).
@@ -2527,17 +2612,23 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                 .read_exact(&mut slab)
                 .map_err(|e| format!("failed reading {slab_bytes}-byte EVBD slab from stdin: {e}"))?;
 
-            match (
-                parts[1]
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid timeout_ms '{}'", parts[1])),
-                parse_flags_hex(parts[2]),
-                parse_optional_tail(&parts[3..]),
-            ) {
-                (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id))) => {
-                    solve_slab_to_json_line(&slab, timeout_ms, flags, cut_opts, req_id)
-                }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => error_json_line(&e, None),
+            let parsed_timeout = parts[1]
+                .parse::<u64>()
+                .map_err(|_| format!("invalid timeout_ms '{}'", parts[1]));
+            let parsed_flags = parse_flags_hex(parts[2]);
+            match (parsed_timeout, parsed_flags) {
+                (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
+                    Ok((cut_opts, req_id, cert_max_bytes)) => solve_slab_to_json_line(
+                        &slab,
+                        timeout_ms,
+                        flags,
+                        cut_opts,
+                        req_id,
+                        cert_max_bytes,
+                    ),
+                    Err(e) => error_json_line(&e, None),
+                },
+                (Err(e), _) | (_, Err(e)) => error_json_line(&e, None),
             }
         } else if let Some(rest) = header.strip_prefix("M ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -2548,26 +2639,26 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                 )
             } else {
                 let path = parts[0];
-                match (
-                    parts[1]
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid timeout_ms '{}'", parts[1])),
-                    parse_flags_hex(parts[2]),
-                    parse_optional_tail(&parts[3..]),
-                ) {
-                    (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id))) => {
-                        match load_slab_from_path(path) {
+                let parsed_timeout = parts[1]
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid timeout_ms '{}'", parts[1]));
+                let parsed_flags = parse_flags_hex(parts[2]);
+                match (parsed_timeout, parsed_flags) {
+                    (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
+                        Ok((cut_opts, req_id, cert_max_bytes)) => match load_slab_from_path(path) {
                             Ok(slab) => solve_slab_to_json_line(
                                 slab.as_slice(),
                                 timeout_ms,
                                 flags,
                                 cut_opts,
                                 req_id,
+                                cert_max_bytes,
                             ),
                             Err(e) => error_json_line(&e, req_id),
-                        }
-                    }
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => error_json_line(&e, None),
+                        },
+                        Err(e) => error_json_line(&e, None),
+                    },
+                    (Err(e), _) | (_, Err(e)) => error_json_line(&e, None),
                 }
             }
         } else {
@@ -2676,6 +2767,7 @@ pub fn run_serve_bin(
                                         hdr.req_flags,
                                         cut_opts,
                                         req_id,
+                                        crate::lrat::DEFAULT_CERT_MAX_BYTES,
                                     ),
                                     Err(e) => error_json_line(&e, req_id),
                                 };
