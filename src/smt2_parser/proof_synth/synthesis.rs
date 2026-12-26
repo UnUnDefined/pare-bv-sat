@@ -21,6 +21,7 @@ pub(crate) struct Candidate {
     pub cert: Option<(ObligationCert, u128)>,
     pub cost: Option<u64>,
     pub optimal: bool,
+    pub lower_bound: Option<(ObligationCert, Vec<Vec<String>>)>,
     pub split: Option<Split>,
 }
 
@@ -28,9 +29,24 @@ pub(in crate::smt2_parser) struct Objective {
     weights: Vec<Weight>,
     sum: Bv,
     best: Option<(u64, Params)>,
+    examples: Vec<Vec<String>>,
 }
 
 impl Objective {
+    pub(in crate::smt2_parser) fn record_examples(
+        &mut self,
+        examples: HashSet<Vec<String>>,
+        nullary: bool,
+    ) {
+        if self.best.is_some() {
+            self.examples = examples.into_iter().collect();
+            if nullary {
+                self.examples.push(vec![]);
+            }
+            self.examples.sort_unstable();
+        }
+    }
+
     pub(in crate::smt2_parser) fn compile(&mut self, ctx: &mut Smt2Ctx) -> Result<(), String> {
         let total = self
             .weights
@@ -81,28 +97,58 @@ fn search(
     costs: Option<Vec<Weight>>,
     budget: Option<usize>,
 ) -> Result<Candidate, String> {
+    let start = Instant::now();
     let mut cert = None;
     let mut obj = costs.map(|weights| Objective {
         weights,
         sum: Bv::zero(1),
         best: None,
+        examples: vec![],
     });
     let mut result = cegis_synth_inner(req, budget.map(|n| (n, &mut cert)), obj.as_mut())?;
     let mut cost = None;
     let mut optimal = false;
-    if let Some((value, params)) = obj.and_then(|o| o.best) {
+    let mut lower_bound = None;
+    if let Some(obj) = obj
+        && let Some((value, params)) = obj.best
+    {
         // UNSAT on a finite subset of inputs already excludes any
         // cheaper universal solution. Zero is the absolute lower bound.
         optimal = value == 0 || result.status == SolveStatus::Unsat;
         result.status = SolveStatus::Sat;
         result.params = params;
         cost = Some(value);
+        if optimal
+            && value > 0
+            && let Some(limit) = budget
+            && let Some((ob, us)) = &mut cert
+            && let crate::bv_cert::CertOutcome::Certified(art) = &ob.outcome
+        {
+            let t = Instant::now();
+            let deadline =
+                (req.timeout_ms != 0).then(|| start + Duration::from_millis(req.timeout_ms));
+            let proof = if art.bytes.len() >= limit {
+                ObligationCert::budget_exceeded("no space for cost proof")
+            } else {
+                discovery_cert::certify_cost_bound(
+                    req,
+                    &obj.weights,
+                    value,
+                    &obj.examples,
+                    deadline,
+                    limit - art.bytes.len(),
+                )?
+            };
+            *us += t.elapsed().as_micros();
+            lower_bound = Some((proof, obj.examples));
+        }
     }
     Ok(Candidate {
         result,
         cert,
         cost,
         optimal,
+        lower_bound,
         split: None,
     })
 }

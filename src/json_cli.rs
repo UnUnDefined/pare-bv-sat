@@ -2023,6 +2023,16 @@ fn handle_request_inner(
                         Json::Str("not_applicable".to_string()),
                     );
                 }
+                if let Some((ob, examples)) = candidate.lower_bound {
+                    m.insert("cert_optimal".into(), format_obligation_cert_json_with_blobs(
+                        ob, "cert_optimal", "optimal_evbd",
+                        (framing != CertFraming::Base64).then_some(&mut blobs),
+                    ));
+                    let rows = examples.into_iter().map(|row| {
+                        Json::Array(row.into_iter().map(Json::Str).collect())
+                    }).collect();
+                    m.insert("optimality_inputs".into(), Json::Array(rows));
+                }
                 attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))

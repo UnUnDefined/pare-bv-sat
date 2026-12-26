@@ -6601,6 +6601,9 @@ fn cegis_synth_inner(
         let sres = synth_sess.check_sat(rem_ms(deadline), true);
         match sres.status {
             SolveStatus::Unsat => {
+                if cert_sink.is_some() && let Some(obj) = &mut objective {
+                    obj.record_examples(seen_cex, req.inputs.is_empty());
+                }
                 return Ok(CegisSynthResult {
                     status: SolveStatus::Unsat,
                     params: BTreeMap::new(),
