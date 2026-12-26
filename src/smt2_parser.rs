@@ -6223,6 +6223,30 @@ fn lower_constraint_list_in_ctx(
 /// paired with a constant-specialized verifier (leveraging GF(2) XOR-cones, exact RingPoly CSE,
 /// 256-bit exhaustive evaluation for `<= 24`-bit input domains, and parallel COI FRAIG!).
 pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> {
+    cegis_synth_inner(req, None)
+}
+
+/// Native in-process CEGIS with direct single-pass `EVIS-CERT-v1` LRAT certification:
+/// uses `< 50 us` 256-pattern concrete simulation to reject bad candidates, then runs the
+/// winning universal verification obligation **once** directly through `solve_evbd_certified`
+/// (zero re-parsing and zero duplicate verification solve).
+pub fn cegis_synth_certified(
+    req: &CegisSynthRequest,
+    cert_max_bytes: usize,
+) -> Result<(CegisSynthResult, Option<ObligationCert>, u128), String> {
+    let mut cert_out: Option<(ObligationCert, u128)> = None;
+    let res = cegis_synth_inner(req, Some((cert_max_bytes, &mut cert_out)))?;
+    let (ob, us) = match cert_out {
+        Some((o, u)) => (Some(o), u),
+        None => (None, 0),
+    };
+    Ok((res, ob, us))
+}
+
+fn cegis_synth_inner(
+    req: &CegisSynthRequest,
+    mut cert_sink: Option<(usize, &mut Option<(ObligationCert, u128)>)>,
+) -> Result<CegisSynthResult, String> {
     let t0 = Instant::now();
     let deadline = if req.timeout_ms > 0 {
         Some(t0 + Duration::from_millis(req.timeout_ms))
@@ -6583,6 +6607,41 @@ pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> 
 
         // Pure parameter synthesis with no universally quantified inputs is done immediately!
         if req.inputs.is_empty() {
+            if let Some((cert_max_bytes, ref mut slot)) = cert_sink {
+                let t_cert = Instant::now();
+                let ob = match discovery_cert::build_cegis_evbd_parsed(
+                    req,
+                    &cand_params,
+                    &helper_cmds,
+                    &param_constr_cmds,
+                    &precond_cmds,
+                    &spec_defs,
+                    spec_expr,
+                    &sketch_defs,
+                    sketch_expr_opt,
+                )? {
+                    Ok(slab) => {
+                        let sha = crate::lrat::bytes_to_hex(&crate::lrat::sha256_bytes(&slab));
+                        let cres = crate::bv_cert::solve_evbd_certified(
+                            &slab,
+                            rem_ms(deadline),
+                            false,
+                            true,
+                            false,
+                            req.max_threads.max(1),
+                            CutPlanOptions::default(),
+                            cert_max_bytes,
+                        )?;
+                        ObligationCert {
+                            evbd_slab: slab,
+                            evbd_sha256_hex: sha,
+                            outcome: cres.cert,
+                        }
+                    }
+                    Err(r) => ObligationCert::unsupported(r),
+                };
+                **slot = Some((ob, t_cert.elapsed().as_micros()));
+            }
             return Ok(CegisSynthResult {
                 status: SolveStatus::Sat,
                 params: cand_params,
@@ -6704,6 +6763,7 @@ pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> 
         };
         vctx.assertions.push(v_bad);
 
+        let mut direct_cert: Option<(ObligationCert, u128)> = None;
         let (v_status, v_model) = if vctx.has_congruence_pairs() {
             let st = vctx.solve_with_lazy_ackermann(deadline);
             let m = if st == SolveStatus::Sat {
@@ -6711,7 +6771,108 @@ pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> 
             } else {
                 BTreeMap::new()
             };
+            if st == SolveStatus::Unsat && cert_sink.is_some() {
+                direct_cert = Some((
+                    ObligationCert::unsupported(
+                        "EVIS-CERT-v1 supports pure QF_BV only (UF/Array congruence pairs present)",
+                    ),
+                    0,
+                ));
+            }
             (st, m)
+        } else if let Some((cert_max_bytes, _)) = cert_sink.as_ref() {
+            // Direct single-pass certified verifier:
+            // 1) `< 50 us` 256-pattern concrete sim rejects wrong candidates without touching EVBD/LRAT.
+            if let Some(sim_model) =
+                crate::aig::try_fast_sim_sat(&vctx.solver.circuit, &vctx.assertions)
+            {
+                (SolveStatus::Sat, vctx.extract_model(&sim_model))
+            } else {
+                // 2) Candidate passed 256-pattern filter -> verify & certify in ONE single pass!
+                let t_cert = Instant::now();
+                match discovery_cert::build_cegis_evbd_parsed(
+                    req,
+                    &cand_params,
+                    &helper_cmds,
+                    &param_constr_cmds,
+                    &precond_cmds,
+                    &spec_defs,
+                    spec_expr,
+                    &sketch_defs,
+                    sketch_expr_opt,
+                )? {
+                    Ok(slab) => {
+                        let sha = crate::lrat::bytes_to_hex(&crate::lrat::sha256_bytes(&slab));
+                        let cres = crate::bv_cert::solve_evbd_certified(
+                            &slab,
+                            rem_ms(deadline),
+                            true,
+                            true,
+                            false,
+                            req.max_threads.max(1),
+                            CutPlanOptions::default(),
+                            *cert_max_bytes,
+                        )?;
+                        let cert_us = t_cert.elapsed().as_micros();
+                        match cres.solve.status {
+                            SolveStatus::Unsat => {
+                                direct_cert = Some((
+                                    ObligationCert {
+                                        evbd_slab: slab,
+                                        evbd_sha256_hex: sha,
+                                        outcome: cres.cert,
+                                    },
+                                    cert_us,
+                                ));
+                                (SolveStatus::Unsat, BTreeMap::new())
+                            }
+                            SolveStatus::Sat => (SolveStatus::Sat, cres.solve.model),
+                            SolveStatus::Unknown => {
+                                // Certified solver timed out; run a brief AIG/RingPoly fallback so
+                                // discovery still returns the verified candidate + `timeout` cert!
+                                let fb_dl = Some(Instant::now() + Duration::from_millis(150));
+                                let vres = coi_partition_and_solve_opts(
+                                    &vctx.solver.circuit,
+                                    &vctx.assertions,
+                                    fb_dl,
+                                    true,
+                                    req.max_threads,
+                                    true,
+                                );
+                                if vres.status == SolveStatus::Unsat {
+                                    direct_cert = Some((ObligationCert::timeout(), cert_us));
+                                }
+                                let m = if vres.status == SolveStatus::Sat {
+                                    vctx.extract_model(&vres.input_model)
+                                } else {
+                                    BTreeMap::new()
+                                };
+                                (vres.status, m)
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        let cert_us = t_cert.elapsed().as_micros();
+                        let vres = coi_partition_and_solve_opts(
+                            &vctx.solver.circuit,
+                            &vctx.assertions,
+                            deadline,
+                            true,
+                            req.max_threads,
+                            true,
+                        );
+                        if vres.status == SolveStatus::Unsat {
+                            direct_cert = Some((ObligationCert::unsupported(reason), cert_us));
+                        }
+                        let m = if vres.status == SolveStatus::Sat {
+                            vctx.extract_model(&vres.input_model)
+                        } else {
+                            BTreeMap::new()
+                        };
+                        (vres.status, m)
+                    }
+                }
+            }
         } else {
             let vres = coi_partition_and_solve_opts(
                 &vctx.solver.circuit,
@@ -6732,6 +6893,9 @@ pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> 
         match v_status {
             SolveStatus::Unsat => {
                 // Formally verified across ALL inputs!
+                if let (Some((_, slot)), Some(dc)) = (cert_sink.as_mut(), direct_cert) {
+                    **slot = Some(dc);
+                }
                 return Ok(CegisSynthResult {
                     status: SolveStatus::Sat,
                     params: cand_params,

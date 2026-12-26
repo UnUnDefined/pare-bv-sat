@@ -111,6 +111,12 @@ pub const REQ_FLAG_EMIT_CUTS: u32 = 0x04;
 pub const REQ_FLAG_HAS_CUT_OPTS: u32 = 0x08;
 pub const REQ_FLAG_EMIT_CERT: u32 = 0x10;
 pub const EVBD_FLAG_EMIT_CERT: u32 = REQ_FLAG_EMIT_CERT;
+/// Opt-in `--serve-bin` flag: emit cert reply using raw binary `R <json_len> <n_blobs> ...`
+/// framing on stdout (zero base64 encoding overhead).
+pub const REQ_FLAG_BIN_CERT_REPLY: u32 = 0x20;
+/// Opt-in Linux Mode B (`--sock-fd`) flag: pack cert blobs into a `memfd_create` fd and send
+/// via `SCM_RIGHTS` back on `sock_fd` (16-byte `ECRT` header), writing NDJSON metadata on stdout.
+pub const REQ_FLAG_MEMFD_CERT_REPLY: u32 = 0x40;
 
 /// Maximum accepted inline/memfd EVBD slab size (512 MiB) to guard against bogus framing headers.
 pub const MAX_SLAB_BYTES: usize = 512 * 1024 * 1024;
@@ -2045,6 +2051,9 @@ mod linux_ipc {
         }
     }
 
+    pub const MFD_CLOEXEC: u32 = 0x0001;
+    pub const MSG_NOSIGNAL: c_int = 0x4000;
+
     unsafe extern "C" {
         pub fn mmap(
             addr: *mut c_void,
@@ -2056,6 +2065,9 @@ mod linux_ipc {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
         pub fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+        pub fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+        pub fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> c_int;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
         pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
         pub fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
@@ -2335,6 +2347,123 @@ mod linux_ipc {
 
         Ok(Some((hdr, cut_opts, received_fd)))
     }
+
+    /// Pack all reply blobs contiguously into a `memfd_create` fd and send a 16-byte header
+    /// (`magic = b"ECRT"`, `req_id: u32`, `total_bytes: u64`) + `SCM_RIGHTS` fd over `sock_fd`.
+    pub fn send_blobs_over_memfd_sock(
+        sock_fd: RawFd,
+        req_id: u32,
+        blobs: &[crate::json_cli::BinaryBlob],
+    ) -> Result<(), String> {
+        let total_bytes: usize = blobs.iter().map(|b| b.bytes.len()).sum();
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let name = c"pare_cert_reply";
+        let mfd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
+        if mfd < 0 {
+            return Err(format!(
+                "memfd_create for cert reply failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        for blob in blobs {
+            let mut off = 0usize;
+            while off < blob.bytes.len() {
+                let n = unsafe {
+                    write(
+                        mfd,
+                        blob.bytes[off..].as_ptr().cast(),
+                        blob.bytes.len() - off,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    unsafe {
+                        close(mfd);
+                    }
+                    return Err(format!("write to cert reply memfd failed: {err}"));
+                }
+                if n == 0 {
+                    unsafe {
+                        close(mfd);
+                    }
+                    return Err("zero-byte write to cert reply memfd".to_string());
+                }
+                off += n as usize;
+            }
+        }
+        unsafe {
+            lseek(mfd, 0, SEEK_SET);
+        }
+
+        let mut hdr_buf = [0u8; 16];
+        hdr_buf[0..4].copy_from_slice(b"ECRT");
+        hdr_buf[4..8].copy_from_slice(&req_id.to_le_bytes());
+        hdr_buf[8..16].copy_from_slice(&(total_bytes as u64).to_le_bytes());
+
+        #[repr(C, align(8))]
+        struct CtrlBuf([u8; 64]);
+        let mut ctrl = CtrlBuf([0u8; 64]);
+        let hdr_sz = cmsg_align(std::mem::size_of::<CMsgHdr>());
+        let cmsg_len = hdr_sz + std::mem::size_of::<c_int>();
+        let space = cmsg_align(cmsg_len);
+        unsafe {
+            let cm = &mut *(ctrl.0.as_mut_ptr() as *mut CMsgHdr);
+            cm.cmsg_len = cmsg_len;
+            cm.cmsg_level = SOL_SOCKET;
+            cm.cmsg_type = SCM_RIGHTS;
+            std::ptr::write_unaligned(ctrl.0.as_mut_ptr().add(hdr_sz) as *mut c_int, mfd);
+        }
+
+        let mut sent = 0usize;
+        while sent < 16 {
+            let mut iov = IoVec {
+                iov_base: hdr_buf[sent..].as_mut_ptr().cast(),
+                iov_len: 16 - sent,
+            };
+            let msg = MsgHdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: if sent == 0 {
+                    ctrl.0.as_mut_ptr().cast()
+                } else {
+                    std::ptr::null_mut()
+                },
+                msg_controllen: if sent == 0 { space } else { 0 },
+                msg_flags: 0,
+            };
+            let n = unsafe { sendmsg(sock_fd, &msg, MSG_NOSIGNAL) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                unsafe {
+                    close(mfd);
+                }
+                return Err(format!("sendmsg cert reply on sock-fd {sock_fd} failed: {err}"));
+            }
+            if n == 0 {
+                unsafe {
+                    close(mfd);
+                }
+                return Err("sendmsg cert reply wrote 0 bytes".to_string());
+            }
+            sent += n as usize;
+        }
+
+        unsafe {
+            close(mfd);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2399,18 +2528,103 @@ fn error_json_line(msg: &str, req_id: Option<u64>) -> String {
     crate::json_cli::Json::Object(m).to_json_string()
 }
 
-fn solve_slab_to_json_line(
+fn error_reply(msg: &str, req_id: Option<u64>) -> crate::json_cli::FramedReply {
+    crate::json_cli::FramedReply {
+        json: error_json_line(msg, req_id),
+        framing: crate::json_cli::CertFraming::Base64,
+        blobs: Vec::new(),
+        req_id,
+    }
+}
+
+fn write_framed_reply<W: Write>(
+    out: &mut W,
+    reply: crate::json_cli::FramedReply,
+    sock_fd: Option<i32>,
+) -> Result<(), String> {
+    match reply.framing {
+        crate::json_cli::CertFraming::Base64 => {
+            writeln!(out, "{}", reply.json).map_err(|e| format!("failed writing stdout: {e}"))?;
+        }
+        crate::json_cli::CertFraming::Binary => {
+            let mut hdr = format!("R {} {}", reply.json.len(), reply.blobs.len());
+            for b in &reply.blobs {
+                hdr.push(' ');
+                hdr.push_str(&b.bytes.len().to_string());
+            }
+            hdr.push('\n');
+            out.write_all(hdr.as_bytes())
+                .map_err(|e| format!("failed writing binary reply header: {e}"))?;
+            out.write_all(reply.json.as_bytes())
+                .map_err(|e| format!("failed writing binary reply json: {e}"))?;
+            for b in &reply.blobs {
+                out.write_all(&b.bytes)
+                    .map_err(|e| format!("failed writing binary reply blob: {e}"))?;
+            }
+        }
+        crate::json_cli::CertFraming::Memfd => {
+            #[cfg(target_os = "linux")]
+            {
+                let Some(sfd) = sock_fd else {
+                    let err = error_json_line(
+                        "cert_framing='memfd' requires --sock-fd on Linux",
+                        reply.req_id,
+                    );
+                    writeln!(out, "{err}").map_err(|e| format!("failed writing stdout: {e}"))?;
+                    out.flush().map_err(|e| format!("failed flushing stdout: {e}"))?;
+                    return Ok(());
+                };
+                if !reply.blobs.is_empty() {
+                    let rid = reply.req_id.unwrap_or(0) as u32;
+                    linux_ipc::send_blobs_over_memfd_sock(sfd, rid, &reply.blobs)?;
+                }
+                writeln!(out, "{}", reply.json)
+                    .map_err(|e| format!("failed writing stdout: {e}"))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = sock_fd;
+                let err = error_json_line(
+                    "cert_framing='memfd' is only supported on Linux",
+                    reply.req_id,
+                );
+                writeln!(out, "{err}").map_err(|e| format!("failed writing stdout: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed flushing stdout: {e}"))?;
+    Ok(())
+}
+
+fn solve_slab_to_reply(
     slab: &[u8],
     timeout_ms: u64,
     req_flags: u32,
     cut_opts: CutPlanOptions,
     req_id: Option<u64>,
     cert_max_bytes: usize,
-) -> String {
+    allow_memfd: bool,
+) -> crate::json_cli::FramedReply {
     let produce_model = (req_flags & REQ_FLAG_PRODUCE_MODEL) != 0;
     let enable_fraig = (req_flags & REQ_FLAG_FRAIG) != 0;
     let emit_cuts = (req_flags & REQ_FLAG_EMIT_CUTS) != 0;
     let emit_cert = (req_flags & REQ_FLAG_EMIT_CERT) != 0;
+    let want_bin = (req_flags & REQ_FLAG_BIN_CERT_REPLY) != 0;
+    let want_memfd = (req_flags & REQ_FLAG_MEMFD_CERT_REPLY) != 0;
+    if want_memfd && !allow_memfd {
+        return error_reply(
+            "REQ_FLAG_MEMFD_CERT_REPLY requires --sock-fd on Linux",
+            req_id,
+        );
+    }
+    let framing = if want_memfd {
+        crate::json_cli::CertFraming::Memfd
+    } else if want_bin {
+        crate::json_cli::CertFraming::Binary
+    } else {
+        crate::json_cli::CertFraming::Base64
+    };
     let max_threads = crate::json_cli::default_threads();
 
     if emit_cert {
@@ -2424,14 +2638,22 @@ fn solve_slab_to_json_line(
             cut_opts,
             cert_max_bytes,
         ) {
-            Ok(res) => crate::json_cli::format_certified_solve_result_json(
-                res,
-                produce_model,
-                emit_cuts,
-                req_id,
-            )
-            .to_json_string(),
-            Err(msg) => error_json_line(&msg, req_id),
+            Ok(res) => {
+                let (j, blobs) = crate::json_cli::format_certified_solve_result_with_blobs(
+                    res,
+                    produce_model,
+                    emit_cuts,
+                    req_id,
+                    framing,
+                );
+                crate::json_cli::FramedReply {
+                    json: j.to_json_string(),
+                    framing,
+                    blobs,
+                    req_id,
+                }
+            }
+            Err(msg) => error_reply(&msg, req_id),
         };
     }
 
@@ -2444,9 +2666,22 @@ fn solve_slab_to_json_line(
         max_threads,
         cut_opts,
     ) {
-        Ok(res) => crate::json_cli::format_solve_result_json(res, produce_model, emit_cuts, req_id)
-            .to_json_string(),
-        Err(msg) => error_json_line(&msg, req_id),
+        Ok(res) => {
+            let mut j =
+                crate::json_cli::format_solve_result_json(res, produce_model, emit_cuts, req_id);
+            if framing != crate::json_cli::CertFraming::Base64 {
+                if let crate::json_cli::Json::Object(ref mut m) = j {
+                    crate::json_cli::attach_binary_blobs_metadata(m, framing, &[]);
+                }
+            }
+            crate::json_cli::FramedReply {
+                json: j.to_json_string(),
+                framing,
+                blobs: Vec::new(),
+                req_id,
+            }
+        }
+        Err(msg) => error_reply(&msg, req_id),
     }
 }
 
@@ -2566,7 +2801,9 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
     out: &mut W,
     bitwuzla: Option<&BitwuzlaWorker>,
     line_buf: &mut Vec<u8>,
+    sock_fd: Option<i32>,
 ) -> Result<bool, String> {
+    let allow_memfd = cfg!(target_os = "linux") && sock_fd.is_some();
     loop {
         line_buf.clear();
         let n = reader
@@ -2583,7 +2820,7 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
         }
 
         let resp = if header.starts_with('{') {
-            crate::json_cli::handle_request_json(header, bitwuzla)
+            crate::json_cli::handle_request_with_blobs(header, bitwuzla, true, allow_memfd)
         } else if let Some(rest) = header.strip_prefix("B ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() < 3 {
@@ -2618,22 +2855,23 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
             let parsed_flags = parse_flags_hex(parts[2]);
             match (parsed_timeout, parsed_flags) {
                 (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
-                    Ok((cut_opts, req_id, cert_max_bytes)) => solve_slab_to_json_line(
+                    Ok((cut_opts, req_id, cert_max_bytes)) => solve_slab_to_reply(
                         &slab,
                         timeout_ms,
                         flags,
                         cut_opts,
                         req_id,
                         cert_max_bytes,
+                        allow_memfd,
                     ),
-                    Err(e) => error_json_line(&e, None),
+                    Err(e) => error_reply(&e, None),
                 },
-                (Err(e), _) | (_, Err(e)) => error_json_line(&e, None),
+                (Err(e), _) | (_, Err(e)) => error_reply(&e, None),
             }
         } else if let Some(rest) = header.strip_prefix("M ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() < 3 {
-                error_json_line(
+                error_reply(
                     "invalid M header: expected 'M <path> <timeout_ms> <flags_hex>'",
                     None,
                 )
@@ -2646,30 +2884,30 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                 match (parsed_timeout, parsed_flags) {
                     (Ok(timeout_ms), Ok(flags)) => match parse_optional_tail(&parts[3..], flags) {
                         Ok((cut_opts, req_id, cert_max_bytes)) => match load_slab_from_path(path) {
-                            Ok(slab) => solve_slab_to_json_line(
+                            Ok(slab) => solve_slab_to_reply(
                                 slab.as_slice(),
                                 timeout_ms,
                                 flags,
                                 cut_opts,
                                 req_id,
                                 cert_max_bytes,
+                                allow_memfd,
                             ),
-                            Err(e) => error_json_line(&e, req_id),
+                            Err(e) => error_reply(&e, req_id),
                         },
-                        Err(e) => error_json_line(&e, None),
+                        Err(e) => error_reply(&e, None),
                     },
-                    (Err(e), _) | (_, Err(e)) => error_json_line(&e, None),
+                    (Err(e), _) | (_, Err(e)) => error_reply(&e, None),
                 }
             }
         } else {
-            error_json_line(
+            error_reply(
                 "unrecognized --serve-bin request header (expected 'B ...', 'M ...', or JSON)",
                 None,
             )
         };
 
-        writeln!(out, "{resp}").map_err(|e| format!("failed writing stdout: {e}"))?;
-        out.flush().map_err(|e| format!("failed flushing stdout: {e}"))?;
+        write_framed_reply(out, resp, sock_fd)?;
         return Ok(true);
     }
 }
@@ -2678,9 +2916,10 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
 ///
 /// - When `sock_fd` is `None`: serves Mode A (`B <len> <timeout_ms> <flags_hex>\n<slab>`),
 ///   path framing (`M <path> <timeout_ms> <flags_hex>\n`), and backward-compatible NDJSON
-///   requests on `stdin`/`stdout`.
+///   requests on `stdin`/`stdout`, with opt-in binary cert replies (`R <json_len> <n_blobs> ...`).
 /// - When `sock_fd` is `Some(fd)` (Linux): multiplexes Mode B zero-copy `SCM_RIGHTS` `memfd`
-///   requests on `fd` alongside Mode A / NDJSON on `stdin`, writing NDJSON responses to `stdout`.
+///   requests on `fd` alongside Mode A / NDJSON on `stdin`, supporting both `R ...` binary
+///   replies on stdout and zero-copy `SCM_RIGHTS` `memfd` cert replies back over `fd`.
 pub fn run_serve_bin(
     sock_fd: Option<i32>,
     bitwuzla: Option<&BitwuzlaWorker>,
@@ -2691,7 +2930,7 @@ pub fn run_serve_bin(
     let mut line_buf = Vec::with_capacity(256);
 
     let Some(sfd) = sock_fd else {
-        while handle_one_stdin_request(&mut reader, &mut stdout, bitwuzla, &mut line_buf)? {}
+        while handle_one_stdin_request(&mut reader, &mut stdout, bitwuzla, &mut line_buf, None)? {}
         return Ok(());
     };
 
@@ -2716,7 +2955,13 @@ pub fn run_serve_bin(
         while sock_open {
             // Drain any already-buffered stdin data before blocking in `poll`.
             if stdin_open && !reader.buffer().is_empty() {
-                if !handle_one_stdin_request(&mut reader, &mut stdout, bitwuzla, &mut line_buf)? {
+                if !handle_one_stdin_request(
+                    &mut reader,
+                    &mut stdout,
+                    bitwuzla,
+                    &mut line_buf,
+                    Some(sfd),
+                )? {
                     stdin_open = false;
                 }
                 continue;
@@ -2752,7 +2997,7 @@ pub fn run_serve_bin(
                     Some((hdr, cut_opts, fd_opt)) => {
                         let req_id = Some(hdr.req_id as u64);
                         let resp = match fd_opt {
-                            None => error_json_line(
+                            None => error_reply(
                                 "missing SCM_RIGHTS memfd in EVBD socket request",
                                 req_id,
                             ),
@@ -2761,15 +3006,16 @@ pub fn run_serve_bin(
                                     memfd,
                                     Some(hdr.slab_bytes as usize),
                                 ) {
-                                    Ok(slab) => solve_slab_to_json_line(
+                                    Ok(slab) => solve_slab_to_reply(
                                         slab.as_slice(),
                                         hdr.timeout_ms as u64,
                                         hdr.req_flags,
                                         cut_opts,
                                         req_id,
                                         crate::lrat::DEFAULT_CERT_MAX_BYTES,
+                                        true,
                                     ),
-                                    Err(e) => error_json_line(&e, req_id),
+                                    Err(e) => error_reply(&e, req_id),
                                 };
                                 // `slab` has already been dropped (`munmap` called) before closing `memfd`.
                                 unsafe {
@@ -2778,17 +3024,19 @@ pub fn run_serve_bin(
                                 r
                             }
                         };
-                        writeln!(stdout, "{resp}")
-                            .map_err(|e| format!("failed writing stdout: {e}"))?;
-                        stdout
-                            .flush()
-                            .map_err(|e| format!("failed flushing stdout: {e}"))?;
+                        write_framed_reply(&mut stdout, resp, Some(sfd))?;
                     }
                 }
             }
 
             if stdin_open && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                if !handle_one_stdin_request(&mut reader, &mut stdout, bitwuzla, &mut line_buf)? {
+                if !handle_one_stdin_request(
+                    &mut reader,
+                    &mut stdout,
+                    bitwuzla,
+                    &mut line_buf,
+                    Some(sfd),
+                )? {
                     stdin_open = false;
                 }
             }
@@ -2802,7 +3050,7 @@ pub fn run_serve_bin(
 // ---------------------------------------------------------------------------
 
 /// Programmatic `EVBD` v1 binary-DAG slab builder (zero dependencies).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct EvbdBuilder {
     nodes: Vec<u8>,
     args_arena: Vec<u32>,

@@ -867,3 +867,441 @@ fn smt2_evbd_lowerer_covers_full_qfbv_operator_matrix_verified() {
         }
     }
 }
+
+#[test]
+fn binary_cert_framing_v1_end_to_end_serve_bin() {
+    use pare_bv_sat::bindag::{
+        EvbdBuilder, OP_BADD, OP_DISTINCT, REQ_FLAG_BIN_CERT_REPLY, REQ_FLAG_EMIT_CERT,
+        REQ_FLAG_FRAIG, SORT_BOOL, SORT_BV, decode_base64, encode_base64,
+    };
+    use pare_bv_sat::lrat::{CERT_MAGIC, bytes_to_hex, sha256_bytes};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    // 1. `ping` advertises Issue #6 capability flags; non-`--serve-bin` rejects `cert_framing="binary"`.
+    let ping_json = parse_json(&handle_request_json(r#"{"cmd":"ping"}"#, None)).unwrap();
+    let po = ping_json.as_obj().unwrap();
+    assert_eq!(po.get("binary_cert_framing_v1"), Some(&Json::Bool(true)));
+    assert_eq!(po.get("lrat_bve_trim_v1"), Some(&Json::Bool(true)));
+
+    let err_json = parse_json(&handle_request_json(
+        r#"{"cmd":"ping","cert_framing":"binary"}"#,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(err_json.as_obj().unwrap().get("ok"), Some(&Json::Bool(false)));
+
+    // Helper to read one `R <json_len> <n_blobs> <len0> ...\n<json><blobs>` frame from `--serve-bin`.
+    fn read_bin_reply<R: BufRead>(r: &mut R) -> (Json, Vec<Vec<u8>>, usize) {
+        let mut hdr = String::new();
+        let n = r.read_line(&mut hdr).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for R frame");
+        assert!(hdr.starts_with("R "), "expected 'R ' header, got: {hdr:?}");
+        let parts: Vec<&str> = hdr.split_whitespace().collect();
+        let json_len: usize = parts[1].parse().unwrap();
+        let n_blobs: usize = parts[2].parse().unwrap();
+        assert_eq!(parts.len(), 3 + n_blobs);
+        let mut json_buf = vec![0u8; json_len];
+        r.read_exact(&mut json_buf).unwrap();
+        let mut blobs = Vec::with_capacity(n_blobs);
+        let mut wire_bytes = hdr.len() + json_len;
+        for i in 0..n_blobs {
+            let blen: usize = parts[3 + i].parse().unwrap();
+            let mut b = vec![0u8; blen];
+            r.read_exact(&mut b).unwrap();
+            wire_bytes += blen;
+            blobs.push(b);
+        }
+        let j = parse_json(std::str::from_utf8(&json_buf).unwrap()).unwrap();
+        (j, blobs, wire_bytes)
+    }
+
+    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
+    let mut child = Command::new(bin)
+        .args(["--serve-bin", "--threads", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 2. `abduce_guard` with `cert_framing: "binary"` (2 blobs: cert + obligation_evbd)
+    let guard_base = r#"{"cmd":"abduce_guard","smt2":"(declare-const x (_ BitVec 8))","bad":"(bvult (bvadd x #x05) x)","var":"x","mode":"ule","emit_cert":true,"cert_framing":"binary"}"#;
+    writeln!(stdin, "{guard_base}").unwrap();
+    stdin.flush().unwrap();
+    let (gj, gblobs, g_wire) = read_bin_reply(&mut stdout);
+    let go = gj.as_obj().unwrap();
+    assert_eq!(go["ok"], Json::Bool(true));
+    assert_eq!(go["cert_status"], Json::Str("certified".into()));
+    assert_eq!(go["cert_framing"], Json::Str("binary".into()));
+    assert!(!go.contains_key("cert_b64"));
+    assert!(!go.contains_key("obligation_evbd_b64"));
+    assert_eq!(gblobs.len(), 2);
+    let g_cert_idx = go["cert_blob_index"].as_u64().unwrap() as usize;
+    let g_evbd_idx = go["obligation_evbd_blob_index"].as_u64().unwrap() as usize;
+    assert_eq!(&gblobs[g_cert_idx][0..8], CERT_MAGIC);
+    assert_eq!(&gblobs[g_evbd_idx][0..4], b"EVBD");
+    assert_eq!(
+        bytes_to_hex(&sha256_bytes(&gblobs[g_cert_idx])),
+        go["cert_sha256"].as_str().unwrap()
+    );
+    assert_eq!(
+        bytes_to_hex(&sha256_bytes(&gblobs[g_evbd_idx])),
+        go["obligation_evbd_sha256"].as_str().unwrap()
+    );
+
+    // Compare against base64 reply: exact bit-for-bit cert equality and strictly smaller wire bytes!
+    let guard_b64_req = guard_base.replace(r#""cert_framing":"binary""#, r#""cert_framing":"base64""#);
+    writeln!(stdin, "{guard_b64_req}").unwrap();
+    stdin.flush().unwrap();
+    let mut b64_line = String::new();
+    stdout.read_line(&mut b64_line).unwrap();
+    let gj_b64 = parse_json(&b64_line).unwrap();
+    let go_b64 = gj_b64.as_obj().unwrap();
+    assert_eq!(decode_base64(go_b64["cert_b64"].as_str().unwrap()).unwrap(), gblobs[g_cert_idx]);
+    assert_eq!(
+        decode_base64(go_b64["obligation_evbd_b64"].as_str().unwrap()).unwrap(),
+        gblobs[g_evbd_idx]
+    );
+    assert!(
+        g_wire < b64_line.len(),
+        "expected binary wire ({g_wire}B) < base64 NDJSON ({}B)",
+        b64_line.len()
+    );
+
+    // 3. `abduce_invariant` with `cert_framing: "binary"` (6 blobs: 3 obligations x 2 blobs)
+    let inv_req = r##"{"cmd":"abduce_invariant","base_smt2":"(declare-const i (_ BitVec 8))(declare-const ii (_ BitVec 8))(declare-const n (_ BitVec 8))(assert (bvule n #x64))","init_smt2":"(= i #x00)","step_smt2":"(= ii (bvadd i #x01))","exit_smt2":"(bvuge i n)","bad_smt2":"(bvugt i n)","phi_vars":[["i","ii",8]],"candidate_preds":["(bvule i n)"],"emit_cert":true,"cert_framing":"binary"}"##;
+    writeln!(stdin, "{inv_req}").unwrap();
+    stdin.flush().unwrap();
+    let (ij, iblobs, _) = read_bin_reply(&mut stdout);
+    let io = ij.as_obj().unwrap();
+    assert_eq!(io["ok"], Json::Bool(true));
+    assert_eq!(io["status"], Json::Str("proved".into()));
+    assert_eq!(io["cert_status"], Json::Str("certified".into()));
+    assert_eq!(io["cert_framing"], Json::Str("binary".into()));
+    assert_eq!(iblobs.len(), 6);
+    let certs = io["certs"].as_obj().unwrap();
+    for k in ["init", "inductive", "safety"] {
+        let ob = certs[k].as_obj().unwrap();
+        assert!(!ob.contains_key("cert_b64"));
+        assert!(!ob.contains_key("obligation_evbd_b64"));
+        let ci = ob["cert_blob_index"].as_u64().unwrap() as usize;
+        let ei = ob["obligation_evbd_blob_index"].as_u64().unwrap() as usize;
+        assert_eq!(&iblobs[ci][0..8], CERT_MAGIC);
+        assert_eq!(&iblobs[ei][0..4], b"EVBD");
+        assert_eq!(bytes_to_hex(&sha256_bytes(&iblobs[ci])), ob["cert_sha256"].as_str().unwrap());
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(&iblobs[ei])),
+            ob["obligation_evbd_sha256"].as_str().unwrap()
+        );
+    }
+
+    // 4. `cegis_synth` with `cert_framing: "binary"` (2 blobs)
+    let cegis_req = r##"{"cmd":"cegis_synth","params":[["k",8]],"inputs":[["x",8]],"spec_smt2":"(bvadd x #x05)","sketch_smt2":"(bvadd x k)","emit_cert":true,"cert_framing":"binary"}"##;
+    writeln!(stdin, "{cegis_req}").unwrap();
+    stdin.flush().unwrap();
+    let (cj, cblobs, _) = read_bin_reply(&mut stdout);
+    let co = cj.as_obj().unwrap();
+    assert_eq!(co["status"], Json::Str("sat".into()));
+    assert_eq!(co["cert_status"], Json::Str("certified".into()));
+    assert_eq!(cblobs.len(), 2);
+    assert_eq!(
+        bytes_to_hex(&sha256_bytes(&cblobs[co["cert_blob_index"].as_u64().unwrap() as usize])),
+        co["cert_sha256"].as_str().unwrap()
+    );
+
+    // 5. `solve_bindag` JSON + Mode A `B ...` with `REQ_FLAG_BIN_CERT_REPLY` (1 blob each)
+    let mut b = EvbdBuilder::new();
+    let x = b.sym_bv("x", 16);
+    let y = b.sym_bv("y", 16);
+    let xy = b.binary(OP_BADD, SORT_BV, 16, x, y);
+    let yx = b.binary(OP_BADD, SORT_BV, 16, y, x);
+    let ne = b.binary(OP_DISTINCT, SORT_BOOL, 1, xy, yx);
+    let slab = b.finish(&[ne]);
+
+    let sb_req = format!(
+        r#"{{"cmd":"solve_bindag","evbd_b64":"{}","emit_cert":true,"cert_framing":"binary","req_id":77}}"#,
+        encode_base64(&slab)
+    );
+    writeln!(stdin, "{sb_req}").unwrap();
+    stdin.flush().unwrap();
+    let (sj, sblobs, _) = read_bin_reply(&mut stdout);
+    let so = sj.as_obj().unwrap();
+    assert_eq!(so["status"], Json::Str("unsat".into()));
+    assert_eq!(so["req_id"], Json::Int(77));
+    assert_eq!(sblobs.len(), 1);
+    assert_eq!(bytes_to_hex(&sha256_bytes(&sblobs[0])), so["cert_sha256"].as_str().unwrap());
+
+    let mode_a_flags = REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CERT | REQ_FLAG_BIN_CERT_REPLY;
+    write!(stdin, "B {} 5000 {:x} req_id=88\n", slab.len(), mode_a_flags).unwrap();
+    stdin.write_all(&slab).unwrap();
+    stdin.flush().unwrap();
+    let (aj, ablobs, _) = read_bin_reply(&mut stdout);
+    let ao = aj.as_obj().unwrap();
+    assert_eq!(ao["status"], Json::Str("unsat".into()));
+    assert_eq!(ao["req_id"], Json::Int(88));
+    assert_eq!(ablobs.len(), 1);
+    assert_eq!(ablobs[0], sblobs[0]);
+
+    drop(stdin);
+    let st = child.wait().unwrap();
+    assert!(st.success(), "--serve-bin exited with {st}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_cert_framing_v1_mode_b_memfd_scm_rights() {
+    use pare_bv_sat::bindag::{
+        EvbdBuilder, OP_BADD, OP_DISTINCT, REQ_FLAG_EMIT_CERT, REQ_FLAG_FRAIG,
+        REQ_FLAG_MEMFD_CERT_REPLY, SORT_BOOL, SORT_BV,
+    };
+    use pare_bv_sat::lrat::{CERT_MAGIC, bytes_to_hex, sha256_bytes};
+    use std::ffi::{c_char, c_int, c_void};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const AF_UNIX: c_int = 1;
+    const SOCK_STREAM: c_int = 1;
+    const SOCK_CLOEXEC: c_int = 0o2000000;
+    const SOL_SOCKET: c_int = 1;
+    const SCM_RIGHTS: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const MFD_CLOEXEC: u32 = 0x0001;
+    const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+
+    #[repr(C)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+    #[repr(C)]
+    struct MsgHdr {
+        msg_name: *mut c_void,
+        msg_namelen: u32,
+        msg_iov: *mut IoVec,
+        msg_iovlen: usize,
+        msg_control: *mut c_void,
+        msg_controllen: usize,
+        msg_flags: c_int,
+    }
+    #[repr(C)]
+    struct CMsgHdr {
+        cmsg_len: usize,
+        cmsg_level: c_int,
+        cmsg_type: c_int,
+    }
+
+    unsafe extern "C" {
+        fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+        fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+        fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+        fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+        fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    let make_memfd = |bytes: &[u8]| -> c_int {
+        let fd = unsafe { memfd_create(c"evbd_req".as_ptr(), MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let n = unsafe { write(fd, bytes[off..].as_ptr().cast(), bytes.len() - off) };
+            assert!(n > 0);
+            off += n as usize;
+        }
+        unsafe {
+            lseek(fd, 0, 0);
+        }
+        fd
+    };
+
+    let send_evbd_req = |sock: c_int, fd: c_int, len: usize, flags: u32, req_id: u32| {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&5000u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+        hdr[12..16].copy_from_slice(&req_id.to_le_bytes());
+        let mut iov = IoVec {
+            iov_base: hdr.as_mut_ptr().cast(),
+            iov_len: 16,
+        };
+        #[repr(C, align(8))]
+        struct Ctrl([u8; 32]);
+        let mut ctrl = Ctrl([0u8; 32]);
+        unsafe {
+            let cm = ctrl.0.as_mut_ptr() as *mut CMsgHdr;
+            (*cm).cmsg_len = 20;
+            (*cm).cmsg_level = SOL_SOCKET;
+            (*cm).cmsg_type = SCM_RIGHTS;
+            std::ptr::write_unaligned(ctrl.0.as_mut_ptr().add(16) as *mut c_int, fd);
+        }
+        let msg = MsgHdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: ctrl.0.as_mut_ptr().cast(),
+            msg_controllen: 24,
+            msg_flags: 0,
+        };
+        assert_eq!(unsafe { sendmsg(sock, &msg, 0) }, 16);
+    };
+
+    let recv_memfd_reply = |sock: c_int| -> (u32, Vec<u8>) {
+        let mut hdr = [0u8; 16];
+        let mut got = 0usize;
+        let mut rfd: Option<c_int> = None;
+        #[repr(C, align(8))]
+        struct Ctrl([u8; 64]);
+        while got < 16 {
+            let mut iov = IoVec {
+                iov_base: hdr[got..].as_mut_ptr().cast(),
+                iov_len: 16 - got,
+            };
+            let mut ctrl = Ctrl([0u8; 64]);
+            let mut msg = MsgHdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ctrl.0.as_mut_ptr().cast(),
+                msg_controllen: ctrl.0.len(),
+                msg_flags: 0,
+            };
+            let n = unsafe { recvmsg(sock, &mut msg, MSG_CMSG_CLOEXEC) };
+            assert!(n > 0);
+            got += n as usize;
+            if msg.msg_controllen >= std::mem::size_of::<CMsgHdr>() {
+                let cm = unsafe { &*(ctrl.0.as_ptr() as *const CMsgHdr) };
+                if cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS && rfd.is_none() {
+                    rfd = Some(unsafe {
+                        std::ptr::read_unaligned(ctrl.0.as_ptr().add(16) as *const c_int)
+                    });
+                }
+            }
+        }
+        assert_eq!(&hdr[0..4], b"ECRT");
+        let rid = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        let total = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        let fd = rfd.expect("missing SCM_RIGHTS cert reply memfd");
+        let mut buf = vec![0u8; total];
+        let mut off = 0usize;
+        while off < total {
+            let n = unsafe { pread(fd, buf[off..].as_mut_ptr().cast(), total - off, off as i64) };
+            assert!(n > 0);
+            off += n as usize;
+        }
+        unsafe {
+            close(fd);
+        }
+        (rid, buf)
+    };
+
+    let mut sv = [-1 as c_int; 2];
+    assert_eq!(
+        unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+        0
+    );
+    let (parent_sock, child_sock) = (sv[0], sv[1]);
+
+    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
+    let mut cmd = Command::new(bin);
+    cmd.args(["--serve-bin", "--threads", "1", "--sock-fd", &child_sock.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            fcntl(child_sock, F_SETFD, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    unsafe {
+        close(child_sock);
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Mode B EVBD request with `REQ_FLAG_MEMFD_CERT_REPLY` (zero-copy both directions!)
+    let mut b = EvbdBuilder::new();
+    let x = b.sym_bv("x", 16);
+    let y = b.sym_bv("y", 16);
+    let xy = b.binary(OP_BADD, SORT_BV, 16, x, y);
+    let yx = b.binary(OP_BADD, SORT_BV, 16, y, x);
+    let ne = b.binary(OP_DISTINCT, SORT_BOOL, 1, xy, yx);
+    let slab = b.finish(&[ne]);
+    let req_fd = make_memfd(&slab);
+    send_evbd_req(
+        parent_sock,
+        req_fd,
+        slab.len(),
+        REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CERT | REQ_FLAG_MEMFD_CERT_REPLY,
+        555,
+    );
+    unsafe {
+        close(req_fd);
+    }
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let j1 = parse_json(&line).unwrap();
+    let o1 = j1.as_obj().unwrap();
+    assert_eq!(o1["ok"], Json::Bool(true));
+    assert_eq!(o1["req_id"], Json::Int(555));
+    assert_eq!(o1["cert_framing"], Json::Str("memfd".into()));
+    assert_eq!(o1["memfd_sent"], Json::Bool(true));
+    assert!(!o1.contains_key("cert_b64"));
+    let (rid1, buf1) = recv_memfd_reply(parent_sock);
+    assert_eq!(rid1, 555);
+    assert_eq!(&buf1[0..8], CERT_MAGIC);
+    assert_eq!(bytes_to_hex(&sha256_bytes(&buf1)), o1["cert_sha256"].as_str().unwrap());
+
+    // 2. Discovery JSON `abduce_invariant` with `"cert_framing": "memfd"` (6 blobs packed into 1 memfd!)
+    let inv_req = r##"{"cmd":"abduce_invariant","req_id":777,"base_smt2":"(declare-const i (_ BitVec 8))(declare-const ii (_ BitVec 8))(declare-const n (_ BitVec 8))(assert (bvule n #x64))","init_smt2":"(= i #x00)","step_smt2":"(= ii (bvadd i #x01))","exit_smt2":"(bvuge i n)","bad_smt2":"(bvugt i n)","phi_vars":[["i","ii",8]],"candidate_preds":["(bvule i n)"],"emit_cert":true,"cert_framing":"memfd"}"##;
+    writeln!(stdin, "{inv_req}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j2 = parse_json(&line).unwrap();
+    let o2 = j2.as_obj().unwrap();
+    assert_eq!(o2["cert_status"], Json::Str("certified".into()));
+    assert_eq!(o2["cert_framing"], Json::Str("memfd".into()));
+    assert_eq!(o2["memfd_sent"], Json::Bool(true));
+    let (rid2, buf2) = recv_memfd_reply(parent_sock);
+    assert_eq!(rid2, 777);
+    let bmeta = o2["binary_blobs"].as_array().unwrap();
+    assert_eq!(bmeta.len(), 6);
+    let certs = o2["certs"].as_obj().unwrap();
+    for k in ["init", "inductive", "safety"] {
+        let ob = certs[k].as_obj().unwrap();
+        let ci = ob["cert_blob_index"].as_u64().unwrap() as usize;
+        let ei = ob["obligation_evbd_blob_index"].as_u64().unwrap() as usize;
+        let c_off = bmeta[ci].as_obj().unwrap()["offset"].as_u64().unwrap() as usize;
+        let c_len = bmeta[ci].as_obj().unwrap()["bytes"].as_u64().unwrap() as usize;
+        let e_off = bmeta[ei].as_obj().unwrap()["offset"].as_u64().unwrap() as usize;
+        let e_len = bmeta[ei].as_obj().unwrap()["bytes"].as_u64().unwrap() as usize;
+        let c_slice = &buf2[c_off..c_off + c_len];
+        let e_slice = &buf2[e_off..e_off + e_len];
+        assert_eq!(&c_slice[0..8], CERT_MAGIC);
+        assert_eq!(&e_slice[0..4], b"EVBD");
+        assert_eq!(bytes_to_hex(&sha256_bytes(c_slice)), ob["cert_sha256"].as_str().unwrap());
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(e_slice)),
+            ob["obligation_evbd_sha256"].as_str().unwrap()
+        );
+    }
+
+    drop(stdin);
+    unsafe {
+        close(parent_sock);
+    }
+    let st = child.wait().unwrap();
+    assert!(st.success(), "--serve-bin --sock-fd exited with {st}");
+}
+

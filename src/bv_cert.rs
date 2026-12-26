@@ -1571,16 +1571,16 @@ pub fn solve_evbd_certified(
         lrat.log_add(&[], &[empty_cid]);
         let nv = lrat.num_vars;
         let no = lrat.num_orig_clauses;
-        let ns = lrat.num_steps;
         let cert = match lrat.into_cert(evbd_sha256) {
             Ok(bytes) => {
                 let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
+                let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
                 CertOutcome::Certified(CertArtifact {
                     bytes,
                     sha256_hex,
                     num_vars: nv,
                     num_orig_clauses: no,
-                    num_steps: ns,
+                    num_steps: trimmed_steps,
                 })
             }
             Err(CertFinishError::BudgetExceeded { max_bytes }) => CertOutcome::BudgetExceeded(
@@ -1667,7 +1667,7 @@ pub fn solve_evbd_certified(
                 }
             } else {
                 // 2. Fast bounded CDCL sprint (max 250 conflicts / 8 ms): solves ~85% of real
-                //    Eviscerate queries in < 1 ms with zero FRAIG overhead!
+                //    Eviscerate queries in < 1 ms with zero preprocessing/FRAIG overhead!
                 let sprint_dl = match deadline {
                     Some(dl) => Some(dl.min(Instant::now() + Duration::from_millis(8))),
                     None => Some(Instant::now() + Duration::from_millis(8)),
@@ -1683,7 +1683,46 @@ pub fn solve_evbd_certified(
                     if fraig_res != SolveStatus::Unknown {
                         fraig_res
                     } else {
-                        sat.solve_with_assumptions_deadline(&[], None, deadline)
+                        // 4. Certified Preprocessing Pipeline (+0 new checker rules!):
+                        //    ELS (Tarjan SCC binary-equivalence substitution) -> Subsumption/SSR
+                        //    -> Bounded Variable Elimination (BVE) -> round-2 cascade -> Vivification.
+                        let mut protected = vec![false; cnf.num_vars as usize];
+                        for (_, sw) in &cnf.sym_wires {
+                            match sw {
+                                SymWires::Bool(Some(v1)) => protected[(*v1 - 1) as usize] = true,
+                                SymWires::Bv(vs) => {
+                                    for v1 in vs.iter().flatten() {
+                                        protected[(*v1 - 1) as usize] = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut pre_unsat = false;
+                        for _ in 0..2usize {
+                            let (ok_e, _) = sat.els_lrat(&protected, deadline);
+                            if !ok_e {
+                                pre_unsat = true;
+                                break;
+                            }
+                            if !sat.subsume_and_strengthen_lrat(200_000, deadline) {
+                                pre_unsat = true;
+                                break;
+                            }
+                            if !sat.bve_lrat(&protected, 8_192, deadline) {
+                                pre_unsat = true;
+                                break;
+                            }
+                        }
+                        if pre_unsat {
+                            SolveStatus::Unsat
+                        } else if !sat.subsume_and_strengthen_lrat(100_000, deadline) {
+                            SolveStatus::Unsat
+                        } else if !sat.vivify_lrat(512, true, deadline) {
+                            SolveStatus::Unsat
+                        } else {
+                            sat.solve_with_assumptions_deadline(&[], None, deadline)
+                        }
                     }
                 }
             }
@@ -1695,16 +1734,16 @@ pub fn solve_evbd_certified(
             let lrat = sat.take_lrat().expect("LRAT enabled");
             let nv = lrat.num_vars;
             let no = lrat.num_orig_clauses;
-            let ns = lrat.num_steps;
             let cert = match lrat.into_cert(evbd_sha256) {
                 Ok(bytes) => {
                     let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
+                    let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
                     CertOutcome::Certified(CertArtifact {
                         bytes,
                         sha256_hex,
                         num_vars: nv,
                         num_orig_clauses: no,
-                        num_steps: ns,
+                        num_steps: trimmed_steps,
                     })
                 }
                 Err(CertFinishError::BudgetExceeded { max_bytes }) => CertOutcome::BudgetExceeded(
@@ -2330,3 +2369,5 @@ fn run_certified_fraig(
 
     SolveStatus::Unknown
 }
+
+

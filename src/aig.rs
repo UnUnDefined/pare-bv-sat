@@ -1514,6 +1514,20 @@ pub fn simulate_circuit_256(orig: &Circuit, order: &[usize]) -> Vec<[u64; 4]> {
     sim
 }
 
+/// Fast `< 50 us` 256-pattern concrete random+edge simulation check on `(orig, roots)`.
+/// Returns `Some(input_model)` if any of the 256 patterns satisfies ALL `roots`, else `None`.
+pub fn try_fast_sim_sat(orig: &Circuit, roots: &[Signal]) -> Option<Vec<bool>> {
+    if roots.is_empty() {
+        return Some(vec![false; orig.num_inputs() as usize]);
+    }
+    if roots.iter().any(|&r| r == Signal::FALSE) {
+        return None;
+    }
+    let order = orig.reachable_topo(roots);
+    let sim = simulate_circuit_256(orig, &order);
+    fast_sim_extract_model(orig, &order, roots, &sim)
+}
+
 /// Check if any of the 256 simulated patterns satisfies ALL `roots`, returning an exact input model.
 fn fast_sim_extract_model(
     orig: &Circuit,

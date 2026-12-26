@@ -125,6 +125,7 @@ impl From<String> for EvbdLowerErr {
 
 /// Pure `QF_BV` SMT-LIB2 -> `EVBD` v1 lowering engine with structural DAG hash-consing,
 /// parallel `let`, 0-arg & parameterized `define-fun` macros, and capture-avoiding lexical scopes.
+#[derive(Clone)]
 struct Smt2EvbdLowerer {
     builder: EvbdBuilder,
     globals: HashMap<String, EvbdVal>,
@@ -1131,13 +1132,26 @@ pub fn certify_abduce_invariant(
         Ok(ids)
     };
 
+    // Lower `base_cmds` ONCE and clone into all 3 obligations (zero redundant base lowering!).
+    let mut base_low = Smt2EvbdLowerer::new();
+    match base_low.exec_commands(&base_cmds) {
+        Ok(()) => {}
+        Err(EvbdLowerErr::Unsupported(r)) => {
+            return Ok(InvariantCertBundle {
+                init: ObligationCert::unsupported(r.clone()),
+                inductive: ObligationCert::unsupported(r.clone()),
+                safety: ObligationCert::unsupported(r),
+            });
+        }
+        Err(EvbdLowerErr::Parse(e)) => return Err(e),
+    }
+
     let mut remaining_bytes = cert_max_bytes;
 
     // 1. Initiation: UNSAT(base && init && !I)
     let init_cert = {
-        let mut low = Smt2EvbdLowerer::new();
+        let mut low = base_low.clone();
         let build_res: Result<Vec<u8>, EvbdLowerErr> = (|| {
-            low.exec_commands(&base_cmds)?;
             let init_ids = low.lower_constraint_list(&init_cmds)?;
             low.roots.extend(init_ids);
             let i_ids = lower_preds(&mut low)?;
@@ -1164,9 +1178,8 @@ pub fn certify_abduce_invariant(
 
     // 2. Inductive preservation: UNSAT(base && I(s) && !exit(s) && step(s, s') && !I(s'))
     let inductive_cert = {
-        let mut low = Smt2EvbdLowerer::new();
+        let mut low = base_low.clone();
         let build_res: Result<Vec<u8>, EvbdLowerErr> = (|| {
-            low.exec_commands(&base_cmds)?;
             let i_now_ids = lower_preds(&mut low)?;
             low.roots.extend(i_now_ids);
             if !exit_cmds.is_empty() {
@@ -1213,9 +1226,8 @@ pub fn certify_abduce_invariant(
 
     // 3. Safety: UNSAT(base && I(s) && bad(s))
     let safety_cert = {
-        let mut low = Smt2EvbdLowerer::new();
+        let mut low = base_low;
         let build_res: Result<Vec<u8>, EvbdLowerErr> = (|| {
-            low.exec_commands(&base_cmds)?;
             let i_now_ids = lower_preds(&mut low)?;
             low.roots.extend(i_now_ids);
             let bad_ids = low.lower_constraint_list(&bad_cmds)?;
@@ -1237,6 +1249,110 @@ pub fn certify_abduce_invariant(
         inductive: inductive_cert,
         safety: safety_cert,
     })
+}
+
+/// Build the exact `EVBD` v1 verification slab for a `cegis_synth` candidate directly from
+/// already-parsed `Sexp` slices (zero re-parsing when called inside the CEGIS verifier!).
+pub(super) fn build_cegis_evbd_parsed(
+    req: &CegisSynthRequest,
+    params: &BTreeMap<String, ModelVal>,
+    helper_cmds: &[Sexp<'_>],
+    param_constr_cmds: &[Sexp<'_>],
+    precond_cmds: &[Sexp<'_>],
+    spec_defs: &[&Sexp<'_>],
+    spec_expr: &Sexp<'_>,
+    sketch_defs: &[&Sexp<'_>],
+    sketch_expr_opt: Option<&Sexp<'_>>,
+) -> Result<Result<Vec<u8>, String>, String> {
+    let mut low = Smt2EvbdLowerer::new();
+    let build_res: Result<Vec<u8>, EvbdLowerErr> = (|| {
+        low.exec_commands(helper_cmds)?;
+
+        // Bind concrete synthesized parameters as exact EVBD constants!
+        for p in &req.params {
+            let mv = params.get(&p.name).cloned().unwrap_or_else(|| {
+                if p.width == 0 {
+                    ModelVal::Bool(false)
+                } else {
+                    ModelVal::BvHex(bits_to_hex_string(&vec![false; p.width]))
+                }
+            });
+            let cval = low.mk_model_val(&mv, p.width)?;
+            low.globals.insert(p.name.clone(), cval);
+        }
+
+        // Optional `param_constraints_smt2` evaluated on the concrete synthesized params.
+        let param_constr_ok = if param_constr_cmds.is_empty() {
+            None
+        } else {
+            let ids = low.lower_constraint_list(param_constr_cmds)?;
+            Some(low.mk_and_list(&ids))
+        };
+
+        // Declare universally quantified inputs as free EVBD symbols.
+        for inp in &req.inputs {
+            let sort = if inp.width == 0 {
+                EvbdSort::Bool
+            } else {
+                if inp.width > u16::MAX as usize {
+                    return Err(EvbdLowerErr::Unsupported(format!(
+                        "input '{}' width {} exceeds EVBD u16 maximum (65535)",
+                        inp.name, inp.width
+                    )));
+                }
+                EvbdSort::Bv(inp.width as u16)
+            };
+            low.declare_var(&inp.name, sort);
+        }
+
+        let pre_ids = if precond_cmds.is_empty() {
+            Vec::new()
+        } else {
+            low.lower_constraint_list(precond_cmds)?
+        };
+
+        for d in spec_defs {
+            low.exec_decl_or_def(d)?;
+        }
+        for d in sketch_defs {
+            low.exec_decl_or_def(d)?;
+        }
+
+        let v_spec = low.lower_term(spec_expr)?;
+        let v_bad = if let Some(sk_expr) = sketch_expr_opt {
+            let v_sk = low.lower_term(sk_expr)?;
+            if v_sk.sort != v_spec.sort {
+                return Err(EvbdLowerErr::Parse(
+                    "cegis_synth sketch and spec sort mismatch".to_string(),
+                ));
+            }
+            low.mk_binary(OP_DISTINCT, EvbdSort::Bool, v_sk.id, v_spec.id)
+                .id
+        } else {
+            let b = v_spec.as_bool()?;
+            low.mk_not(b)
+        };
+
+        if let Some(pc_ok) = param_constr_ok {
+            let neg_pc = low.mk_not(pc_ok);
+            let mut bad_conj = pre_ids;
+            bad_conj.push(v_bad);
+            let spec_fail = low.mk_and_list(&bad_conj);
+            let root = low.mk_binary(OP_OR, EvbdSort::Bool, neg_pc, spec_fail).id;
+            low.roots.push(root);
+        } else {
+            low.roots.extend(pre_ids);
+            low.roots.push(v_bad);
+        }
+
+        Ok(low.finish_slab())
+    })();
+
+    match build_res {
+        Ok(s) => Ok(Ok(s)),
+        Err(EvbdLowerErr::Unsupported(r)) => Ok(Err(r)),
+        Err(EvbdLowerErr::Parse(e)) => Err(e),
+    }
 }
 
 /// Build and certify the final `cegis_synth` universal verification obligation:
@@ -1279,94 +1395,20 @@ pub fn certify_cegis_synth(
         (d, Some(e))
     };
 
-    let mut low = Smt2EvbdLowerer::new();
-    let build_res: Result<Vec<u8>, EvbdLowerErr> = (|| {
-        low.exec_commands(&helper_cmds)?;
-
-        // Bind concrete synthesized parameters as exact EVBD constants!
-        for p in &req.params {
-            let mv = params.get(&p.name).cloned().unwrap_or_else(|| {
-                if p.width == 0 {
-                    ModelVal::Bool(false)
-                } else {
-                    ModelVal::BvHex(bits_to_hex_string(&vec![false; p.width]))
-                }
-            });
-            let cval = low.mk_model_val(&mv, p.width)?;
-            low.globals.insert(p.name.clone(), cval);
-        }
-
-        // Optional `param_constraints_smt2` evaluated on the concrete synthesized params.
-        let param_constr_ok = if param_constr_cmds.is_empty() {
-            None
-        } else {
-            let ids = low.lower_constraint_list(&param_constr_cmds)?;
-            Some(low.mk_and_list(&ids))
-        };
-
-        // Declare universally quantified inputs as free EVBD symbols.
-        for inp in &req.inputs {
-            let sort = if inp.width == 0 {
-                EvbdSort::Bool
-            } else {
-                if inp.width > u16::MAX as usize {
-                    return Err(EvbdLowerErr::Unsupported(format!(
-                        "input '{}' width {} exceeds EVBD u16 maximum (65535)",
-                        inp.name, inp.width
-                    )));
-                }
-                EvbdSort::Bv(inp.width as u16)
-            };
-            low.declare_var(&inp.name, sort);
-        }
-
-        let pre_ids = if precond_cmds.is_empty() {
-            Vec::new()
-        } else {
-            low.lower_constraint_list(&precond_cmds)?
-        };
-
-        for d in &spec_defs {
-            low.exec_decl_or_def(d)?;
-        }
-        for d in &sketch_defs {
-            low.exec_decl_or_def(d)?;
-        }
-
-        let v_spec = low.lower_term(spec_expr)?;
-        let v_bad = if let Some(sk_expr) = sketch_expr_opt {
-            let v_sk = low.lower_term(sk_expr)?;
-            if v_sk.sort != v_spec.sort {
-                return Err(EvbdLowerErr::Parse(
-                    "cegis_synth sketch and spec sort mismatch".to_string(),
-                ));
-            }
-            low.mk_binary(OP_DISTINCT, EvbdSort::Bool, v_sk.id, v_spec.id)
-                .id
-        } else {
-            let b = v_spec.as_bool()?;
-            low.mk_not(b)
-        };
-
-        if let Some(pc_ok) = param_constr_ok {
-            let neg_pc = low.mk_not(pc_ok);
-            let mut bad_conj = pre_ids;
-            bad_conj.push(v_bad);
-            let spec_fail = low.mk_and_list(&bad_conj);
-            let root = low.mk_binary(OP_OR, EvbdSort::Bool, neg_pc, spec_fail).id;
-            low.roots.push(root);
-        } else {
-            low.roots.extend(pre_ids);
-            low.roots.push(v_bad);
-        }
-
-        Ok(low.finish_slab())
-    })();
-
-    let slab = match build_res {
+    let slab = match build_cegis_evbd_parsed(
+        req,
+        params,
+        &helper_cmds,
+        &param_constr_cmds,
+        &precond_cmds,
+        &spec_defs,
+        spec_expr,
+        &sketch_defs,
+        sketch_expr_opt,
+    )? {
         Ok(s) => s,
-        Err(EvbdLowerErr::Unsupported(r)) => return Ok(ObligationCert::unsupported(r)),
-        Err(EvbdLowerErr::Parse(e)) => return Err(e),
+        Err(r) => return Ok(ObligationCert::unsupported(r)),
     };
     certify_evbd_slab(slab, timeout_ms, req.max_threads.max(1), cert_max_bytes)
 }
+

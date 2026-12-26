@@ -548,3 +548,209 @@ fn certified_fraig_multi_stage_miter_and_mutated_sat_counterexample() {
     assert!(matches!(sat_res.cert, CertOutcome::NotApplicable));
     assert!(sat_res.solve.model.contains_key("x"));
 }
+
+#[test]
+fn lrat_backward_coi_trimming_reduces_proof_and_passes_strict_checker() {
+    let (php_vars, mut clauses) = build_php(4);
+    // Add an unrelated SAT gadget on fresh variables so dead lemmas can be derived and trimmed.
+    let base_v = php_vars;
+    let total_vars = php_vars + 4;
+    let a = Lit::pos(base_v);
+    let b = Lit::pos(base_v + 1);
+    let c = Lit::pos(base_v + 2);
+    let d = Lit::pos(base_v + 3);
+    clauses.push(vec![a.neg(), b]);
+    clauses.push(vec![b.neg(), c]);
+    clauses.push(vec![c.neg(), d]);
+    clauses.push(vec![a, d]);
+
+    let mut sat = SatSolver::with_capacity(total_vars, clauses.len());
+    sat.reserve_vars(total_vars);
+    sat.enable_lrat(clauses.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in clauses.iter().enumerate() {
+        assert!(sat.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    // Derive dead lemmas on the unrelated SAT gadget before proving PHP(5,4) UNSAT.
+    assert_eq!(sat.prove_clause_lrat(&[a.neg(), c], 16, None), ProveClauseOutcome::Proved);
+    assert_eq!(sat.prove_clause_lrat(&[a.neg(), d], 16, None), ProveClauseOutcome::Proved);
+    assert_eq!(sat.prove_clause_lrat(&[d], 16, None), ProveClauseOutcome::Proved);
+
+    assert_eq!(sat.solve(), SolveStatus::Unsat);
+    let lrat = sat.take_lrat().unwrap();
+    let raw_steps = lrat.num_steps;
+    let raw_bytes = lrat.body.len();
+    let cert = lrat.finish_cert([0xCD; 32]).unwrap();
+    let trimmed_steps = u64::from_le_bytes(cert[24..32].try_into().unwrap());
+    assert!(
+        trimmed_steps < raw_steps,
+        "expected backward COI trimming to drop dead steps (raw={raw_steps}, trimmed={trimmed_steps})"
+    );
+    assert!(
+        cert.len() < raw_bytes,
+        "expected trimmed cert bytes ({}) < raw bytes ({raw_bytes})",
+        cert.len()
+    );
+    check_raw_lrat(total_vars as u32, &clauses, &cert)
+        .unwrap_or_else(|e| panic!("trimmed LRAT check failed: {e}"));
+}
+
+#[test]
+fn lrat_certified_preprocessing_els_subsume_bve_vivify_unsat_and_sat() {
+    // 1. UNSAT formula exercising:
+    //    - Equivalent Literal Substitution (ELS): v0 <-> v1 <-> v2, v3 <-> !v4, v7 <-> v8
+    //    - Subsumption & Self-Subsuming Resolution (SSR)
+    //    - Bounded Variable Elimination (BVE)
+    //    - Vivification
+    //    (Uses 3-clauses for the UNSAT core so ELS performs >=4 variable replacements first!)
+    let nvars = 10usize;
+    let v = |i: usize| Lit::pos(i);
+    let orig: Vec<Vec<Lit>> = vec![
+        // ELS chains: v0 <-> v1 <-> v2, v3 <-> !v4, v7 <-> v8
+        vec![v(0).neg(), v(1)],
+        vec![v(1).neg(), v(0)],
+        vec![v(1).neg(), v(2)],
+        vec![v(2).neg(), v(1)],
+        vec![v(3).neg(), v(4).neg()],
+        vec![v(3), v(4)],
+        vec![v(7).neg(), v(8)],
+        vec![v(8).neg(), v(7)],
+        // 3-CNF UNSAT core (all 8 assignments to (v2, v4, v5) blocked) + subsumed & SSR clauses:
+        vec![v(2), v(4), v(5)],
+        vec![v(2), v(4), v(5), v(9)],          // subsumed by [v2, v4, v5]
+        vec![v(2), v(4), v(5).neg()],
+        vec![v(2), v(4).neg(), v(5)],
+        vec![v(2), v(4).neg(), v(5).neg()],
+        vec![v(0).neg(), v(3).neg(), v(5)],    // equals [!v2, v4, v5] after ELS
+        vec![v(0).neg(), v(3).neg(), v(5).neg()],
+        vec![v(1).neg(), v(3), v(5), v(6)],    // resolves with next on v6 (BVE!)
+        vec![v(1).neg(), v(3), v(5), v(6).neg()],
+        vec![v(1).neg(), v(3), v(5).neg(), v(8)],
+        vec![v(1).neg(), v(3), v(5).neg(), v(7).neg()],
+    ];
+
+    let mut sat = SatSolver::with_capacity(nvars, orig.len());
+    sat.reserve_vars(nvars);
+    sat.enable_lrat(orig.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in orig.iter().enumerate() {
+        assert!(sat.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    let protected = vec![false; nvars];
+    let (ok_e, replaced) = sat.els_lrat(&protected, None);
+    assert!(ok_e, "non-2SAT UNSAT core should remain open after ELS");
+    assert!(replaced >= 4, "expected ELS to replace >=4 equiv vars, got {replaced}");
+    let status = if !sat.subsume_and_strengthen_lrat(10_000, None)
+        || !sat.bve_lrat(&protected, 128, None)
+        || !sat.vivify_lrat(64, true, None)
+    {
+        SolveStatus::Unsat
+    } else {
+        sat.solve()
+    };
+    assert_eq!(status, SolveStatus::Unsat);
+    let cert = sat.take_lrat().unwrap().finish_cert([0xEE; 32]).unwrap();
+    check_raw_lrat(nvars as u32, &orig, &cert)
+        .unwrap_or_else(|e| panic!("preprocessed UNSAT LRAT failed: {e}"));
+
+    // 1b. Contradictory 2-SAT SCC detected directly inside `els_lrat`!
+    let scc_orig: Vec<Vec<Lit>> = vec![
+        vec![v(0), v(1)],
+        vec![v(0), v(1).neg()],
+        vec![v(0).neg(), v(1)],
+        vec![v(0).neg(), v(1).neg()],
+    ];
+    let mut sat_scc = SatSolver::with_capacity(2, 4);
+    sat_scc.reserve_vars(2);
+    sat_scc.enable_lrat(4, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in scc_orig.iter().enumerate() {
+        assert!(sat_scc.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    let (ok_scc, _) = sat_scc.els_lrat(&[false, false], None);
+    assert!(!ok_scc, "contradictory 2-SAT SCC must be refuted directly in els_lrat");
+    let cert_scc = sat_scc.take_lrat().unwrap().finish_cert([0xEF; 32]).unwrap();
+    check_raw_lrat(2, &scc_orig, &cert_scc)
+        .unwrap_or_else(|e| panic!("ELS contradictory-SCC LRAT failed: {e}"));
+
+    // 2. SAT formula with BVE variable elimination -> must reconstruct exact model for ALL orig clauses!
+    let sat_nvars = 8usize;
+    let sat_orig: Vec<Vec<Lit>> = vec![
+        // v0 <-> v1 (ELS)
+        vec![v(0).neg(), v(1)],
+        vec![v(1).neg(), v(0)],
+        // Intermediate variable v2 = (v0 & v3) (BVE candidate!)
+        vec![v(2).neg(), v(0)],
+        vec![v(2).neg(), v(3)],
+        vec![v(2), v(0).neg(), v(3).neg()],
+        // Intermediate variable v4 = (v2 | v5) (BVE candidate!)
+        vec![v(4).neg(), v(2), v(5)],
+        vec![v(4), v(2).neg()],
+        vec![v(4), v(5).neg()],
+        // Output constraints forcing v4 = true, v5 = false -> forces v2 = true -> v0 = v1 = v3 = true!
+        vec![v(4)],
+        vec![v(5).neg()],
+        // Extra clause with pure literal v6 + v7
+        vec![v(6), v(7)],
+        vec![v(6), v(7).neg()],
+    ];
+    let mut sat2 = SatSolver::with_capacity(sat_nvars, sat_orig.len());
+    sat2.reserve_vars(sat_nvars);
+    sat2.enable_lrat(sat_orig.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in sat_orig.iter().enumerate() {
+        assert!(sat2.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    let mut prot_sat = vec![false; sat_nvars];
+    prot_sat[0] = true; // protect primary input v0
+    prot_sat[3] = true; // protect primary input v3
+    let (ok_e2, _) = sat2.els_lrat(&prot_sat, None);
+    assert!(ok_e2);
+    assert!(sat2.subsume_and_strengthen_lrat(10_000, None));
+    assert!(sat2.bve_lrat(&prot_sat, 128, None));
+    assert!(
+        (0..sat_nvars).any(|idx| sat2.is_eliminated(idx)),
+        "expected BVE to eliminate at least one unprotected variable"
+    );
+    assert!(sat2.vivify_lrat(64, true, None));
+    assert_eq!(sat2.solve(), SolveStatus::Sat);
+    assert!(sat2.verify_model());
+    // Verify EVERY single original clause directly against the reconstructed assignment!
+    for (ci, cl) in sat_orig.iter().enumerate() {
+        assert!(
+            cl.iter().any(|&lit| sat2.lit_val(lit) == 1),
+            "reconstructed BVE model falsified original clause {ci}: {cl:?}"
+        );
+    }
+}
+
+#[test]
+fn lrat_incremental_append_orig_clauses_with_id_shift() {
+    // Base formula: `v0 <-> v1`, `v1 <-> v2` (4 clauses). Derive lemma `[!v0, v2]` on base!
+    let v = |i: usize| Lit::pos(i);
+    let base: Vec<Vec<Lit>> = vec![
+        vec![v(0).neg(), v(1)],
+        vec![v(1).neg(), v(0)],
+        vec![v(1).neg(), v(2)],
+        vec![v(2).neg(), v(1)],
+    ];
+    let mut sat = SatSolver::with_capacity(3, 8);
+    sat.reserve_vars(3);
+    sat.enable_lrat(base.len() as u64, DEFAULT_CERT_MAX_BYTES);
+    for (i, cl) in base.iter().enumerate() {
+        assert!(sat.add_orig_clause_lrat((i as u64) + 1, cl));
+    }
+    assert_eq!(sat.prove_clause_lrat(&[v(0).neg(), v(2)], 16, None), ProveClauseOutcome::Proved);
+    assert_eq!(sat.prove_clause_lrat(&[v(0), v(2).neg()], 16, None), ProveClauseOutcome::Proved);
+
+    // Clone base solver and append 2 conflicting suffix original clauses: `[v0]` and `[!v2]`!
+    let suffix: Vec<Vec<Lit>> = vec![vec![v(0)], vec![v(2).neg()]];
+    let suffix_refs: Vec<&[Lit]> = suffix.iter().map(Vec::as_slice).collect();
+    let mut branch = sat.clone();
+    let ok = branch.append_orig_clauses_lrat(base.len() as u64, &suffix_refs).unwrap();
+    let st = if ok { branch.solve() } else { SolveStatus::Unsat };
+    assert_eq!(st, SolveStatus::Unsat);
+
+    let mut combined = base.clone();
+    combined.extend(suffix);
+    let cert = branch.take_lrat().unwrap().finish_cert([0x77; 32]).unwrap();
+    check_raw_lrat(3, &combined, &cert)
+        .unwrap_or_else(|e| panic!("incremental shifted LRAT check failed: {e}"));
+}
+

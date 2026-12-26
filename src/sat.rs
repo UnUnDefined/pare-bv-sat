@@ -199,6 +199,7 @@ impl VarHeap {
     }
 }
 
+#[derive(Clone)]
 pub struct SatSolver {
     ok: bool,
     num_vars: usize,
@@ -245,6 +246,10 @@ pub struct SatSolver {
     orig_clauses_record: Option<Vec<Vec<Lit>>>,
     proof: Option<DratProof>,
     lrat: Option<LratState>,
+
+    // Certified BVE state (empty unless `bve_lrat` runs; zero overhead otherwise).
+    bve_eliminated: Vec<bool>,
+    bve_stack: Vec<(usize, Vec<Vec<Lit>>)>,
 
     pub stats: SolveStats,
 }
@@ -294,6 +299,8 @@ impl SatSolver {
             orig_clauses_record: None,
             proof: None,
             lrat: None,
+            bve_eliminated: Vec::new(),
+            bve_stack: Vec::new(),
             stats: SolveStats::default(),
         }
     }
@@ -529,6 +536,36 @@ impl SatSolver {
                 true
             }
         }
+    }
+
+    /// Incrementally append `new_clauses` as original clauses `orig_base + 1 ..= orig_base + new_clauses.len()`
+    /// onto a pre-loaded base `SatSolver` that already holds clauses `1..=orig_base` (and any
+    /// base-derived LRAT clauses/units). Shifts base-derived IDs by `+new_clauses.len()` so
+    /// the resulting `EVIS-CERT-v1` proof is bit-valid against the combined `1..=orig_base+delta` CNF!
+    pub fn append_orig_clauses_lrat(
+        &mut self,
+        orig_base: u64,
+        new_clauses: &[&[Lit]],
+    ) -> Result<bool, crate::lrat::CertFinishError> {
+        debug_assert!(self.lrat.is_some());
+        self.cancel_until(0);
+        let delta = new_clauses.len() as u64;
+        if delta == 0 {
+            return Ok(self.ok);
+        }
+        self.lrat
+            .as_mut()
+            .unwrap()
+            .shift_derived_ids(orig_base, delta)?;
+        if !self.ok {
+            return Ok(false);
+        }
+        for (i, cl) in new_clauses.iter().enumerate() {
+            if !self.add_orig_clause_lrat(orig_base + 1 + (i as u64), cl) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn num_vars(&self) -> usize {
@@ -1253,39 +1290,23 @@ impl SatSolver {
             return new_id;
         }
 
-        let (res_vars, stamp) = {
+        let (res_vars, l0_vars, stamp) = {
             let lrat = self.lrat.as_mut().unwrap();
             let trail_pos = &lrat.trail_pos;
+            // Prefix from 1-UIP is strictly reverse-sorted; reversing gives driftsort a long sorted run!
+            lrat.res_vars.reverse();
             lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
             lrat.res_vars.dedup();
             let res_vars = std::mem::take(&mut lrat.res_vars);
+            let l0_vars = std::mem::take(&mut lrat.l0_vars);
             let stamp = lrat.next_l0_stamp();
             lrat.hint_buf.clear();
-            (res_vars, stamp)
+            (res_vars, l0_vars, stamp)
         };
 
-        // 1. Collect all unique level-0 unit clause IDs needed by resolved reasons & conflict.
-        for &v in &res_vars {
-            let r = self.reason[v];
-            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
-            let start = self.clauses[r as usize].start as usize;
-            let end = start + self.clauses[r as usize].len as usize;
-            for idx in start..end {
-                let q = self.lit_pool[idx];
-                if self.level[q.var()] == 0 {
-                    self.lrat_push_l0_unit(q.var(), stamp);
-                }
-            }
-        }
-        {
-            let start = self.clauses[ccref as usize].start as usize;
-            let end = start + self.clauses[ccref as usize].len as usize;
-            for idx in start..end {
-                let q = self.lit_pool[idx];
-                if self.level[q.var()] == 0 {
-                    self.lrat_push_l0_unit(q.var(), stamp);
-                }
-            }
+        // 1. Collect all unique level-0 unit clause IDs already recorded during 1-UIP & minimization.
+        for &v in &l0_vars {
+            self.lrat_push_l0_unit(v, stamp);
         }
 
         // 2. Append resolved reason clause IDs in ascending trail order (guaranteed forward UP).
@@ -1302,6 +1323,7 @@ impl SatSolver {
         let new_id = lrat.log_add(&self.learnt_buf, &hints);
         lrat.hint_buf = hints;
         lrat.res_vars = res_vars;
+        lrat.l0_vars = l0_vars;
         new_id
     }
 
@@ -1663,6 +1685,7 @@ impl SatSolver {
                 }
                 None => {
                     // Complete satisfying assignment of the full formula!
+                    self.reconstruct_bve_model();
                     return ProveClauseOutcome::GlobalSat;
                 }
             }
@@ -1823,6 +1846,18 @@ impl SatSolver {
                     lrat_minimized = true;
                     lrat.res_vars.push(lit.var());
                     lrat.res_vars.extend_from_slice(&self.min_temp);
+                    for &mv in std::iter::once(&lit.var()).chain(self.min_temp.iter()) {
+                        let r = self.reason[mv];
+                        debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+                        let rs = self.clauses[r as usize].start as usize;
+                        let re = rs + self.clauses[r as usize].len as usize;
+                        for idx in rs..re {
+                            let qv = self.lit_pool[idx].var();
+                            if self.level[qv] == 0 {
+                                lrat.l0_vars.push(qv);
+                            }
+                        }
+                    }
                 }
             }
             self.learnt_buf.truncate(write);
@@ -1862,7 +1897,11 @@ impl SatSolver {
         self.analyze_stack.push(start_var);
         // When LRAT logging is active, avoid deep recursive minimization across tens of
         // thousands of lower-level circuit gates (which trades 1 literal for 50k+ extra LRAT hints).
-        let lrat_cap = if self.lrat.is_some() { 4 } else { usize::MAX };
+        let lrat_cap = if self.lrat.is_some() {
+            if self.num_vars <= 8_000 { 20 } else { 4 }
+        } else {
+            usize::MAX
+        };
 
         while let Some(v) = self.analyze_stack.pop() {
             let r = self.reason[v];
@@ -1965,9 +2004,1574 @@ impl SatSolver {
         self.max_learnts *= 1.15;
     }
 
+    #[inline]
+    pub fn is_eliminated(&self, var: usize) -> bool {
+        self.bve_eliminated.get(var).copied().unwrap_or(false)
+    }
+
+    fn reconstruct_bve_model(&mut self) {
+        if self.bve_stack.is_empty() {
+            return;
+        }
+        for (v, clauses) in self.bve_stack.iter().rev() {
+            let v = *v;
+            self.assigns[v] = -1;
+            let mut falsified = false;
+            for cl in clauses {
+                if !cl.iter().any(|&lit| self.lit_val(lit) == 1) {
+                    falsified = true;
+                    break;
+                }
+            }
+            if falsified {
+                self.assigns[v] = 1;
+            }
+        }
+    }
+
+    /// Ensure every variable on the level-0 trail has a materialized LRAT unit ID and no longer
+    /// holds a `reason` reference to any clause in `self.clauses` (safe to delete clauses after).
+    fn lrat_materialize_all_l0_units(&mut self) {
+        debug_assert_eq!(self.decision_level(), 0);
+        if self.lrat.is_none() {
+            return;
+        }
+        let n = self.trail.len();
+        for i in 0..n {
+            let v = self.trail[i].var();
+            if self.lrat.as_ref().unwrap().unit_id[v] == 0 {
+                self.lrat_ensure_l0_unit(v);
+            }
+            self.reason[v] = REASON_DECISION;
+        }
+    }
+
+    /// Delete clause `cref`, removing binary watches immediately so `propagate()` never fires it.
+    fn delete_clause_lrat(&mut self, cref: u32, del_batch: &mut Vec<u64>) {
+        let idx = cref as usize;
+        if self.clauses[idx].deleted {
+            return;
+        }
+        let is_learned = self.clauses[idx].learned;
+        let len = self.clauses[idx].len as usize;
+        let start = self.clauses[idx].start as usize;
+        self.clauses[idx].deleted = true;
+        if is_learned {
+            self.num_learnts_active = self.num_learnts_active.saturating_sub(1);
+        }
+        if len == 2 {
+            let a = self.lit_pool[start];
+            let b = self.lit_pool[start + 1];
+            let bin_wcref = cref | WATCH_BINARY_BIT;
+            self.watches[a.0 as usize].retain(|w| w.cref != bin_wcref);
+            self.watches[b.0 as usize].retain(|w| w.cref != bin_wcref);
+        }
+        if let Some(ref mut lrat) = self.lrat {
+            let cid = lrat.clause_ids[idx];
+            if cid != 0 {
+                del_batch.push(cid);
+                lrat.clause_ids[idx] = 0;
+            }
+        }
+    }
+
+    fn scrub_deleted_watches(&mut self) {
+        let clauses = &self.clauses;
+        for ws in &mut self.watches {
+            ws.retain(|w| {
+                if w.cref == BINARY_CREF {
+                    true
+                } else {
+                    let real = (w.cref & !WATCH_BINARY_BIT) as usize;
+                    !clauses[real].deleted
+                }
+            });
+        }
+    }
+
+    fn lrat_flush_deletes(&mut self, del_batch: &mut Vec<u64>) {
+        if del_batch.is_empty() {
+            return;
+        }
+        if let Some(ref mut lrat) = self.lrat {
+            lrat.log_delete_batch(del_batch);
+        }
+        del_batch.clear();
+    }
+
+    /// Log a pure-RUP clause with LRAT hints, attaching it (or propagating if unit/empty).
+    /// Returns `Ok(Some(cref))` for length >= 2, `Ok(None)` for unit, `Err(())` on level-0 UNSAT.
+    fn lrat_add_derived(
+        &mut self,
+        lits: &[Lit],
+        hints: &[u64],
+        learned: bool,
+        lbd: u32,
+    ) -> Result<Option<u32>, ()> {
+        debug_assert_eq!(self.decision_level(), 0);
+        match lits.len() {
+            0 => {
+                self.lrat.as_mut().unwrap().log_add(&[], hints);
+                self.ok = false;
+                Err(())
+            }
+            1 => {
+                let u = lits[0];
+                let new_id = self.lrat.as_mut().unwrap().log_add(&[u], hints);
+                match self.lit_val(u) {
+                    -1 => {
+                        let existing = self.lrat_ensure_l0_unit(u.var());
+                        self.lrat.as_mut().unwrap().log_add(&[], &[existing, new_id]);
+                        self.ok = false;
+                        Err(())
+                    }
+                    1 => Ok(None),
+                    _ => {
+                        self.lrat.as_mut().unwrap().unit_id[u.var()] = new_id;
+                        self.enqueue(u, REASON_DECISION);
+                        if self.propagate().is_some() {
+                            self.ok = false;
+                            return Err(());
+                        }
+                        self.lrat_materialize_all_l0_units();
+                        Ok(None)
+                    }
+                }
+            }
+            _ => {
+                let new_id = self.lrat.as_mut().unwrap().log_add(lits, hints);
+                let cref = self.attach_clause(lits, learned, lbd);
+                let lrat = self.lrat.as_mut().unwrap();
+                debug_assert_eq!(lrat.clause_ids.len(), cref as usize);
+                lrat.clause_ids.push(new_id);
+                Ok(Some(cref))
+            }
+        }
+    }
+
+    /// Specialized BCP for vivification that ignores clause `skip_cref` without touching `propagate()`.
+    fn propagate_ignoring(&mut self, skip_cref: u32) -> Option<Conflict> {
+        let skip_bin = skip_cref | WATCH_BINARY_BIT;
+        let mut conflict = None;
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            self.stats.propagations += 1;
+
+            let false_lit = p.neg();
+            let widx = false_lit.0 as usize;
+            let mut ws = std::mem::take(&mut self.watches[widx]);
+            let mut i = 0usize;
+            let mut j = 0usize;
+            let len = ws.len();
+
+            while i < len {
+                let w = ws[i];
+                i += 1;
+
+                if w.cref == skip_cref || w.cref == skip_bin {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if self.lit_val(w.blocker) == 1 {
+                    ws[j] = w;
+                    j += 1;
+                    continue;
+                }
+                if (w.cref & WATCH_BINARY_BIT) != 0 {
+                    ws[j] = w;
+                    j += 1;
+                    let val = self.lit_val(w.blocker);
+                    let real_cref = w.cref & !WATCH_BINARY_BIT;
+                    if val == -1 {
+                        conflict = Some(Conflict::Clause(real_cref));
+                        break;
+                    } else if val == 0 {
+                        self.enqueue(w.blocker, real_cref);
+                    }
+                    continue;
+                }
+
+                let cref = w.cref as usize;
+                let cl = &self.clauses[cref];
+                if cl.deleted {
+                    continue;
+                }
+                let start = cl.start as usize;
+                let clen = cl.len as usize;
+                if self.lit_pool[start] == false_lit {
+                    self.lit_pool.swap(start, start + 1);
+                }
+                let first = self.lit_pool[start];
+                let new_w = Watch {
+                    blocker: first,
+                    cref: w.cref,
+                };
+                if first != w.blocker && self.lit_val(first) == 1 {
+                    ws[j] = new_w;
+                    j += 1;
+                    continue;
+                }
+                let mut found_replacement = false;
+                for k in 2..clen {
+                    let cand = self.lit_pool[start + k];
+                    if self.lit_val(cand) != -1 {
+                        self.lit_pool.swap(start + 1, start + k);
+                        self.watches[cand.0 as usize].push(Watch {
+                            blocker: first,
+                            cref: w.cref,
+                        });
+                        found_replacement = true;
+                        break;
+                    }
+                }
+                if found_replacement {
+                    continue;
+                }
+                ws[j] = new_w;
+                j += 1;
+                let fval = self.lit_val(first);
+                if fval == -1 {
+                    conflict = Some(Conflict::Clause(w.cref));
+                    break;
+                } else if fval == 0 {
+                    self.enqueue(first, w.cref);
+                }
+            }
+            while i < len {
+                ws[j] = ws[i];
+                i += 1;
+                j += 1;
+            }
+            ws.truncate(j);
+            self.watches[widx] = ws;
+            if conflict.is_some() {
+                self.qhead = self.trail.len();
+                return conflict;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn clause_sig(lits: &[Lit]) -> u64 {
+        let mut s = 0u64;
+        for &l in lits {
+            s |= 1u64 << (l.var() & 63);
+        }
+        s
+    }
+
+    /// Level-0 pure-RUP certified subsumption (`A ⊆ B` -> delete `B`) and self-subsuming
+    /// resolution (`{p} ∪ R`, `{!p} ∪ R ∪ S` -> derive `R ∪ S` with 2 hints `[A, B]`, delete `B`).
+    /// Returns `false` if UNSAT is proved at level 0.
+    pub fn subsume_and_strengthen_lrat(
+        &mut self,
+        max_checks: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        debug_assert!(self.lrat.is_some());
+        self.cancel_until(0);
+        if !self.ok {
+            return false;
+        }
+        if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+            return true;
+        }
+        self.lrat_materialize_all_l0_units();
+
+        let mut del_batch: Vec<u64> = Vec::with_capacity(64);
+        let mut clean_buf: Vec<Lit> = Vec::with_capacity(16);
+        let mut hints: Vec<u64> = Vec::with_capacity(16);
+
+        // Pass 1: Clean level-0 satisfied clauses and falsified literals from active clauses.
+        let init_len = self.clauses.len();
+        for cref in 0..init_len {
+            if self.clauses[cref].deleted {
+                continue;
+            }
+            let start = self.clauses[cref].start as usize;
+            let end = start + self.clauses[cref].len as usize;
+            let learned = self.clauses[cref].learned;
+            let lbd = self.clauses[cref].lbd;
+            let old_cid = self.lrat.as_ref().unwrap().clause_ids[cref];
+            if old_cid == 0 {
+                continue;
+            }
+
+            let mut sat_l0 = false;
+            let mut has_false_l0 = false;
+            for idx in start..end {
+                let v = self.lit_val(self.lit_pool[idx]);
+                if v == 1 {
+                    sat_l0 = true;
+                    break;
+                }
+                if v == -1 {
+                    has_false_l0 = true;
+                }
+            }
+            if sat_l0 {
+                self.delete_clause_lrat(cref as u32, &mut del_batch);
+                continue;
+            }
+            if has_false_l0 {
+                clean_buf.clear();
+                hints.clear();
+                let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+                for idx in start..end {
+                    let lit = self.lit_pool[idx];
+                    if self.lit_val(lit) == -1 {
+                        let v = lit.var();
+                        let lrat = self.lrat.as_mut().unwrap();
+                        if lrat.l0_seen[v] != stamp {
+                            lrat.l0_seen[v] = stamp;
+                            hints.push(lrat.unit_id[v]);
+                        }
+                    } else {
+                        clean_buf.push(lit);
+                    }
+                }
+                hints.push(old_cid);
+                let add_res = self.lrat_add_derived(&clean_buf, &hints, learned, lbd);
+                self.delete_clause_lrat(cref as u32, &mut del_batch);
+                if add_res.is_err() {
+                    return false;
+                }
+            }
+        }
+        self.lrat_flush_deletes(&mut del_batch);
+
+        // Pass 2: Build occurrence lists & 64-bit signatures for active clauses up to len 16.
+        let n_clauses = self.clauses.len();
+        let mut occ: Vec<Vec<u32>> = vec![Vec::new(); self.num_vars * 2];
+        let mut sigs: Vec<u64> = vec![0; n_clauses];
+        let mut short_cands: Vec<u32> = Vec::new();
+        for cref in 0..n_clauses {
+            let cl = &self.clauses[cref];
+            if cl.deleted || cl.len < 2 || cl.len > 16 {
+                continue;
+            }
+            let start = cl.start as usize;
+            let end = start + cl.len as usize;
+            let sig = Self::clause_sig(&self.lit_pool[start..end]);
+            sigs[cref] = sig;
+            for idx in start..end {
+                occ[self.lit_pool[idx].0 as usize].push(cref as u32);
+            }
+            if cl.len <= 8 {
+                short_cands.push(cref as u32);
+            }
+        }
+
+        short_cands.sort_unstable_by_key(|&c| self.clauses[c as usize].len);
+
+        let mut checks = 0usize;
+        let mut a_lits: Vec<Lit> = Vec::with_capacity(8);
+        let mut new_b_lits: Vec<Lit> = Vec::with_capacity(16);
+
+        for &a_cref in &short_cands {
+            if checks >= max_checks {
+                break;
+            }
+            if (checks & 255) == 0 {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+            }
+            let a_idx = a_cref as usize;
+            if self.clauses[a_idx].deleted {
+                continue;
+            }
+            let a_cid = self.lrat.as_ref().unwrap().clause_ids[a_idx];
+            if a_cid == 0 {
+                continue;
+            }
+            let a_start = self.clauses[a_idx].start as usize;
+            let a_len = self.clauses[a_idx].len as usize;
+            a_lits.clear();
+            let mut a_valid = true;
+            for idx in a_start..(a_start + a_len) {
+                let l = self.lit_pool[idx];
+                if self.lit_val(l) != 0 {
+                    a_valid = false;
+                    break;
+                }
+                a_lits.push(l);
+            }
+            if !a_valid {
+                continue;
+            }
+            let a_sig = sigs[a_idx];
+
+            // 2a. Forward subsumption using least-frequent literal of A.
+            let min_lit = *a_lits
+                .iter()
+                .min_by_key(|&&l| occ[l.0 as usize].len())
+                .unwrap();
+            let cand_list_len = occ[min_lit.0 as usize].len().min(64);
+            for k in 0..cand_list_len {
+                let b_cref = occ[min_lit.0 as usize][k];
+                if b_cref == a_cref {
+                    continue;
+                }
+                let b_idx = b_cref as usize;
+                if self.clauses[b_idx].deleted || (self.clauses[b_idx].len as usize) < a_len {
+                    continue;
+                }
+                if (a_sig & !sigs[b_idx]) != 0 {
+                    continue;
+                }
+                checks += 1;
+                let b_start = self.clauses[b_idx].start as usize;
+                let b_end = b_start + self.clauses[b_idx].len as usize;
+                let b_slice = &self.lit_pool[b_start..b_end];
+                if a_lits.iter().all(|l| b_slice.contains(l)) {
+                    if !self.clauses[b_idx].learned && self.clauses[a_idx].learned {
+                        self.clauses[a_idx].learned = false;
+                        self.num_learnts_active = self.num_learnts_active.saturating_sub(1);
+                    }
+                    self.delete_clause_lrat(b_cref, &mut del_batch);
+                }
+            }
+
+            // 2b. Self-subsuming resolution (`A = {p} ∪ R`, `B = {!p} ∪ R ∪ S` -> `B' = R ∪ S`).
+            if a_len <= 4 {
+                for pi in 0..a_lits.len() {
+                    let p = a_lits[pi];
+                    let neg_p = p.neg();
+                    let neg_list_len = occ[neg_p.0 as usize].len().min(64);
+                    let mut r_sig = 0u64;
+                    for (qi, &q) in a_lits.iter().enumerate() {
+                        if qi != pi {
+                            r_sig |= 1u64 << (q.var() & 63);
+                        }
+                    }
+                    for k in 0..neg_list_len {
+                        let b_cref = occ[neg_p.0 as usize][k];
+                        let b_idx = b_cref as usize;
+                        if b_cref == a_cref
+                            || self.clauses[b_idx].deleted
+                            || (self.clauses[b_idx].len as usize) < a_len
+                        {
+                            continue;
+                        }
+                        if (r_sig & !sigs[b_idx]) != 0 {
+                            continue;
+                        }
+                        let b_cid = self.lrat.as_ref().unwrap().clause_ids[b_idx];
+                        if b_cid == 0 {
+                            continue;
+                        }
+                        checks += 1;
+                        let b_start = self.clauses[b_idx].start as usize;
+                        let b_end = b_start + self.clauses[b_idx].len as usize;
+                        let b_slice = &self.lit_pool[b_start..b_end];
+                        let mut matches = true;
+                        for (qi, &q) in a_lits.iter().enumerate() {
+                            if qi != pi && !b_slice.contains(&q) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if !matches {
+                            continue;
+                        }
+                        let b_learned = self.clauses[b_idx].learned;
+                        let b_lbd = self.clauses[b_idx].lbd;
+                        new_b_lits.clear();
+                        hints.clear();
+                        let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+                        let mut sat_l0 = false;
+                        for idx in b_start..b_end {
+                            let bl = self.lit_pool[idx];
+                            if bl == neg_p {
+                                continue;
+                            }
+                            let lv = self.lit_val(bl);
+                            if lv == 1 {
+                                sat_l0 = true;
+                                break;
+                            }
+                            if lv == -1 {
+                                let v = bl.var();
+                                let lrat = self.lrat.as_mut().unwrap();
+                                if lrat.l0_seen[v] != stamp {
+                                    lrat.l0_seen[v] = stamp;
+                                    hints.push(lrat.unit_id[v]);
+                                }
+                            } else {
+                                new_b_lits.push(bl);
+                            }
+                        }
+                        if sat_l0 {
+                            self.delete_clause_lrat(b_cref, &mut del_batch);
+                            continue;
+                        }
+                        let mut a_still_ok = true;
+                        for &al in &a_lits {
+                            let lv = self.lit_val(al);
+                            if lv == 1 {
+                                a_still_ok = false;
+                                break;
+                            }
+                            if lv == -1 {
+                                let v = al.var();
+                                let lrat = self.lrat.as_mut().unwrap();
+                                if lrat.l0_seen[v] != stamp {
+                                    lrat.l0_seen[v] = stamp;
+                                    hints.push(lrat.unit_id[v]);
+                                }
+                            }
+                        }
+                        if !a_still_ok {
+                            break;
+                        }
+                        hints.push(a_cid);
+                        hints.push(b_cid);
+                        let add_res =
+                            self.lrat_add_derived(&new_b_lits, &hints, b_learned, b_lbd);
+                        self.delete_clause_lrat(b_cref, &mut del_batch);
+                        match add_res {
+                            Err(()) => return false,
+                            Ok(Some(new_cref)) => {
+                                let nsig = Self::clause_sig(&new_b_lits);
+                                if sigs.len() <= new_cref as usize {
+                                    sigs.resize(new_cref as usize + 1, 0);
+                                }
+                                sigs[new_cref as usize] = nsig;
+                                for &nl in &new_b_lits {
+                                    occ[nl.0 as usize].push(new_cref);
+                                }
+                            }
+                            Ok(None) => {}
+                        }
+                        if del_batch.len() >= 64 {
+                            self.lrat_flush_deletes(&mut del_batch);
+                        }
+                    }
+                    if self.clauses[a_idx].deleted {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.lrat_flush_deletes(&mut del_batch);
+        self.scrub_deleted_watches();
+        true
+    }
+
+    /// Level-0 pure-RUP certified Equivalent Literal Substitution (ELS) via Tarjan SCC on
+    /// active binary clauses (`a -> b` iff `[!a, b]`).
+    ///
+    /// For every non-trivial SCC `{l_0, l_1, ...}`, picks canonical representative `rep` (preferring
+    /// protected primary input variables), derives direct binary equivalences `[!l, rep]` / `[l, !rep]`
+    /// along the SCC paths using pure RUP hints (`+0` new checker rules), substitutes `l -> rep`
+    /// in every active clause with 2-hint pure RUP `[cid(C), cid(bin)]`, saves the equivalence on
+    /// `bve_stack` for exact SAT model reconstruction, and eliminates `l.var()`!
+    /// Returns `false` if a contradictory SCC (`v` and `!v` equivalent) proves level-0 UNSAT.
+    pub fn els_lrat(
+        &mut self,
+        protected_vars: &[bool],
+        deadline: Option<std::time::Instant>,
+    ) -> (bool, usize) {
+        debug_assert!(self.lrat.is_some());
+        self.cancel_until(0);
+        if !self.ok {
+            return (false, 0);
+        }
+        if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+            return (true, 0);
+        }
+        self.lrat_materialize_all_l0_units();
+        if self.bve_eliminated.len() < self.num_vars {
+            self.bve_eliminated.resize(self.num_vars, false);
+        }
+
+        let num_lits = self.num_vars * 2;
+        // Build directed binary implication graph: `[a, b]` => `!a -> b` and `!b -> a`,
+        // storing `(target_lit, clause_id)`.
+        let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); num_lits];
+        let mut has_any_bin = false;
+        for (cref, cl) in self.clauses.iter().enumerate() {
+            if cl.deleted || cl.len != 2 {
+                continue;
+            }
+            let cid = self.lrat.as_ref().unwrap().clause_ids[cref];
+            if cid == 0 {
+                continue;
+            }
+            let s = cl.start as usize;
+            let a = self.lit_pool[s];
+            let b = self.lit_pool[s + 1];
+            if self.lit_val(a) != 0 || self.lit_val(b) != 0 {
+                continue;
+            }
+            if self.bve_eliminated[a.var()] || self.bve_eliminated[b.var()] {
+                continue;
+            }
+            adj[a.neg().0 as usize].push((b.0, cid));
+            adj[b.neg().0 as usize].push((a.0, cid));
+            has_any_bin = true;
+        }
+        if !has_any_bin {
+            return (true, 0);
+        }
+
+        // Iterative Tarjan SCC over `0..num_lits`.
+        let mut index = vec![u32::MAX; num_lits];
+        let mut lowlink = vec![0u32; num_lits];
+        let mut on_stack = vec![false; num_lits];
+        let mut tarjan_stack: Vec<u32> = Vec::with_capacity(256);
+        let mut dfs_stack: Vec<(u32, usize)> = Vec::with_capacity(256);
+        let mut scc_id = vec![u32::MAX; num_lits];
+        let mut sccs: Vec<Vec<u32>> = Vec::new();
+        let mut next_idx: u32 = 0;
+
+        for start in 0..num_lits {
+            if adj[start].is_empty() || index[start] != u32::MAX {
+                continue;
+            }
+            index[start] = next_idx;
+            lowlink[start] = next_idx;
+            next_idx += 1;
+            tarjan_stack.push(start as u32);
+            on_stack[start] = true;
+            dfs_stack.push((start as u32, 0));
+
+            while let Some((u, ei)) = dfs_stack.last_mut() {
+                let uu = *u as usize;
+                if *ei < adj[uu].len() {
+                    let v = adj[uu][*ei].0 as usize;
+                    *ei += 1;
+                    if index[v] == u32::MAX {
+                        index[v] = next_idx;
+                        lowlink[v] = next_idx;
+                        next_idx += 1;
+                        tarjan_stack.push(v as u32);
+                        on_stack[v] = true;
+                        dfs_stack.push((v as u32, 0));
+                    } else if on_stack[v] {
+                        if index[v] < lowlink[uu] {
+                            lowlink[uu] = index[v];
+                        }
+                    }
+                } else {
+                    let finished = uu;
+                    dfs_stack.pop();
+                    if let Some(&(parent, _)) = dfs_stack.last() {
+                        let pu = parent as usize;
+                        if lowlink[finished] < lowlink[pu] {
+                            lowlink[pu] = lowlink[finished];
+                        }
+                    }
+                    if lowlink[finished] == index[finished] {
+                        let cid = sccs.len() as u32;
+                        let mut comp = Vec::new();
+                        loop {
+                            let w = tarjan_stack.pop().unwrap() as usize;
+                            on_stack[w] = false;
+                            scc_id[w] = cid;
+                            comp.push(w as u32);
+                            if w == finished {
+                                break;
+                            }
+                        }
+                        sccs.push(comp);
+                    }
+                }
+            }
+        }
+
+        // Helper: BFS shortest path `src -> dst` in `adj`, returning sequence of binary clause IDs.
+        let find_path_cids = |src: u32, dst: u32| -> Option<Vec<u64>> {
+            if src == dst {
+                return Some(Vec::new());
+            }
+            let mut prev: std::collections::HashMap<u32, (u32, u64)> =
+                std::collections::HashMap::new();
+            let mut q = std::collections::VecDeque::new();
+            prev.insert(src, (u32::MAX, 0));
+            q.push_back(src);
+            while let Some(u) = q.pop_front() {
+                for &(v, cid) in &adj[u as usize] {
+                    if !prev.contains_key(&v) {
+                        prev.insert(v, (u, cid));
+                        if v == dst {
+                            let mut cids = Vec::new();
+                            let mut cur = dst;
+                            while cur != src {
+                                let (p, pcid) = prev[&cur];
+                                cids.push(pcid);
+                                cur = p;
+                            }
+                            cids.reverse();
+                            return Some(cids);
+                        }
+                        q.push_back(v);
+                    }
+                }
+            }
+            None
+        };
+
+        // Map each replaced literal `old_lit` -> `(rep_lit, cid_old_implies_rep, cid_rep_implies_old)`.
+        // Here `cid_old_implies_rep` is `[!old_lit, rep_lit]`, `cid_rep_implies_old` is `[!rep_lit, old_lit]`.
+        let mut subst_map: Vec<(Lit, u64, u64)> = vec![(Lit(u32::MAX), 0, 0); self.num_vars];
+        let mut to_elim: Vec<(usize, Lit, u64, u64)> = Vec::new();
+        let mut handled_var = vec![false; self.num_vars];
+
+        for comp in &sccs {
+            if comp.len() < 2 {
+                continue;
+            }
+            // Check for contradictory SCC (`v` and `!v` in same SCC -> level-0 UNSAT!).
+            for &l_raw in comp {
+                let l = Lit(l_raw);
+                let nl = l.neg();
+                if scc_id[nl.0 as usize] == scc_id[l_raw as usize] {
+                    // Derive unit `!l` from `l -> !l`, then `l` from `!l -> l`, then empty clause!
+                    if let (Some(p1), Some(p2)) =
+                        (find_path_cids(l.0, nl.0), find_path_cids(nl.0, l.0))
+                    {
+                        let u1 = self.lrat.as_mut().unwrap().log_add(&[nl], &p1);
+                        let u2 = self.lrat.as_mut().unwrap().log_add(&[l], &p2);
+                        self.lrat.as_mut().unwrap().log_add(&[], &[u1, u2]);
+                        self.ok = false;
+                        return (false, 0);
+                    }
+                }
+            }
+
+            // Pick canonical representative: prefer protected variable, then smallest var index.
+            let rep_raw = *comp
+                .iter()
+                .min_by_key(|&&lr| {
+                    let v = Lit(lr).var();
+                    let is_prot = protected_vars.get(v).copied().unwrap_or(false);
+                    (!is_prot, v)
+                })
+                .unwrap();
+            let rep = Lit(rep_raw);
+
+            for &l_raw in comp {
+                if l_raw == rep_raw {
+                    continue;
+                }
+                let l = Lit(l_raw);
+                let v = l.var();
+                if v == rep.var() || handled_var[v] {
+                    continue;
+                }
+                if protected_vars.get(v).copied().unwrap_or(false) {
+                    continue;
+                }
+                handled_var[v] = true;
+
+                // Ensure direct binary clauses `[!l, rep]` (`l -> rep`) and `[!rep, l]` (`rep -> l`).
+                let Some(path_fwd) = find_path_cids(l.0, rep.0) else {
+                    continue;
+                };
+                let Some(path_bwd) = find_path_cids(rep.0, l.0) else {
+                    continue;
+                };
+                let cid_fwd = if path_fwd.len() == 1 {
+                    path_fwd[0]
+                } else {
+                    self.lrat
+                        .as_mut()
+                        .unwrap()
+                        .log_add(&[l.neg(), rep], &path_fwd)
+                };
+                let cid_bwd = if path_bwd.len() == 1 {
+                    path_bwd[0]
+                } else {
+                    self.lrat
+                        .as_mut()
+                        .unwrap()
+                        .log_add(&[rep.neg(), l], &path_bwd)
+                };
+                // Normalize polarity so `subst_map[v]` always stores replacement for POSITIVE `Lit::pos(v)`.
+                let (pos_rep, cid_pos_to_rep, cid_rep_to_pos) = if !l.is_neg() {
+                    (rep, cid_fwd, cid_bwd)
+                } else {
+                    (rep.neg(), cid_bwd, cid_fwd)
+                };
+                subst_map[v] = (pos_rep, cid_pos_to_rep, cid_rep_to_pos);
+                to_elim.push((v, pos_rep, cid_pos_to_rep, cid_rep_to_pos));
+            }
+        }
+
+        if to_elim.is_empty() {
+            return (true, 0);
+        }
+
+        // Substitute every replaced literal across all active clauses!
+        // IMPORTANT: Keep `del_batch` buffered until AFTER the loop finishes so every
+        // `cid_pos_to_rep` / `cid_rep_to_pos` stays live in the LRAT database for all clauses!
+        let mut del_batch: Vec<u64> = Vec::with_capacity(256);
+        let mut new_lits: Vec<Lit> = Vec::with_capacity(16);
+        let mut l0_part: Vec<u64> = Vec::with_capacity(8);
+        let mut bin_part: Vec<u64> = Vec::with_capacity(8);
+        let mut hints: Vec<u64> = Vec::with_capacity(16);
+        let orig_clause_count = self.clauses.len();
+        let mut completed_all = true;
+
+        for cref in 0..orig_clause_count {
+            if (cref & 255) == 0 {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                    completed_all = false;
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        completed_all = false;
+                        break;
+                    }
+                }
+            }
+            if self.clauses[cref].deleted {
+                continue;
+            }
+            let old_cid = self.lrat.as_ref().unwrap().clause_ids[cref];
+            if old_cid == 0 {
+                continue;
+            }
+            let start = self.clauses[cref].start as usize;
+            let end = start + self.clauses[cref].len as usize;
+
+            let mut touches = false;
+            for idx in start..end {
+                let v = self.lit_pool[idx].var();
+                if subst_map[v].0.0 != u32::MAX {
+                    touches = true;
+                    break;
+                }
+            }
+            if !touches {
+                continue;
+            }
+
+            let learned = self.clauses[cref].learned;
+            let lbd = self.clauses[cref].lbd;
+            new_lits.clear();
+            l0_part.clear();
+            bin_part.clear();
+            hints.clear();
+            let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+            let mut taut_or_sat = false;
+
+            for idx in start..end {
+                let lit = self.lit_pool[idx];
+                let v = lit.var();
+                let mapped = if subst_map[v].0.0 != u32::MAX {
+                    let (pos_rep, cid_pos_to_rep, cid_rep_to_pos) = subst_map[v];
+                    if !lit.is_neg() {
+                        bin_part.push(cid_pos_to_rep);
+                        pos_rep
+                    } else {
+                        bin_part.push(cid_rep_to_pos);
+                        pos_rep.neg()
+                    }
+                } else {
+                    lit
+                };
+                match self.lit_val(mapped) {
+                    1 => {
+                        taut_or_sat = true;
+                        break;
+                    }
+                    -1 => {
+                        let mv = mapped.var();
+                        let lrat = self.lrat.as_mut().unwrap();
+                        if lrat.l0_seen[mv] != stamp {
+                            lrat.l0_seen[mv] = stamp;
+                            l0_part.push(lrat.unit_id[mv]);
+                        }
+                    }
+                    _ => {
+                        if new_lits.contains(&mapped.neg()) {
+                            taut_or_sat = true;
+                            break;
+                        }
+                        if !new_lits.contains(&mapped) {
+                            new_lits.push(mapped);
+                        }
+                    }
+                }
+            }
+
+            if taut_or_sat {
+                self.delete_clause_lrat(cref as u32, &mut del_batch);
+                continue;
+            }
+            hints.extend_from_slice(&l0_part);
+            hints.extend_from_slice(&bin_part);
+            hints.push(old_cid);
+
+            let add_res = self.lrat_add_derived(&new_lits, &hints, learned, lbd);
+            self.delete_clause_lrat(cref as u32, &mut del_batch);
+            if add_res.is_err() {
+                return (false, 0);
+            }
+        }
+
+        let mut count = 0usize;
+        if completed_all {
+            for (v, pos_rep, _cid_fwd, _cid_bwd) in to_elim {
+                if self.assigns[v] == 0 {
+                    let pv = Lit::pos(v);
+                    self.bve_stack
+                        .push((v, vec![vec![pv.neg(), pos_rep], vec![pv, pos_rep.neg()]]));
+                    self.bve_eliminated[v] = true;
+                    count += 1;
+                }
+            }
+        }
+
+        self.lrat_flush_deletes(&mut del_batch);
+        self.scrub_deleted_watches();
+        (true, count)
+    }
+
+    /// Level-0 pure-RUP certified Bounded Variable Elimination (BVE).
+    ///
+    /// Eliminates low-occurrence non-protected variables via pure resolution (each resolvent is
+    /// logged with 2-hint pure RUP `[l0_hints..., cid_pos, cid_neg]`, zero RAT rules!) and
+    /// deletes eliminated clauses via standard LRAT `d` steps. Preserves exact SAT models via
+    /// `self.bve_stack`. Returns `false` if UNSAT is proved at level 0.
+    pub fn bve_lrat(
+        &mut self,
+        protected_vars: &[bool],
+        max_elims: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        debug_assert!(self.lrat.is_some());
+        self.cancel_until(0);
+        if !self.ok {
+            return false;
+        }
+        if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+            return true;
+        }
+        self.lrat_materialize_all_l0_units();
+        if self.bve_eliminated.len() < self.num_vars {
+            self.bve_eliminated.resize(self.num_vars, false);
+        }
+
+        let mut occ: Vec<Vec<u32>> = vec![Vec::new(); self.num_vars * 2];
+        for (cref, cl) in self.clauses.iter().enumerate() {
+            if cl.deleted {
+                continue;
+            }
+            let start = cl.start as usize;
+            let end = start + cl.len as usize;
+            for idx in start..end {
+                occ[self.lit_pool[idx].0 as usize].push(cref as u32);
+            }
+        }
+
+        let mut order: Vec<usize> = (0..self.num_vars)
+            .filter(|&v| {
+                !protected_vars.get(v).copied().unwrap_or(false)
+                    && self.assigns[v] == 0
+                    && !self.bve_eliminated[v]
+            })
+            .collect();
+        order.sort_unstable_by_key(|&v| {
+            let p = occ[Lit::pos(v).0 as usize].len();
+            let n = occ[Lit::neg_var(v).0 as usize].len();
+            p.saturating_mul(n).saturating_add(p + n)
+        });
+
+        let mut del_batch: Vec<u64> = Vec::with_capacity(64);
+        let mut pos_irred: Vec<u32> = Vec::with_capacity(8);
+        let mut neg_irred: Vec<u32> = Vec::with_capacity(8);
+        let mut all_mentioning: Vec<u32> = Vec::with_capacity(16);
+        let mut resolvents: Vec<(Vec<Lit>, u64, u64)> = Vec::with_capacity(16);
+        let mut res_buf: Vec<Lit> = Vec::with_capacity(16);
+        let mut hints: Vec<u64> = Vec::with_capacity(16);
+        let mut elims = 0usize;
+
+        for (step_i, &v) in order.iter().enumerate() {
+            if elims >= max_elims {
+                break;
+            }
+            if (step_i & 127) == 0 {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+            }
+            if self.assigns[v] != 0 || self.bve_eliminated[v] {
+                continue;
+            }
+
+            let plit = Lit::pos(v);
+            let nlit = Lit::neg_var(v);
+            pos_irred.clear();
+            neg_irred.clear();
+            all_mentioning.clear();
+
+            for &c in &occ[plit.0 as usize] {
+                let cl = &self.clauses[c as usize];
+                if cl.deleted {
+                    continue;
+                }
+                all_mentioning.push(c);
+                if !cl.learned {
+                    pos_irred.push(c);
+                }
+            }
+            for &c in &occ[nlit.0 as usize] {
+                let cl = &self.clauses[c as usize];
+                if cl.deleted {
+                    continue;
+                }
+                all_mentioning.push(c);
+                if !cl.learned {
+                    neg_irred.push(c);
+                }
+            }
+
+            let np = pos_irred.len();
+            let nn = neg_irred.len();
+
+            if np == 0 || nn == 0 {
+                if !all_mentioning.is_empty() {
+                    let mut saved = Vec::with_capacity(np + nn);
+                    for &c in pos_irred.iter().chain(neg_irred.iter()) {
+                        let cl = &self.clauses[c as usize];
+                        let s = cl.start as usize;
+                        saved.push(self.lit_pool[s..(s + cl.len as usize)].to_vec());
+                    }
+                    if !saved.is_empty() {
+                        self.bve_stack.push((v, saved));
+                    }
+                    for &c in &all_mentioning {
+                        self.delete_clause_lrat(c, &mut del_batch);
+                    }
+                }
+                self.bve_eliminated[v] = true;
+                elims += 1;
+                if del_batch.len() >= 64 {
+                    self.lrat_flush_deletes(&mut del_batch);
+                }
+                continue;
+            }
+
+            if np > 8 || nn > 8 {
+                continue;
+            }
+
+            resolvents.clear();
+            let max_allowed = np + nn;
+            let mut abort = false;
+
+            'outer: for &pc in &pos_irred {
+                let p_cid = self.lrat.as_ref().unwrap().clause_ids[pc as usize];
+                if p_cid == 0 {
+                    abort = true;
+                    break;
+                }
+                let ps = self.clauses[pc as usize].start as usize;
+                let pe = ps + self.clauses[pc as usize].len as usize;
+                for &nc in &neg_irred {
+                    let n_cid = self.lrat.as_ref().unwrap().clause_ids[nc as usize];
+                    if n_cid == 0 {
+                        abort = true;
+                        break 'outer;
+                    }
+                    let ns = self.clauses[nc as usize].start as usize;
+                    let ne = ns + self.clauses[nc as usize].len as usize;
+
+                    res_buf.clear();
+                    let mut taut = false;
+                    for idx in ps..pe {
+                        let l = self.lit_pool[idx];
+                        if l == plit {
+                            continue;
+                        }
+                        let lv = self.lit_val(l);
+                        if lv == 1 {
+                            taut = true;
+                            break;
+                        }
+                        if lv == 0 {
+                            res_buf.push(l);
+                        }
+                    }
+                    if taut {
+                        continue;
+                    }
+                    for idx in ns..ne {
+                        let l = self.lit_pool[idx];
+                        if l == nlit {
+                            continue;
+                        }
+                        let lv = self.lit_val(l);
+                        if lv == 1 {
+                            taut = true;
+                            break;
+                        }
+                        if lv == 0 {
+                            if res_buf.contains(&l.neg()) {
+                                taut = true;
+                                break;
+                            }
+                            if !res_buf.contains(&l) {
+                                res_buf.push(l);
+                            }
+                        }
+                    }
+                    if taut {
+                        continue;
+                    }
+                    if res_buf.len() > 10 {
+                        abort = true;
+                        break 'outer;
+                    }
+                    resolvents.push((res_buf.clone(), p_cid, n_cid));
+                    if resolvents.len() > max_allowed {
+                        abort = true;
+                        break 'outer;
+                    }
+                }
+            }
+
+            if abort {
+                continue;
+            }
+
+            let mut saved = Vec::with_capacity(np + nn);
+            for &c in pos_irred.iter().chain(neg_irred.iter()) {
+                let cl = &self.clauses[c as usize];
+                let s = cl.start as usize;
+                saved.push(self.lit_pool[s..(s + cl.len as usize)].to_vec());
+            }
+            self.bve_stack.push((v, saved));
+
+            for ri in 0..resolvents.len() {
+                let (ref rlits, p_cid, n_cid) = resolvents[ri];
+                res_buf.clear();
+                hints.clear();
+                let mut sat_l0 = false;
+                let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+
+                for &pc in pos_irred.iter().chain(neg_irred.iter()) {
+                    let cid_c = self.lrat.as_ref().unwrap().clause_ids[pc as usize];
+                    if cid_c != p_cid && cid_c != n_cid {
+                        continue;
+                    }
+                    let cs = self.clauses[pc as usize].start as usize;
+                    let ce = cs + self.clauses[pc as usize].len as usize;
+                    for idx in cs..ce {
+                        let l = self.lit_pool[idx];
+                        if l.var() != v && self.lit_val(l) == -1 {
+                            let lv = l.var();
+                            let lrat = self.lrat.as_mut().unwrap();
+                            if lrat.l0_seen[lv] != stamp {
+                                lrat.l0_seen[lv] = stamp;
+                                hints.push(lrat.unit_id[lv]);
+                            }
+                        }
+                    }
+                }
+                for &l in rlits {
+                    match self.lit_val(l) {
+                        1 => {
+                            sat_l0 = true;
+                            break;
+                        }
+                        -1 => {
+                            let lv = l.var();
+                            let lrat = self.lrat.as_mut().unwrap();
+                            if lrat.l0_seen[lv] != stamp {
+                                lrat.l0_seen[lv] = stamp;
+                                hints.push(lrat.unit_id[lv]);
+                            }
+                        }
+                        _ => res_buf.push(l),
+                    }
+                }
+                if sat_l0 {
+                    continue;
+                }
+                hints.push(p_cid);
+                hints.push(n_cid);
+                match self.lrat_add_derived(&res_buf, &hints, false, 0) {
+                    Err(()) => return false,
+                    Ok(Some(new_cref)) => {
+                        for &nl in &res_buf {
+                            occ[nl.0 as usize].push(new_cref);
+                        }
+                    }
+                    Ok(None) => {
+                        if self.assigns[v] != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if self.assigns[v] == 0 {
+                for &c in &all_mentioning {
+                    self.delete_clause_lrat(c, &mut del_batch);
+                }
+                self.bve_eliminated[v] = true;
+                elims += 1;
+                if del_batch.len() >= 64 {
+                    self.lrat_flush_deletes(&mut del_batch);
+                }
+            }
+        }
+
+        self.lrat_flush_deletes(&mut del_batch);
+        self.scrub_deleted_watches();
+        true
+    }
+
+    fn lrat_vivify_analyze(
+        &mut self,
+        start_cref: u32,
+        exclude_var: Option<usize>,
+        extra_l0_vars: &[usize],
+        out_decisions: &mut Vec<Lit>,
+        out_hints: &mut Vec<u64>,
+    ) {
+        let stamp = self.next_seen_stamp();
+        self.analyze_stack.clear();
+        out_decisions.clear();
+        out_hints.clear();
+        self.lrat.as_mut().unwrap().res_vars.clear();
+
+        if let Some(ev) = exclude_var {
+            self.seen[ev] = stamp;
+        }
+
+        let s_start = self.clauses[start_cref as usize].start as usize;
+        let s_end = s_start + self.clauses[start_cref as usize].len as usize;
+        let mut l0_vars_local: Vec<usize> = extra_l0_vars.to_vec();
+
+        for idx in s_start..s_end {
+            let q = self.lit_pool[idx];
+            let qv = q.var();
+            if self.seen[qv] == stamp {
+                continue;
+            }
+            if self.level[qv] == 0 {
+                l0_vars_local.push(qv);
+            } else {
+                self.seen[qv] = stamp;
+                if self.reason[qv] == REASON_DECISION {
+                    let dec_lit = self.trail[self.lrat.as_ref().unwrap().trail_pos[qv] as usize];
+                    out_decisions.push(dec_lit);
+                } else {
+                    self.analyze_stack.push(qv);
+                    self.lrat.as_mut().unwrap().res_vars.push(qv);
+                }
+            }
+        }
+
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
+            let rs = self.clauses[r as usize].start as usize;
+            let re = rs + self.clauses[r as usize].len as usize;
+            for idx in rs..re {
+                let qv = self.lit_pool[idx].var();
+                if self.seen[qv] == stamp {
+                    continue;
+                }
+                if self.level[qv] == 0 {
+                    l0_vars_local.push(qv);
+                } else {
+                    self.seen[qv] = stamp;
+                    if self.reason[qv] == REASON_DECISION {
+                        let dec_lit = self.trail[self.lrat.as_ref().unwrap().trail_pos[qv] as usize];
+                        out_decisions.push(dec_lit);
+                    } else {
+                        self.analyze_stack.push(qv);
+                        self.lrat.as_mut().unwrap().res_vars.push(qv);
+                    }
+                }
+            }
+        }
+
+        let lrat = self.lrat.as_mut().unwrap();
+        let trail_pos = &lrat.trail_pos;
+        lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
+        let l0_stamp = lrat.next_l0_stamp();
+        for &lv in &l0_vars_local {
+            if lrat.l0_seen[lv] != l0_stamp {
+                lrat.l0_seen[lv] = l0_stamp;
+                let uid = lrat.unit_id[lv];
+                debug_assert!(uid != 0, "vivify level-0 var {lv} missing unit_id");
+                out_hints.push(uid);
+            }
+        }
+        for &rv in &lrat.res_vars {
+            let r = self.reason[rv];
+            out_hints.push(lrat.clause_ids[r as usize]);
+        }
+        out_hints.push(lrat.clause_ids[start_cref as usize]);
+    }
+
+    /// Pure-RUP certified clause vivification (preprocessing & periodic inprocessing).
+    /// Strengthens clauses via temporary decision-chain BCP (`propagate_ignoring`), emitting
+    /// exact pure-RUP LRAT steps (`+0` new checker rules). Returns `false` on level-0 UNSAT.
+    pub fn vivify_lrat(
+        &mut self,
+        max_clauses: usize,
+        include_irred: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        debug_assert!(self.lrat.is_some());
+        self.cancel_until(0);
+        if !self.ok {
+            return false;
+        }
+        if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+            return true;
+        }
+        self.lrat_materialize_all_l0_units();
+
+        let mut cands: Vec<u32> = Vec::new();
+        for (idx, cl) in self.clauses.iter().enumerate() {
+            if cl.deleted || cl.len < 3 || cl.len > 24 {
+                continue;
+            }
+            if cl.learned {
+                if cl.lbd <= 8 {
+                    cands.push(idx as u32);
+                }
+            } else if include_irred && cl.len >= 3 {
+                cands.push(idx as u32);
+            }
+        }
+        cands.sort_unstable_by(|&a, &b| {
+            let ca = &self.clauses[a as usize];
+            let cb = &self.clauses[b as usize];
+            ca.learned
+                .cmp(&cb.learned)
+                .reverse()
+                .then_with(|| ca.lbd.cmp(&cb.lbd))
+                .then_with(|| ca.len.cmp(&cb.len))
+        });
+        if cands.len() > max_clauses {
+            cands.truncate(max_clauses);
+        }
+
+        let mut del_batch: Vec<u64> = Vec::with_capacity(64);
+        let mut work: Vec<Lit> = Vec::with_capacity(24);
+        let mut l0_dropped: Vec<usize> = Vec::with_capacity(8);
+        let mut used_decs: Vec<Lit> = Vec::with_capacity(24);
+        let mut hints: Vec<u64> = Vec::with_capacity(64);
+        let mut new_clause: Vec<Lit> = Vec::with_capacity(24);
+
+        for (ci, &cref) in cands.iter().enumerate() {
+            if (ci & 31) == 0 {
+                if self.lrat.as_ref().is_some_and(|l| l.budget_exceeded) {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+            }
+            let cidx = cref as usize;
+            if self.clauses[cidx].deleted {
+                continue;
+            }
+            let old_cid = self.lrat.as_ref().unwrap().clause_ids[cidx];
+            if old_cid == 0 {
+                continue;
+            }
+            let learned = self.clauses[cidx].learned;
+            let lbd = self.clauses[cidx].lbd;
+            let start = self.clauses[cidx].start as usize;
+            let end = start + self.clauses[cidx].len as usize;
+
+            work.clear();
+            l0_dropped.clear();
+            let mut sat_l0 = false;
+            for idx in start..end {
+                let l = self.lit_pool[idx];
+                match self.lit_val(l) {
+                    1 => {
+                        sat_l0 = true;
+                        break;
+                    }
+                    -1 => l0_dropped.push(l.var()),
+                    _ => work.push(l),
+                }
+            }
+            if sat_l0 {
+                self.delete_clause_lrat(cref, &mut del_batch);
+                continue;
+            }
+            if work.len() < 2 {
+                hints.clear();
+                let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+                for &lv in &l0_dropped {
+                    let lrat = self.lrat.as_mut().unwrap();
+                    if lrat.l0_seen[lv] != stamp {
+                        lrat.l0_seen[lv] = stamp;
+                        hints.push(lrat.unit_id[lv]);
+                    }
+                }
+                hints.push(old_cid);
+                let add_res = self.lrat_add_derived(&work, &hints, learned, lbd);
+                self.delete_clause_lrat(cref, &mut del_batch);
+                if add_res.is_err() {
+                    return false;
+                }
+                continue;
+            }
+
+            let act = &self.activity;
+            work.sort_unstable_by(|a, b| act[b.var()].total_cmp(&act[a.var()]));
+
+            let mut modified = false;
+            for i in 0..work.len() {
+                let lit = work[i];
+                let lv = self.lit_val(lit);
+                if lv == 1 {
+                    if i + 1 < work.len()
+                        && self.level[lit.var()] >= 1
+                        && self.reason[lit.var()] != REASON_DECISION
+                    {
+                        let r_lit = self.reason[lit.var()];
+                        self.lrat_vivify_analyze(
+                            r_lit,
+                            Some(lit.var()),
+                            &[],
+                            &mut used_decs,
+                            &mut hints,
+                        );
+                        new_clause.clear();
+                        new_clause.push(lit);
+                        for &d in &used_decs {
+                            let nd = d.neg();
+                            if !new_clause.contains(&nd) {
+                                new_clause.push(nd);
+                            }
+                        }
+                        self.cancel_until(0);
+                        let new_lbd = lbd.min(new_clause.len() as u32);
+                        let add_res = self.lrat_add_derived(&new_clause, &hints, learned, new_lbd);
+                        self.delete_clause_lrat(cref, &mut del_batch);
+                        if add_res.is_err() {
+                            return false;
+                        }
+                        modified = true;
+                    }
+                    break;
+                } else if lv == -1 {
+                    if self.level[lit.var()] >= 1 && self.reason[lit.var()] != REASON_DECISION {
+                        let r_lit = self.reason[lit.var()];
+                        self.lrat_vivify_analyze(
+                            r_lit,
+                            Some(lit.var()),
+                            &l0_dropped,
+                            &mut used_decs,
+                            &mut hints,
+                        );
+                        hints.push(old_cid);
+                        new_clause.clear();
+                        for (j, &wl) in work.iter().enumerate() {
+                            if j != i {
+                                new_clause.push(wl);
+                            }
+                        }
+                        self.cancel_until(0);
+                        let new_lbd = lbd.min(new_clause.len() as u32);
+                        let add_res = self.lrat_add_derived(&new_clause, &hints, learned, new_lbd);
+                        self.delete_clause_lrat(cref, &mut del_batch);
+                        if add_res.is_err() {
+                            return false;
+                        }
+                        modified = true;
+                    }
+                    break;
+                } else {
+                    self.new_decision_level();
+                    self.enqueue(lit.neg(), REASON_DECISION);
+                    if let Some(Conflict::Clause(ccref)) = self.propagate_ignoring(cref) {
+                        self.lrat_vivify_analyze(
+                            ccref,
+                            None,
+                            &[],
+                            &mut used_decs,
+                            &mut hints,
+                        );
+                        new_clause.clear();
+                        for &d in &used_decs {
+                            let nd = d.neg();
+                            if !new_clause.contains(&nd) {
+                                new_clause.push(nd);
+                            }
+                        }
+                        self.cancel_until(0);
+                        if new_clause.len() < work.len() || !l0_dropped.is_empty() {
+                            let new_lbd = lbd.min(new_clause.len() as u32);
+                            let add_res =
+                                self.lrat_add_derived(&new_clause, &hints, learned, new_lbd);
+                            self.delete_clause_lrat(cref, &mut del_batch);
+                            if add_res.is_err() {
+                                return false;
+                            }
+                        }
+                        modified = true;
+                        break;
+                    }
+                }
+            }
+            if !modified {
+                self.cancel_until(0);
+                if !l0_dropped.is_empty() {
+                    hints.clear();
+                    let stamp = self.lrat.as_mut().unwrap().next_l0_stamp();
+                    for &lv in &l0_dropped {
+                        let lrat = self.lrat.as_mut().unwrap();
+                        if lrat.l0_seen[lv] != stamp {
+                            lrat.l0_seen[lv] = stamp;
+                            hints.push(lrat.unit_id[lv]);
+                        }
+                    }
+                    hints.push(old_cid);
+                    let new_lbd = lbd.min(work.len() as u32);
+                    let add_res = self.lrat_add_derived(&work, &hints, learned, new_lbd);
+                    self.delete_clause_lrat(cref, &mut del_batch);
+                    if add_res.is_err() {
+                        return false;
+                    }
+                }
+            }
+            if del_batch.len() >= 64 {
+                self.lrat_flush_deletes(&mut del_batch);
+            }
+        }
+
+        self.lrat_flush_deletes(&mut del_batch);
+        true
+    }
+
     fn pick_branch_lit(&mut self) -> Option<Lit> {
         while let Some(v) = self.heap.pop(&self.activity) {
-            if self.assigns[v] == 0 {
+            if self.assigns[v] == 0 && !self.is_eliminated(v) {
                 let lit = if self.saved_phase[v] {
                     Lit::pos(v)
                 } else {
@@ -2023,7 +3627,7 @@ impl SatSolver {
         }
         // Pick up to `max_candidates` highest-activity unassigned variables.
         let mut cands: Vec<usize> = (0..self.num_vars)
-            .filter(|&v| self.assigns[v] == 0)
+            .filter(|&v| self.assigns[v] == 0 && !self.is_eliminated(v))
             .collect();
         if cands.is_empty() {
             return true;
@@ -2111,7 +3715,7 @@ impl SatSolver {
         let n = vars.len();
         let mut need_rescale = false;
         for (i, &v) in vars.iter().enumerate() {
-            if v < self.num_vars && self.assigns[v] == 0 {
+            if v < self.num_vars && self.assigns[v] == 0 && !self.is_eliminated(v) {
                 let boost = (top_act + self.var_inc).max(self.var_inc) + ((n - i) as f64) * step;
                 if self.activity[v] < boost {
                     self.activity[v] = boost;
@@ -2157,6 +3761,8 @@ impl SatSolver {
         let mut next_rephase = start_conflicts + 2_500;
         let mut rephase_span = 2_500u64;
         let mut next_probe = start_conflicts + 4_000;
+        let mut next_vivify = start_conflicts + 1_500;
+        let mut vivify_span = 2_000u64;
         self.best_trail_len = self.trail.len();
 
         loop {
@@ -2277,6 +3883,18 @@ impl SatSolver {
                         next_rephase = self.stats.conflicts + rephase_span;
                     }
 
+                    // Periodic pure-RUP certified vivification inprocessing at level 0!
+                    if self.lrat.is_some()
+                        && assumptions.is_empty()
+                        && self.stats.conflicts >= next_vivify
+                    {
+                        next_vivify = self.stats.conflicts + vivify_span;
+                        vivify_span = (vivify_span.saturating_mul(3) / 2).min(8_000);
+                        if !self.vivify_lrat(200, false, deadline) {
+                            return SolveStatus::Unsat;
+                        }
+                    }
+
                     // Periodic DRAT-sound failed-literal probing at level 0 (only on hard >4k-conflict proofs).
                     if assumptions.is_empty()
                         && self.num_vars >= 128
@@ -2324,6 +3942,7 @@ impl SatSolver {
                         self.enqueue(next, REASON_DECISION);
                     }
                     None => {
+                        self.reconstruct_bve_model();
                         return SolveStatus::Sat;
                     }
                 }
@@ -2335,7 +3954,8 @@ impl SatSolver {
         self.solve_with_assumptions(&[], None)
     }
 
-    /// Independent sanity check: verify every stored non-deleted clause is satisfied by current model.
+    /// Independent sanity check: verify every stored non-deleted clause (and any BVE-eliminated
+    /// irredundant clauses after model reconstruction) is satisfied by current model.
     pub fn verify_model(&self) -> bool {
         for cl in &self.clauses {
             if cl.deleted || cl.learned {
@@ -2348,6 +3968,13 @@ impl SatSolver {
                 .any(|&lit| self.lit_val(lit) == 1)
             {
                 return false;
+            }
+        }
+        for (_, saved_clauses) in &self.bve_stack {
+            for cl in saved_clauses {
+                if !cl.iter().any(|&lit| self.lit_val(lit) == 1) {
+                    return false;
+                }
             }
         }
         // Also check all inline binary clauses via watch lists.

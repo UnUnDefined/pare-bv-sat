@@ -254,6 +254,34 @@ Median server times over five release runs. Z3 4.16.0 and Bitwuzla 0.11.1 indepe
 | Counter with no exit and bad above 42 | failed | 29 | 0.517 |
 | Contradictory initialization | vacuous | 1 | 0.281 |
 
+## Native `EVIS-CERT-v1` LRAT Certification & Binary Framing
+
+All `EVBD` queries (`solve_bindag`, Mode A `B ...`, Mode B `--sock-fd`) and discovery RPCs (`abduce_guard`, `abduce_invariant`, `cegis_synth`) support opt-in **`EVIS-CERT-v1`** binary LRAT proofs (`emit_cert: true`, default `false` with zero overhead when disabled) verified directly by `evis-cert-check` with **`+0` new proof rules**:
+
+- **Pure-RUP Certified Preprocessing & Inprocessing (`lrat_bve_trim_v1`)**:
+  - Bottom-up 256-bit simulation + Pure-RUP Certified FRAIG sweeping (`run_certified_fraig`).
+  - Iterative Tarjan SCC Equivalent Literal Substitution (`els_lrat`), signature-filtered forward subsumption & 2-hint self-subsuming resolution (`subsume_and_strengthen_lrat`), pure-resolution Bounded Variable Elimination (`bve_lrat` with exact SAT model reconstruction), and multi-level clause vivification (`vivify_lrat`, run both at preprocessing and periodically during CDCL).
+- **Backward COI LRAT Trimming & Optimal `d` Synthesis**:
+  - `trim_lrat_stream` walks backward from the first derived empty clause `[]`, drops unreachable derived clauses, densely renumbers surviving IDs (`num_orig + 1 ..= num_orig + K`) for shorter ULEB128 varints, and synthesizes batched post-last-use `d` deletions.
+- **Direct Single-Pass Discovery Certification**:
+  - `cegis_synth` filters bad candidates via `< 50 µs` 256-pattern simulation and certifies the winning universal verification obligation in a single direct pass (`solve_evbd_certified`).
+  - `abduce_invariant` lowers the shared base contract once and clones across all 3 obligations (`init`, `inductive`, `safety`).
+- **Zero-Base64 Binary & Linux `memfd` Cert Framing (`binary_cert_framing_v1`)**:
+  - Pass `"cert_framing": "binary"` on JSON requests in `--serve-bin` (or `REQ_FLAG_BIN_CERT_REPLY = 0x20` on `B`/`M`/Mode B EVBD requests) to receive `R <json_len> <n_blobs> <blob0_len> ...\n<json><blobs>` directly on `stdout` (`-25%` wire size vs. base64 NDJSON, zero base64 encode/decode).
+  - On Linux `--serve-bin --sock-fd <fd>`, pass `"cert_framing": "memfd"` (or `REQ_FLAG_MEMFD_CERT_REPLY = 0x40`) to pack all cert/EVBD blobs into a single `memfd_create` fd sent back over `SCM_RIGHTS` with a 16-byte `ECRT` header.
+  - `PareBvSatClient(..., serve_bin=True)` in `python/pare_bv_sat.py` parses `R ...` binary replies directly into raw `bytes`.
+
+### Certified LRAT Benchmarks (Fat-LTO Release)
+
+| Workload | Baseline (`3c4813f`) | Deep LRAT (Base64) | Deep LRAT (`--serve-bin` binary) | Improvement |
+|---|---:|---:|---:|---:|
+| `magic_div16` (`cegis_synth`, `x / 10`) | 1,248 ms / 4,527 KB (6,036 KB wire) | 731–900 ms / **2,670 KB** | **743.5 ms / 2,671 KB wire** | **1.68× faster, −41% cert, −55.8% wire** |
+| `magic_div16_by3` (`cegis_synth`, `x / 3`) | 1,994 ms / 6,340 KB | **951.6 ms / 3,289 KB** | — | **2.10× faster, −48.1% cert** |
+| `vpshufb_hex` (`cegis_synth`) | — | **11.24 ms / 1.9 KB** (23 steps) | — | Sub-12 ms certified biclique |
+| `abduce_guard_u32` | — | **7.62 ms / 7.7 KB** (311 steps) | — | ~2.6 ms over uncertified |
+| `abduce_invariant_u32` (3 obligations) | — | **9.63 ms / 25.2 KB** (629 steps) | **6 raw blobs (26.0 KB total)** | ~5.4 ms over uncertified |
+| `mul8_distrib` (`a*(b+3) == a*b + 3*a`) | — | **1,094 ms / 4,309 KB** (32,536 steps) | — | Pure propositional LRAT |
+
 ## License
 
 Apache-2.0

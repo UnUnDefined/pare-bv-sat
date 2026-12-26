@@ -615,13 +615,96 @@ pub(crate) fn format_solve_result_json(
     Json::Object(m)
 }
 
-pub(crate) fn format_certified_solve_result_json(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CertFraming {
+    Base64,
+    Binary,
+    Memfd,
+}
+
+pub(crate) struct BinaryBlob {
+    pub role: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) struct FramedReply {
+    pub json: String,
+    pub framing: CertFraming,
+    pub blobs: Vec<BinaryBlob>,
+    pub req_id: Option<u64>,
+}
+
+fn parse_cert_framing(
+    obj: &BTreeMap<String, Json>,
+    allow_binary: bool,
+    allow_memfd: bool,
+) -> Result<CertFraming, String> {
+    let Some(v) = obj.get("cert_framing") else {
+        return Ok(CertFraming::Base64);
+    };
+    match v.as_str()? {
+        "base64" => Ok(CertFraming::Base64),
+        "binary" => {
+            if !allow_binary {
+                return Err("cert_framing='binary' requires --serve-bin".to_string());
+            }
+            Ok(CertFraming::Binary)
+        }
+        "memfd" => {
+            if !allow_memfd {
+                return Err(
+                    "cert_framing='memfd' requires --serve-bin --sock-fd <fd> on Linux".to_string(),
+                );
+            }
+            Ok(CertFraming::Memfd)
+        }
+        other => Err(format!(
+            "invalid cert_framing '{other}' (expected 'base64', 'binary', or 'memfd')"
+        )),
+    }
+}
+
+pub(crate) fn attach_binary_blobs_metadata(
+    m: &mut BTreeMap<String, Json>,
+    framing: CertFraming,
+    blobs: &[BinaryBlob],
+) {
+    if framing == CertFraming::Base64 {
+        return;
+    }
+    let framing_str = match framing {
+        CertFraming::Binary => "binary",
+        CertFraming::Memfd => "memfd",
+        CertFraming::Base64 => unreachable!(),
+    };
+    m.insert("cert_framing".to_string(), Json::Str(framing_str.to_string()));
+    if framing == CertFraming::Memfd {
+        let total_bytes: usize = blobs.iter().map(|b| b.bytes.len()).sum();
+        m.insert("memfd_sent".to_string(), Json::Bool(total_bytes > 0));
+    }
+    let mut off: usize = 0;
+    let mut entries = Vec::with_capacity(blobs.len());
+    for (idx, b) in blobs.iter().enumerate() {
+        let mut bm = BTreeMap::new();
+        bm.insert("role".to_string(), Json::Str(b.role.to_string()));
+        bm.insert("index".to_string(), Json::Int(idx as i128));
+        bm.insert("offset".to_string(), Json::Int(off as i128));
+        bm.insert("bytes".to_string(), Json::Int(b.bytes.len() as i128));
+        off += b.bytes.len();
+        entries.push(Json::Object(bm));
+    }
+    m.insert("binary_blobs".to_string(), Json::Array(entries));
+}
+
+pub(crate) fn format_certified_solve_result_with_blobs(
     res: crate::bv_cert::CertifiedEvbdResult,
     produce_model: bool,
     emit_cuts: bool,
     req_id: Option<u64>,
-) -> Json {
+    framing: CertFraming,
+) -> (Json, Vec<BinaryBlob>) {
     let mut json = format_solve_result_json(res.solve, produce_model, emit_cuts, req_id);
+    let mut blobs = Vec::new();
     if let Json::Object(ref mut m) = json {
         match res.cert {
             crate::bv_cert::CertOutcome::Certified(art) => {
@@ -647,10 +730,19 @@ pub(crate) fn format_certified_solve_result_json(
                     "cert_num_steps".to_string(),
                     Json::Int(art.num_steps as i128),
                 );
-                m.insert(
-                    "cert_b64".to_string(),
-                    Json::Str(crate::bindag::encode_base64(&art.bytes)),
-                );
+                if framing == CertFraming::Base64 {
+                    m.insert(
+                        "cert_b64".to_string(),
+                        Json::Str(crate::bindag::encode_base64(&art.bytes)),
+                    );
+                } else {
+                    let idx = blobs.len();
+                    blobs.push(BinaryBlob {
+                        role: "cert",
+                        bytes: art.bytes,
+                    });
+                    m.insert("cert_blob_index".to_string(), Json::Int(idx as i128));
+                }
             }
             crate::bv_cert::CertOutcome::Unsupported(reason) => {
                 m.insert(
@@ -676,8 +768,9 @@ pub(crate) fn format_certified_solve_result_json(
                 m.insert("cert_status".to_string(), Json::Str("timeout".to_string()));
             }
         }
+        attach_binary_blobs_metadata(m, framing, &blobs);
     }
-    json
+    (json, blobs)
 }
 
 fn parse_emit_cert_opts(obj: &BTreeMap<String, Json>) -> Result<(bool, usize), String> {
@@ -714,9 +807,12 @@ fn remaining_ms_from_start(t_start: std::time::Instant, timeout_ms: u64) -> Opti
     }
 }
 
-fn insert_obligation_cert_fields(
+fn insert_obligation_cert_fields_with_blobs(
     m: &mut BTreeMap<String, Json>,
     ob: crate::smt2_parser::ObligationCert,
+    cert_role: &'static str,
+    evbd_role: &'static str,
+    blobs: Option<&mut Vec<BinaryBlob>>,
 ) {
     match ob.outcome {
         crate::bv_cert::CertOutcome::Certified(art) => {
@@ -743,10 +839,6 @@ fn insert_obligation_cert_fields(
                 Json::Int(art.num_steps as i128),
             );
             m.insert(
-                "cert_b64".to_string(),
-                Json::Str(crate::bindag::encode_base64(&art.bytes)),
-            );
-            m.insert(
                 "obligation_evbd_bytes".to_string(),
                 Json::Int(ob.evbd_slab.len() as i128),
             );
@@ -754,10 +846,32 @@ fn insert_obligation_cert_fields(
                 "obligation_evbd_sha256".to_string(),
                 Json::Str(ob.evbd_sha256_hex),
             );
-            m.insert(
-                "obligation_evbd_b64".to_string(),
-                Json::Str(crate::bindag::encode_base64(&ob.evbd_slab)),
-            );
+            if let Some(blob_vec) = blobs {
+                let cert_idx = blob_vec.len();
+                blob_vec.push(BinaryBlob {
+                    role: cert_role,
+                    bytes: art.bytes,
+                });
+                m.insert("cert_blob_index".to_string(), Json::Int(cert_idx as i128));
+                let evbd_idx = blob_vec.len();
+                blob_vec.push(BinaryBlob {
+                    role: evbd_role,
+                    bytes: ob.evbd_slab,
+                });
+                m.insert(
+                    "obligation_evbd_blob_index".to_string(),
+                    Json::Int(evbd_idx as i128),
+                );
+            } else {
+                m.insert(
+                    "cert_b64".to_string(),
+                    Json::Str(crate::bindag::encode_base64(&art.bytes)),
+                );
+                m.insert(
+                    "obligation_evbd_b64".to_string(),
+                    Json::Str(crate::bindag::encode_base64(&ob.evbd_slab)),
+                );
+            }
         }
         crate::bv_cert::CertOutcome::Unsupported(reason) => {
             m.insert(
@@ -785,29 +899,62 @@ fn insert_obligation_cert_fields(
     }
 }
 
-fn format_obligation_cert_json(ob: crate::smt2_parser::ObligationCert) -> Json {
+fn format_obligation_cert_json_with_blobs(
+    ob: crate::smt2_parser::ObligationCert,
+    cert_role: &'static str,
+    evbd_role: &'static str,
+    blobs: Option<&mut Vec<BinaryBlob>>,
+) -> Json {
     let mut m = BTreeMap::new();
-    insert_obligation_cert_fields(&mut m, ob);
+    insert_obligation_cert_fields_with_blobs(&mut m, ob, cert_role, evbd_role, blobs);
     Json::Object(m)
 }
 
 pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
-    match handle_request_inner(input, bitwuzla) {
-        Ok(val) => val.to_json_string(),
+    handle_request_with_blobs(input, bitwuzla, false, false).json
+}
+
+pub(crate) fn handle_request_with_blobs(
+    input: &str,
+    bitwuzla: Option<&BitwuzlaWorker>,
+    allow_binary: bool,
+    allow_memfd: bool,
+) -> FramedReply {
+    match handle_request_inner(input, bitwuzla, allow_binary, allow_memfd) {
+        Ok((val, framing, blobs, req_id)) => FramedReply {
+            json: val.to_json_string(),
+            framing,
+            blobs,
+            req_id,
+        },
         Err(msg) => {
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(false));
             m.insert("error".to_string(), Json::Str(msg));
-            Json::Object(m).to_json_string()
+            FramedReply {
+                json: Json::Object(m).to_json_string(),
+                framing: CertFraming::Base64,
+                blobs: Vec::new(),
+                req_id: None,
+            }
         }
     }
 }
 
-fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Result<Json, String> {
+fn handle_request_inner(
+    input: &str,
+    bitwuzla: Option<&BitwuzlaWorker>,
+    allow_binary: bool,
+    allow_memfd: bool,
+) -> Result<(Json, CertFraming, Vec<BinaryBlob>, Option<u64>), String> {
     let root = parse_json(input)?;
     let obj = root.as_obj()?;
     let cmd = obj.get("cmd").ok_or("request missing 'cmd'")?.as_str()?;
+    let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
+    let framing = parse_cert_framing(obj, allow_binary, allow_memfd)?;
 
+    let mut blobs: Vec<BinaryBlob> = Vec::new();
+    let json = (|| -> Result<Json, String> {
     match cmd {
         "ping" => {
             let mut m = BTreeMap::new();
@@ -817,6 +964,8 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("cut_plan_hard_cap".to_string(), Json::Bool(true));
             m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("discovery_lrat_cert_v1".to_string(), Json::Bool(true));
+            m.insert("binary_cert_framing_v1".to_string(), Json::Bool(true));
+            m.insert("lrat_bve_trim_v1".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
                 "default_threads".to_string(),
@@ -1234,12 +1383,15 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                     cut_opts,
                     cert_max_bytes,
                 )?;
-                return Ok(format_certified_solve_result_json(
+                let (j, b) = format_certified_solve_result_with_blobs(
                     res,
                     produce_model,
                     emit_cuts,
                     req_id,
-                ));
+                    framing,
+                );
+                blobs = b;
+                return Ok(j);
             }
 
             let res = crate::bindag::solve_evbd_with_options(
@@ -1464,8 +1616,19 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 m.insert("reason".to_string(), Json::Str(reason));
             }
             if emit_cert {
+                let blob_sink = if framing != CertFraming::Base64 {
+                    Some(&mut blobs)
+                } else {
+                    None
+                };
                 if let Some((ob, cert_us)) = cert_opt {
-                    insert_obligation_cert_fields(&mut m, ob);
+                    insert_obligation_cert_fields_with_blobs(
+                        &mut m,
+                        ob,
+                        "cert",
+                        "obligation_evbd",
+                        blob_sink,
+                    );
                     m.insert(
                         "cert_elapsed_ms".to_string(),
                         Json::Float(cert_us as f64 / 1000.0),
@@ -1476,6 +1639,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                         Json::Str("not_applicable".to_string()),
                     );
                 }
+                attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
         }
@@ -1605,13 +1769,35 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                             m.insert("cert_reason".into(), Json::Str(r));
                         }
                     }
+                    let use_blobs = framing != CertFraming::Base64;
                     let mut certs_map = BTreeMap::new();
-                    certs_map.insert("init".into(), format_obligation_cert_json(bundle.init));
+                    certs_map.insert(
+                        "init".into(),
+                        format_obligation_cert_json_with_blobs(
+                            bundle.init,
+                            "init_cert",
+                            "init_evbd",
+                            if use_blobs { Some(&mut blobs) } else { None },
+                        ),
+                    );
                     certs_map.insert(
                         "inductive".into(),
-                        format_obligation_cert_json(bundle.inductive),
+                        format_obligation_cert_json_with_blobs(
+                            bundle.inductive,
+                            "inductive_cert",
+                            "inductive_evbd",
+                            if use_blobs { Some(&mut blobs) } else { None },
+                        ),
                     );
-                    certs_map.insert("safety".into(), format_obligation_cert_json(bundle.safety));
+                    certs_map.insert(
+                        "safety".into(),
+                        format_obligation_cert_json_with_blobs(
+                            bundle.safety,
+                            "safety_cert",
+                            "safety_evbd",
+                            if use_blobs { Some(&mut blobs) } else { None },
+                        ),
+                    );
                     m.insert("certs".into(), Json::Object(certs_map));
                     m.insert(
                         "cert_elapsed_ms".into(),
@@ -1620,6 +1806,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 } else {
                     m.insert("cert_status".into(), Json::Str("not_applicable".into()));
                 }
+                attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
         }
@@ -1753,21 +1940,12 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 timeout_ms,
                 max_threads,
             };
-            let res = crate::smt2_parser::cegis_synth(&req)?;
-            let cert_opt = if emit_cert && res.status == crate::sat::SolveStatus::Sat {
-                let t_cert = std::time::Instant::now();
-                let ob = match remaining_ms_from_start(t_req, timeout_ms) {
-                    Some(rem_ms) => crate::smt2_parser::certify_cegis_synth(
-                        &req,
-                        &res.params,
-                        rem_ms,
-                        max_cert_bytes,
-                    )?,
-                    None => crate::smt2_parser::ObligationCert::timeout(),
-                };
-                Some((ob, t_cert.elapsed().as_micros()))
+            let (res, cert_opt) = if emit_cert {
+                let (r, ob_opt, cert_us) =
+                    crate::smt2_parser::cegis_synth_certified(&req, max_cert_bytes)?;
+                (r, ob_opt.map(|ob| (ob, cert_us)))
             } else {
-                None
+                (crate::smt2_parser::cegis_synth(&req)?, None)
             };
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
@@ -1800,8 +1978,19 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 m.insert("reason".to_string(), Json::Str(reason));
             }
             if emit_cert {
+                let blob_sink = if framing != CertFraming::Base64 {
+                    Some(&mut blobs)
+                } else {
+                    None
+                };
                 if let Some((ob, cert_us)) = cert_opt {
-                    insert_obligation_cert_fields(&mut m, ob);
+                    insert_obligation_cert_fields_with_blobs(
+                        &mut m,
+                        ob,
+                        "cert",
+                        "obligation_evbd",
+                        blob_sink,
+                    );
                     m.insert(
                         "cert_elapsed_ms".to_string(),
                         Json::Float(cert_us as f64 / 1000.0),
@@ -1812,11 +2001,23 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                         Json::Str("not_applicable".to_string()),
                     );
                 }
+                attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
         }
         other => Err(format!("unknown command '{other}'")),
     }
+    })()?;
+
+    let mut json = json;
+    if framing != CertFraming::Base64 {
+        if let Json::Object(ref mut m) = json {
+            if !m.contains_key("cert_framing") {
+                attach_binary_blobs_metadata(m, framing, &blobs);
+            }
+        }
+    }
+    Ok((json, framing, blobs, req_id))
 }
 
 fn parse_cut_plan_options(

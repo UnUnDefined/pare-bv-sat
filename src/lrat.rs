@@ -183,6 +183,249 @@ pub struct LratState {
     pub del_buf: Vec<u64>,
 }
 
+#[inline(always)]
+fn read_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, CertFinishError> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= data.len() {
+            return Err(CertFinishError::IncompleteProof(
+                "unexpected EOF reading LRAT uleb128".to_string(),
+            ));
+        }
+        let b = data[*pos];
+        *pos += 1;
+        if shift >= 64 {
+            return Err(CertFinishError::IncompleteProof(
+                "overflow reading LRAT uleb128".to_string(),
+            ));
+        }
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+/// Perform in-memory backward cone-of-influence (COI) trimming on a raw LRAT body
+/// (starting at `CERT_HEADER_SIZE`):
+/// 1. Parses `a` steps (stopping at the first derived empty clause `[]`) and skips old `d` steps.
+/// 2. Marks only the transitive hint ancestors of the empty clause via an O(N) backward pass.
+/// 3. Densely renumbers kept derived clauses (`num_orig + 1 ..= num_orig + K`) for compact ULEB128.
+/// 4. Synthesizes batched post-last-use `d` deletion steps for kept derived clauses to keep
+///    verifier live-clause memory small without adding per-clause tag overhead.
+///
+/// Output stays 100% within `EVIS-CERT-v1` (`+0` new proof rules).
+fn trim_lrat_stream(
+    raw: &[u8],
+    num_orig: u64,
+) -> Result<(Vec<u8>, u64), CertFinishError> {
+    if raw.len() < CERT_HEADER_SIZE {
+        return Err(CertFinishError::IncompleteProof(
+            "LRAT buffer smaller than header".to_string(),
+        ));
+    }
+
+    struct AddStep {
+        orig_id: u64,
+        lits_start: usize,
+        lits_end: usize,
+        hints_start: usize,
+        hints_len: u32,
+        is_empty: bool,
+    }
+
+    let mut steps: Vec<AddStep> = Vec::new();
+    let mut all_hints: Vec<u64> = Vec::new();
+    let mut pos = CERT_HEADER_SIZE;
+    let mut empty_step_idx: Option<usize> = None;
+    let mut is_dense_sequential = true;
+
+    while pos < raw.len() {
+        let tag = raw[pos];
+        pos += 1;
+        match tag {
+            b'd' => {
+                loop {
+                    let id = read_uleb128(raw, &mut pos)?;
+                    if id == 0 {
+                        break;
+                    }
+                }
+            }
+            b'a' => {
+                let id = read_uleb128(raw, &mut pos)?;
+                let expected = num_orig.saturating_add(1).saturating_add(steps.len() as u64);
+                if id != expected {
+                    is_dense_sequential = false;
+                }
+                let lits_start = pos;
+                let mut lit_count = 0usize;
+                loop {
+                    let enc = read_uleb128(raw, &mut pos)?;
+                    if enc == 0 {
+                        break;
+                    }
+                    lit_count += 1;
+                }
+                let lits_end = pos; // includes trailing 0 byte
+                let hints_start = all_hints.len();
+                loop {
+                    let h = read_uleb128(raw, &mut pos)?;
+                    if h == 0 {
+                        break;
+                    }
+                    all_hints.push(h);
+                }
+                let hints_len = (all_hints.len() - hints_start) as u32;
+                let is_empty = lit_count == 0;
+                let idx = steps.len();
+                steps.push(AddStep {
+                    orig_id: id,
+                    lits_start,
+                    lits_end,
+                    hints_start,
+                    hints_len,
+                    is_empty,
+                });
+                if is_empty {
+                    empty_step_idx = Some(idx);
+                    break;
+                }
+            }
+            other => {
+                return Err(CertFinishError::IncompleteProof(format!(
+                    "unexpected LRAT tag byte {other:#x}"
+                )));
+            }
+        }
+    }
+
+    let Some(end_idx) = empty_step_idx else {
+        return Err(CertFinishError::IncompleteProof(
+            "LRAT stream did not derive the empty clause".to_string(),
+        ));
+    };
+
+    let n = end_idx + 1;
+    let mut needed = vec![false; n];
+    needed[end_idx] = true;
+
+    let find_step_idx = |cid: u64| -> Option<usize> {
+        if cid <= num_orig {
+            return None;
+        }
+        if is_dense_sequential {
+            let idx = (cid - num_orig - 1) as usize;
+            if idx < n { Some(idx) } else { None }
+        } else {
+            steps[..n].binary_search_by_key(&cid, |s| s.orig_id).ok()
+        }
+    };
+
+    // Backward COI mark pass from empty clause over hint dependencies.
+    for i in (0..n).rev() {
+        if !needed[i] {
+            continue;
+        }
+        let hs = steps[i].hints_start;
+        let he = hs + steps[i].hints_len as usize;
+        for &h in &all_hints[hs..he] {
+            if let Some(pidx) = find_step_idx(h) {
+                needed[pidx] = true;
+            }
+        }
+    }
+
+    // Dense renumbering of kept derived clauses (`1..=kept_count` -> `num_orig + 1 ..= num_orig + kept_count`).
+    let mut old_to_kept: Vec<u32> = vec![u32::MAX; n];
+    let mut kept_steps: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if needed[i] {
+            old_to_kept[i] = kept_steps.len() as u32;
+            kept_steps.push(i);
+        }
+    }
+    let kept_count = kept_steps.len();
+    debug_assert!(kept_count >= 1 && steps[*kept_steps.last().unwrap()].is_empty);
+
+    // Track last-use kept step index for each kept derived clause to synthesize compact `d` batches.
+    let mut last_use: Vec<u32> = vec![0; kept_count];
+    for (k_idx, &old_i) in kept_steps.iter().enumerate() {
+        let hs = steps[old_i].hints_start;
+        let he = hs + steps[old_i].hints_len as usize;
+        for &h in &all_hints[hs..he] {
+            if let Some(pidx) = find_step_idx(h) {
+                let pk = old_to_kept[pidx] as usize;
+                debug_assert!(pk < k_idx);
+                last_use[pk] = k_idx as u32;
+            }
+        }
+    }
+
+    // Group kept derived clauses by the kept step after which they become permanently dead.
+    // Skip clauses whose last use is the final empty-clause step (no deletion needed after EOF).
+    let final_k = kept_count - 1;
+    let mut dead_head: Vec<u32> = vec![u32::MAX; kept_count];
+    let mut dead_next: Vec<u32> = vec![u32::MAX; kept_count];
+    for k in 0..final_k {
+        let lu = last_use[k] as usize;
+        if lu < final_k {
+            dead_next[k] = dead_head[lu];
+            dead_head[lu] = k as u32;
+        }
+    }
+
+    // Serialize trimmed LRAT stream (header bytes [0..64] filled by caller).
+    let mut out = Vec::with_capacity((raw.len() / 2).max(CERT_HEADER_SIZE + 64));
+    out.resize(CERT_HEADER_SIZE, 0);
+    let mut emitted_steps: u64 = 0;
+    let mut pending_dels: Vec<u64> = Vec::with_capacity(64);
+
+    for (k_idx, &old_i) in kept_steps.iter().enumerate() {
+        let s = &steps[old_i];
+        let new_id = num_orig + 1 + (k_idx as u64);
+        out.push(b'a');
+        write_uleb128(&mut out, new_id);
+        // Copy pre-encoded literal ULEB128 bytes + terminating 0 directly (zero decode/re-encode!).
+        out.extend_from_slice(&raw[s.lits_start..s.lits_end]);
+        let hs = s.hints_start;
+        let he = hs + s.hints_len as usize;
+        for &h in &all_hints[hs..he] {
+            let mapped = if let Some(pidx) = find_step_idx(h) {
+                let pk = old_to_kept[pidx];
+                debug_assert_ne!(pk, u32::MAX);
+                num_orig + 1 + (pk as u64)
+            } else {
+                h
+            };
+            write_uleb128(&mut out, mapped);
+        }
+        out.push(0);
+        emitted_steps += 1;
+
+        // Collect newly dead derived clauses; flush in batches of >= 32 to keep checker RAM low
+        // while keeping `d`-step framing overhead negligible.
+        let mut cur = dead_head[k_idx];
+        while cur != u32::MAX {
+            pending_dels.push(num_orig + 1 + (cur as u64));
+            cur = dead_next[cur as usize];
+        }
+        if k_idx < final_k && pending_dels.len() >= 32 {
+            out.push(b'd');
+            for &did in &pending_dels {
+                write_uleb128(&mut out, did);
+            }
+            out.push(0);
+            emitted_steps += 1;
+            pending_dels.clear();
+        }
+    }
+
+    Ok((out, emitted_steps))
+}
+
 impl LratState {
     pub fn new(num_vars: usize, num_orig_clauses: u64, max_bytes: usize) -> Self {
         let budget_exceeded = max_bytes < CERT_HEADER_SIZE;
@@ -216,6 +459,19 @@ impl LratState {
             l0_vars: Vec::with_capacity(64),
             del_buf: Vec::with_capacity(64),
         }
+    }
+
+    /// Soft in-memory recording cap before backward COI trimming (allows up to 4x `max_bytes`,
+    /// capped at 256 MiB, so proofs that trim under `max_bytes` are not prematurely aborted).
+    #[inline]
+    fn record_limit(&self) -> usize {
+        if self.max_bytes < CERT_HEADER_SIZE {
+            return self.max_bytes;
+        }
+        self.max_bytes
+            .saturating_mul(4)
+            .min(256 * 1024 * 1024)
+            .max(self.max_bytes)
     }
 
     pub fn on_new_var(&mut self) {
@@ -268,7 +524,7 @@ impl LratState {
             write_uleb128(&mut self.body, h);
         }
         self.body.push(0);
-        if self.body.len() > self.max_bytes {
+        if self.body.len() > self.record_limit() {
             self.budget_exceeded = true;
             self.body.clear();
             self.body.shrink_to_fit();
@@ -311,7 +567,7 @@ impl LratState {
         debug_assert!(last_hint != 0, "LRAT hint ID cannot be 0");
         write_uleb128(&mut self.body, last_hint);
         self.body.push(0);
-        if self.body.len() > self.max_bytes {
+        if self.body.len() > self.record_limit() {
             self.budget_exceeded = true;
             self.body.clear();
             self.body.shrink_to_fit();
@@ -332,47 +588,99 @@ impl LratState {
             write_uleb128(&mut self.body, id);
         }
         self.body.push(0);
-        if self.body.len() > self.max_bytes {
+        if self.body.len() > self.record_limit() {
             self.budget_exceeded = true;
             self.body.clear();
             self.body.shrink_to_fit();
         }
     }
 
-    fn write_header_into(&self, dst: &mut [u8], evbd_sha256: [u8; 32]) {
+    fn write_header_into(&self, dst: &mut [u8], evbd_sha256: [u8; 32], num_steps: u64) {
         dst[0..8].copy_from_slice(CERT_MAGIC);
         dst[8..10].copy_from_slice(&CERT_VERSION.to_le_bytes());
         dst[10..12].copy_from_slice(&0u16.to_le_bytes()); // flags = 0
         dst[12..16].copy_from_slice(&self.num_vars.to_le_bytes());
         dst[16..24].copy_from_slice(&self.num_orig_clauses.to_le_bytes());
-        dst[24..32].copy_from_slice(&self.num_steps.to_le_bytes());
+        dst[24..32].copy_from_slice(&num_steps.to_le_bytes());
         dst[32..64].copy_from_slice(&evbd_sha256);
     }
 
-    /// Consume `LratState` and return the final `EVIS-CERT-v1` bytes in place (zero copy!).
-    pub fn into_cert(mut self, evbd_sha256: [u8; 32]) -> Result<Vec<u8>, CertFinishError> {
-        if self.budget_exceeded {
-            return Err(CertFinishError::BudgetExceeded {
-                max_bytes: self.max_bytes,
-            });
+    /// Shift all derived clause IDs (`id > orig_base`) by `+delta` so `delta` new original
+    /// suffix clauses can be appended at IDs `orig_base + 1 ..= orig_base + delta` while
+    /// preserving every already-derived base LRAT step and level-0 unit ID!
+    pub fn shift_derived_ids(&mut self, orig_base: u64, delta: u64) -> Result<(), CertFinishError> {
+        if delta == 0 {
+            return Ok(());
         }
-        if !self.derived_empty {
-            return Err(CertFinishError::IncompleteProof(
-                "LRAT stream did not derive the empty clause".to_string(),
-            ));
+        self.num_orig_clauses = self.num_orig_clauses.saturating_add(delta);
+        self.next_id = self.next_id.saturating_add(delta);
+        for uid in &mut self.unit_id {
+            if *uid > orig_base {
+                *uid += delta;
+            }
         }
-        if self.body.len() > self.max_bytes {
-            return Err(CertFinishError::BudgetExceeded {
-                max_bytes: self.max_bytes,
-            });
+        for cid in &mut self.clause_ids {
+            if *cid > orig_base {
+                *cid += delta;
+            }
         }
-        debug_assert!(self.body.len() >= CERT_HEADER_SIZE);
-        let mut out = std::mem::take(&mut self.body);
-        self.write_header_into(&mut out[..CERT_HEADER_SIZE], evbd_sha256);
-        Ok(out)
+        if self.budget_exceeded || self.body.len() <= CERT_HEADER_SIZE {
+            return Ok(());
+        }
+        let mut out = Vec::with_capacity(self.body.len() + 64);
+        out.resize(CERT_HEADER_SIZE, 0);
+        let mut pos = CERT_HEADER_SIZE;
+        let shift_id = |id: u64| if id > orig_base { id + delta } else { id };
+        while pos < self.body.len() {
+            let tag = self.body[pos];
+            pos += 1;
+            out.push(tag);
+            match tag {
+                b'd' => loop {
+                    let id = read_uleb128(&self.body, &mut pos)?;
+                    if id == 0 {
+                        out.push(0);
+                        break;
+                    }
+                    write_uleb128(&mut out, shift_id(id));
+                },
+                b'a' => {
+                    let id = read_uleb128(&self.body, &mut pos)?;
+                    write_uleb128(&mut out, shift_id(id));
+                    let lits_start = pos;
+                    loop {
+                        let enc = read_uleb128(&self.body, &mut pos)?;
+                        if enc == 0 {
+                            break;
+                        }
+                    }
+                    out.extend_from_slice(&self.body[lits_start..pos]);
+                    loop {
+                        let h = read_uleb128(&self.body, &mut pos)?;
+                        if h == 0 {
+                            out.push(0);
+                            break;
+                        }
+                        write_uleb128(&mut out, shift_id(h));
+                    }
+                }
+                other => {
+                    return Err(CertFinishError::IncompleteProof(format!(
+                        "unexpected LRAT tag byte {other:#x} during shift_derived_ids"
+                    )));
+                }
+            }
+        }
+        self.body = out;
+        Ok(())
     }
 
-    /// Assemble a cloned copy of the final `EVIS-CERT-v1` binary certificate.
+    /// Consume `LratState`, run backward COI trimming, and return the final `EVIS-CERT-v1` bytes.
+    pub fn into_cert(self, evbd_sha256: [u8; 32]) -> Result<Vec<u8>, CertFinishError> {
+        self.finish_cert(evbd_sha256)
+    }
+
+    /// Run backward COI trimming and assemble the final `EVIS-CERT-v1` binary certificate.
     pub fn finish_cert(&self, evbd_sha256: [u8; 32]) -> Result<Vec<u8>, CertFinishError> {
         if self.budget_exceeded {
             return Err(CertFinishError::BudgetExceeded {
@@ -384,13 +692,14 @@ impl LratState {
                 "LRAT stream did not derive the empty clause".to_string(),
             ));
         }
-        if self.body.len() > self.max_bytes {
+        let (mut out, trimmed_steps) = trim_lrat_stream(&self.body, self.num_orig_clauses)?;
+        if out.len() > self.max_bytes {
             return Err(CertFinishError::BudgetExceeded {
                 max_bytes: self.max_bytes,
             });
         }
-        let mut out = self.body.clone();
-        self.write_header_into(&mut out[..CERT_HEADER_SIZE], evbd_sha256);
+        self.write_header_into(&mut out[..CERT_HEADER_SIZE], evbd_sha256, trimmed_steps);
         Ok(out)
     }
 }
+
