@@ -1672,12 +1672,17 @@ pub fn solve_evbd_certified(
 
     let num_orig = cnf.num_clauses;
 
-    if let Some(hints) = cnf.root_conflict() {
+    let direct = if let Some(hints) = cnf.root_conflict() {
         let mut lrat = LratState::new(cnf.num_vars as usize, num_orig, cert_max_bytes);
         lrat.log_add(&[], &hints);
+        Some(lrat)
+    } else {
+        input_tree::prove_shift(&cnf, cert_max_bytes, deadline)
+    };
+    if let Some(lrat) = direct {
         let nv = lrat.num_vars;
         let no = lrat.num_orig_clauses;
-        let cert = match lrat.into_cert(evbd_sha256) {
+        let cert = match lrat.into_direct_cert(evbd_sha256) {
             Ok(bytes) => {
                 let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
                 let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
@@ -1762,7 +1767,7 @@ pub fn solve_evbd_certified(
                 let mut result = SolveStatus::Unknown;
                 if cnf.num_vars >= 4_000 {
                     if small.len() <= 8 {
-                        tree_proof = input_tree::prove(&mut sat, &cnf, &clauses, small, deadline);
+                        tree_proof = input_tree::prove(&mut sat, &cnf, small, deadline);
                         if tree_proof.is_some() {
                             result = SolveStatus::Unsat;
                         }
@@ -2104,7 +2109,7 @@ fn simulate_gates_256(sat: &SatSolver, cnf: &CanonicalCnf) -> Vec<[u64; 4]> {
     sim
 }
 
-fn compute_active_gate_coi(cnf: &CanonicalCnf) -> Vec<bool> {
+fn compute_active_gate_coi(cnf: &CanonicalCnf, cut: Option<usize>) -> Vec<bool> {
     let n = cnf.num_vars as usize;
     let mut active = vec![false; n + 1];
     for &rl in &cnf.root_lits {
@@ -2114,7 +2119,7 @@ fn compute_active_gate_coi(cnf: &CanonicalCnf) -> Vec<bool> {
         }
     }
     for v in (1..=n).rev() {
-        if !active[v] {
+        if !active[v] || Some(v) == cut {
             continue;
         }
         match cnf.gates[v] {
@@ -2240,7 +2245,7 @@ fn run_certified_fraig(
     if n == 0 {
         return SolveStatus::Unknown;
     }
-    let active = compute_active_gate_coi(cnf);
+    let active = compute_active_gate_coi(cnf, None);
     let sim = simulate_gates_256(sat, cnf);
 
     let mut buckets: HashMap<[u64; 4], EquivBucket, BuildHasherDefault<FxHasher>> =

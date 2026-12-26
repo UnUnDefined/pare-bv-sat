@@ -728,6 +728,23 @@ impl LratState {
         Ok(())
     }
 
+    /// Finish a proof already sliced during construction. This is only for
+    /// append-only direct proofs. CDCL still needs backward trimming.
+    pub(crate) fn into_direct_cert(
+        mut self,
+        evbd_sha256: [u8; 32],
+    ) -> Result<Vec<u8>, CertFinishError> {
+        if self.budget_exceeded || self.body.len() > self.max_bytes {
+            return Err(CertFinishError::BudgetExceeded { max_bytes: self.max_bytes });
+        }
+        if !self.derived_empty {
+            return Err(CertFinishError::IncompleteProof("missing empty clause".into()));
+        }
+        let mut out = std::mem::take(&mut self.body);
+        self.write_header_into(&mut out[..CERT_HEADER_SIZE], evbd_sha256, self.num_steps);
+        Ok(out)
+    }
+
     /// Consume `LratState`, run backward COI trimming, and return the final `EVIS-CERT-v1` bytes.
     pub fn into_cert(self, evbd_sha256: [u8; 32]) -> Result<Vec<u8>, CertFinishError> {
         self.finish_cert(evbd_sha256)
