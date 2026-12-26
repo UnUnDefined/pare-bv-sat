@@ -6,6 +6,7 @@
 //! check the binary `LRAT` refutation in linear time.
 
 mod input_tree;
+mod parity;
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1677,7 +1678,8 @@ pub fn solve_evbd_certified(
         lrat.log_add(&[], &hints);
         Some(lrat)
     } else {
-        input_tree::prove_shift(&cnf, cert_max_bytes, deadline)
+        parity::prove(&cnf, cert_max_bytes, deadline)
+            .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {
         let nv = lrat.num_vars;
