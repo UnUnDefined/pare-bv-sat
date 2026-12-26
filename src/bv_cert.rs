@@ -5,6 +5,10 @@
 //! reconstruct base CNF clauses `1..=N_orig` directly from the original `EVBD` v1 slab and
 //! check the binary `LRAT` refutation in linear time.
 
+mod input_tree;
+mod parity;
+
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -660,10 +664,48 @@ enum GateDef {
     Ite(i32, i32, i32),
 }
 
+impl GateDef {
+    fn clause_count(self) -> u64 {
+        match self {
+            Self::Input => 0,
+            Self::And(..) => 3,
+            Self::Xor(..) => 4,
+            Self::Ite(..) => 6,
+        }
+    }
+
+    /// Original Tseitin clauses, in exactly the order used by evis-cert-check.
+    fn emit(self, z: i32, mut emit: impl FnMut(&[i32])) {
+        match self {
+            Self::Input => {}
+            Self::And(x, y) => {
+                emit(&[-z, x]);
+                emit(&[-z, y]);
+                emit(&[z, -x, -y]);
+            }
+            Self::Xor(x, y) => {
+                emit(&[-z, -x, -y]);
+                emit(&[-z, x, y]);
+                emit(&[z, -x, y]);
+                emit(&[z, x, -y]);
+            }
+            Self::Ite(c, t, e) => {
+                emit(&[-c, -t, z]);
+                emit(&[-c, t, -z]);
+                emit(&[c, -e, z]);
+                emit(&[c, e, -z]);
+                emit(&[-t, -e, z]);
+                emit(&[t, e, -z]);
+            }
+        }
+    }
+}
+
 struct CanonicalCnf {
     num_vars: u32,
-    lit_pool: Vec<Lit>,
-    clause_offsets: Vec<usize>, // len = num_orig_clauses + 1
+    /// First original clause ID for each 1-based gate. Root units follow the gates.
+    first_cid: Vec<u64>,
+    num_clauses: u64,
     sym_wires: Vec<(String, SymWires)>,
     /// Shift-overflow indicator variables (0-based) for zero-TCB root failed-literal probing.
     probe_vars: Vec<usize>,
@@ -676,9 +718,97 @@ struct CanonicalCnf {
 }
 
 impl CanonicalCnf {
+    /// Try one RUP step before building watch lists. A positive AND forces both
+    /// inputs, and those literals may in turn imply a forbidden conjunction.
+    fn root_conflict(&self) -> Option<Vec<u64>> {
+        if let Some(id) = self.empty_orig_cid {
+            return Some(vec![id]);
+        }
+        let mut values = vec![0i32; self.gates.len()];
+        // Record each propagation once. Slice out unrelated conjuncts by
+        // walking the two conflicting assignments back to their root units.
+        let mut trail = Vec::new();
+        let trace = |trail: Vec<(usize, u64, usize, usize)>, conflict: usize| {
+            let mut needed = vec![false; self.gates.len()];
+            needed[conflict] = true;
+            let mut hints = Vec::new();
+            for (v, id, a, b) in trail.into_iter().rev() {
+                if needed[v] {
+                    hints.push(id);
+                    needed[a] = true;
+                    needed[b] = true;
+                }
+            }
+            hints.reverse();
+            Some(hints)
+        };
+        let mut stack = Vec::new();
+        let root_id = self.num_clauses - self.root_lits.len() as u64 + 1;
+        for (i, &lit) in self.root_lits.iter().enumerate() {
+            stack.push((lit, root_id + i as u64, 0));
+        }
+        while let Some((lit, id, parent)) = stack.pop() {
+            let v = lit.unsigned_abs() as usize;
+            if values[v] == lit {
+                continue;
+            }
+            trail.push((v, id, parent, 0));
+            if values[v] == -lit {
+                return trace(trail, v);
+            }
+            values[v] = lit;
+            if lit > 0 && let GateDef::And(x, y) = self.gates[v] {
+                stack.push((x, self.first_cid[v], v));
+                stack.push((y, self.first_cid[v] + 1, v));
+            }
+        }
+        for (v, &gate) in self.gates.iter().enumerate().skip(1) {
+            if let GateDef::And(x, y) = gate
+                && values[v] <= 0
+                && values[x.unsigned_abs() as usize] == x
+                && values[y.unsigned_abs() as usize] == y
+            {
+                trail.push((v, self.first_cid[v] + 2, x.unsigned_abs() as usize, y.unsigned_abs() as usize));
+                if values[v] < 0 {
+                    return trace(trail, v);
+                }
+                values[v] = v as i32;
+            }
+        }
+        None
+    }
+
+    fn materialize(&self) -> Clauses {
+        let n = self.num_clauses as usize;
+        let mut clauses = Clauses {
+            lit_pool: Vec::with_capacity(3 * n),
+            clause_offsets: Vec::with_capacity(n + 1),
+        };
+        clauses.clause_offsets.push(0);
+        for (v, &gate) in self.gates.iter().enumerate().skip(1) {
+            debug_assert_eq!(clauses.clause_offsets.len() as u64, self.first_cid[v]);
+            gate.emit(v as i32, |cl| clauses.emit_clause(cl));
+        }
+        for &lit in &self.root_lits {
+            clauses.emit_clause(&[lit]);
+        }
+        debug_assert_eq!(clauses.clause_offsets.len(), n + 1);
+        clauses
+    }
+}
+
+struct Clauses {
+    lit_pool: Vec<Lit>,
+    clause_offsets: Vec<usize>,
+}
+
+impl Clauses {
     #[inline]
-    fn num_clauses(&self) -> u64 {
-        (self.clause_offsets.len() - 1) as u64
+    fn emit_clause(&mut self, lits: &[i32]) {
+        for &l in lits {
+            self.lit_pool.push(dimacs_to_sat_lit(l));
+        }
+        self.clause_offsets.push(self.lit_pool.len());
     }
 
     #[inline]
@@ -691,8 +821,8 @@ impl CanonicalCnf {
 
 struct CanonicalBitBlaster {
     num_vars: u32,
-    lit_pool: Vec<Lit>,
-    clause_offsets: Vec<usize>,
+    first_cid: Vec<u64>,
+    num_clauses: u64,
     and_cache: FxMap<(i32, i32), i32>,
     xor_cache: FxMap<(i32, i32), i32>,
     ite_cache: FxMap<(i32, i32, i32), i32>,
@@ -715,8 +845,8 @@ impl CanonicalBitBlaster {
     fn new() -> Self {
         Self {
             num_vars: 0,
-            lit_pool: Vec::with_capacity(4096),
-            clause_offsets: vec![0],
+            first_cid: vec![0],
+            num_clauses: 0,
             and_cache: FxMap::default(),
             xor_cache: FxMap::default(),
             ite_cache: FxMap::default(),
@@ -729,20 +859,14 @@ impl CanonicalBitBlaster {
     fn next_var_with(&mut self, def: GateDef) -> i32 {
         self.num_vars = self.num_vars.checked_add(1).expect("SAT var overflow");
         self.gates.push(def);
+        self.first_cid.push(self.num_clauses + 1);
+        self.num_clauses += def.clause_count();
         self.num_vars as i32
     }
 
     #[inline]
     fn next_var(&mut self) -> i32 {
         self.next_var_with(GateDef::Input)
-    }
-
-    #[inline]
-    fn emit_clause(&mut self, lits: &[i32]) {
-        for &l in lits {
-            self.lit_pool.push(dimacs_to_sat_lit(l));
-        }
-        self.clause_offsets.push(self.lit_pool.len());
     }
 
     fn mk_and(&mut self, a: Wire, b: Wire) -> Wire {
@@ -757,15 +881,13 @@ impl CanonicalBitBlaster {
                     return Wire::Const(false);
                 }
                 let key = if la < lb { (la, lb) } else { (lb, la) };
-                if let Some(&v) = self.and_cache.get(&key) {
-                    return Wire::Lit(v);
-                }
-                let (x, y) = key;
-                let z = self.next_var_with(GateDef::And(x, y));
-                self.and_cache.insert(key, z);
-                self.emit_clause(&[-z, x]);
-                self.emit_clause(&[-z, y]);
-                self.emit_clause(&[z, -x, -y]);
+                let z = match self.and_cache.entry(key) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        slot.insert(self.gates.len() as i32);
+                        self.next_var_with(GateDef::And(key.0, key.1))
+                    }
+                };
                 Wire::Lit(z)
             }
         }
@@ -791,16 +913,13 @@ impl CanonicalBitBlaster {
                 let va = la.abs();
                 let vb = lb.abs();
                 let key = if va < vb { (va, vb) } else { (vb, va) };
-                if let Some(&v) = self.xor_cache.get(&key) {
-                    return Wire::Lit(if flip { -v } else { v });
-                }
-                let (x, y) = key;
-                let z = self.next_var_with(GateDef::Xor(x, y));
-                self.xor_cache.insert(key, z);
-                self.emit_clause(&[-z, -x, -y]);
-                self.emit_clause(&[-z, x, y]);
-                self.emit_clause(&[z, -x, y]);
-                self.emit_clause(&[z, x, -y]);
+                let z = match self.xor_cache.entry(key) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        slot.insert(self.gates.len() as i32);
+                        self.next_var_with(GateDef::Xor(key.0, key.1))
+                    }
+                };
                 Wire::Lit(if flip { -z } else { z })
             }
         }
@@ -854,17 +973,13 @@ impl CanonicalBitBlaster {
             (false, t1, e1)
         };
         let key = (c_pos, t_norm, e_norm);
-        if let Some(&v) = self.ite_cache.get(&key) {
-            return Wire::Lit(if flip { -v } else { v });
-        }
-        let z = self.next_var_with(GateDef::Ite(c_pos, t_norm, e_norm));
-        self.ite_cache.insert(key, z);
-        self.emit_clause(&[-c_pos, -t_norm, z]);
-        self.emit_clause(&[-c_pos, t_norm, -z]);
-        self.emit_clause(&[c_pos, -e_norm, z]);
-        self.emit_clause(&[c_pos, e_norm, -z]);
-        self.emit_clause(&[-t_norm, -e_norm, z]);
-        self.emit_clause(&[t_norm, e_norm, -z]);
+        let z = match self.ite_cache.entry(key) {
+            Entry::Occupied(slot) => *slot.get(),
+            Entry::Vacant(slot) => {
+                slot.insert(self.gates.len() as i32);
+                self.next_var_with(GateDef::Ite(c_pos, t_norm, e_norm))
+            }
+        };
         Wire::Lit(if flip { -z } else { z })
     }
 
@@ -1114,11 +1229,18 @@ fn bitblast_pure_bv_evbd(
         live[r] = true;
     }
     let mut children = Vec::with_capacity(8);
+    let mut mux_bits = 0usize;
+    let mut xor_bits = 0usize;
     for i in (0..dag.num_nodes).rev() {
         if !live[i] {
             continue;
         }
         let n = dag.node(i);
+        match n.op {
+            OP_ITE => mux_bits = mux_bits.saturating_add(usize::from(n.width)),
+            OP_BXOR => xor_bits = xor_bits.saturating_add(usize::from(n.width)),
+            _ => {}
+        }
         dag.fill_children(n, &mut children);
         for &c in &children {
             live[c] = true;
@@ -1127,6 +1249,13 @@ fn bitblast_pure_bv_evbd(
 
     // 2. Forward canonical bit-blasting in node order `0..num_nodes`.
     let mut bb = CanonicalBitBlaster::new();
+    // Upper estimates from live word operations. Cap speculative storage
+    // since constant propagation can discard most of a wide operation.
+    bb.ite_cache.reserve(mux_bits.min(48 * 1024));
+    bb.xor_cache.reserve(xor_bits.min(48 * 1024));
+    let capacity = mux_bits.saturating_add(xor_bits).min(64 * 1024);
+    bb.gates.reserve(capacity);
+    bb.first_cid.reserve(capacity);
     let mut vals: Vec<Option<Val>> = vec![None; dag.num_nodes];
     let mut sym_vals: HashMap<u32, Val> = HashMap::new();
     let mut sym_order: Vec<u32> = Vec::new();
@@ -1441,13 +1570,13 @@ fn bitblast_pure_bv_evbd(
         match vals[rid].as_ref().unwrap().as_bool() {
             Wire::Const(true) => {}
             Wire::Const(false) => {
-                bb.emit_clause(&[]);
+                bb.num_clauses += 1;
                 if empty_orig_cid.is_none() {
-                    empty_orig_cid = Some((bb.clause_offsets.len() - 1) as u64);
+                    empty_orig_cid = Some(bb.num_clauses);
                 }
             }
             Wire::Lit(l) => {
-                bb.emit_clause(&[l]);
+                bb.num_clauses += 1;
                 root_lits.push(l);
             }
         }
@@ -1464,8 +1593,8 @@ fn bitblast_pure_bv_evbd(
 
     Ok(Some(CanonicalCnf {
         num_vars: bb.num_vars,
-        lit_pool: bb.lit_pool,
-        clause_offsets: bb.clause_offsets,
+        first_cid: bb.first_cid,
+        num_clauses: bb.num_clauses,
         sym_wires,
         probe_vars: bb.probe_vars,
         gates: bb.gates,
@@ -1563,17 +1692,20 @@ pub fn solve_evbd_certified(
         });
     };
 
-    let num_orig = cnf.num_clauses();
+    let num_orig = cnf.num_clauses;
 
-    // Fast path: an asserted root already evaluated to `Wire::Const(false)` during canonical
-    // bit-blasting -> emit the exact 1-step LRAT proof `a (N_orig + 1) 0 <empty_cid> 0`
-    // without allocating `SatSolver` or watch lists!
-    if let Some(empty_cid) = cnf.empty_orig_cid {
+    let direct = if let Some(hints) = cnf.root_conflict() {
         let mut lrat = LratState::new(cnf.num_vars as usize, num_orig, cert_max_bytes);
-        lrat.log_add(&[], &[empty_cid]);
+        lrat.log_add(&[], &hints);
+        Some(lrat)
+    } else {
+        parity::prove(&cnf, cert_max_bytes, deadline)
+            .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
+    };
+    if let Some(lrat) = direct {
         let nv = lrat.num_vars;
         let no = lrat.num_orig_clauses;
-        let cert = match lrat.into_cert(evbd_sha256) {
+        let cert = match lrat.into_direct_cert(evbd_sha256) {
             Ok(bytes) => {
                 let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
                 let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
@@ -1611,18 +1743,20 @@ pub fn solve_evbd_certified(
         });
     }
 
+    let clauses = cnf.materialize();
     let mut sat = SatSolver::with_capacity(cnf.num_vars as usize, num_orig as usize);
     sat.reserve_vars(cnf.num_vars as usize);
     sat.enable_lrat(num_orig, cert_max_bytes);
 
     let mut load_ok = true;
     for idx in 0..(num_orig as usize) {
-        if !sat.add_orig_clause_lrat((idx as u64) + 1, cnf.clause(idx)) {
+        if !sat.add_orig_clause_lrat((idx as u64) + 1, clauses.clause(idx)) {
             load_ok = false;
             break;
         }
     }
 
+    let mut tree_proof = None;
     let mut fraig_stats = CertifiedFraigStats::default();
     let status = if !load_ok {
         SolveStatus::Unsat
@@ -1665,16 +1799,23 @@ pub fn solve_evbd_certified(
 
             let small_inputs = collect_unassigned_inputs(&sat, &cnf.sym_wires, 12);
             if let Some(ref small) = small_inputs {
-                // For large small-input circuits (e.g. CRC/shift miters with duplicate sub-blocks),
-                // first try a tightly budgeted Pure-RUP Certified FRAIG sweep (skipping 1-hot
-                // wires) to collapse structurally identical sub-blocks before MSB-first branching.
-                let fraig_res = if cnf.num_vars >= 4_000 {
-                    run_certified_fraig(&mut sat, &cnf, false, true, deadline, &mut fraig_stats)
-                } else {
-                    SolveStatus::Unknown
-                };
-                if fraig_res != SolveStatus::Unknown {
-                    fraig_res
+                // A complete input tree has at most 256 leaves here. Larger
+                // input sets keep the existing budgeted FRAIG sweep.
+                let mut result = SolveStatus::Unknown;
+                if cnf.num_vars >= 4_000 {
+                    if small.len() <= 8 {
+                        tree_proof = input_tree::prove(&mut sat, &cnf, small, deadline);
+                        if tree_proof.is_some() {
+                            result = SolveStatus::Unsat;
+                        }
+                    } else {
+                        result = run_certified_fraig(
+                            &mut sat, &cnf, false, true, deadline, &mut fraig_stats,
+                        );
+                    }
+                }
+                if result != SolveStatus::Unknown {
+                    result
                 } else {
                     // MSB-first branching on tiny <=12-bit input cubes collapses half the circuit
                     // at every upper decision level (5x-10x faster & smaller LRAT proofs on CRC/shift).
@@ -1682,13 +1823,20 @@ pub fn solve_evbd_certified(
                     sat.solve_with_assumptions_deadline(&[], None, deadline)
                 }
             } else {
-                // 2. Fast bounded CDCL sprint (max 250 conflicts / 8 ms): solves ~85% of real
-                //    Eviscerate queries in < 1 ms with zero preprocessing/FRAIG overhead!
+                // Give CDCL a short chance to use any lifted XOR relations
+                // before probing individual equivalences with FRAIG.
+                let lifted = parity::lift_muxes(&mut sat, &cnf, deadline);
                 let sprint_dl = match deadline {
                     Some(dl) => Some(dl.min(Instant::now() + Duration::from_millis(8))),
                     None => Some(Instant::now() + Duration::from_millis(8)),
                 };
-                let sprint = sat.solve_with_assumptions_deadline(&[], Some(250), sprint_dl);
+                let sprint = match lifted {
+                    Err(()) => SolveStatus::Unsat,
+                    Ok(count) => {
+                        let conflicts = if count == 0 { 250 } else { 512 };
+                        sat.solve_with_assumptions_deadline(&[], Some(conflicts), sprint_dl)
+                    }
+                };
                 if sprint != SolveStatus::Unknown {
                     sprint
                 } else {
@@ -1764,7 +1912,7 @@ pub fn solve_evbd_certified(
 
     match status {
         SolveStatus::Unsat => {
-            let lrat = sat.take_lrat().expect("LRAT enabled");
+            let lrat = tree_proof.unwrap_or_else(|| sat.take_lrat().expect("LRAT enabled"));
             let nv = lrat.num_vars;
             let no = lrat.num_orig_clauses;
             let cert = match lrat.into_cert(evbd_sha256) {
@@ -2080,7 +2228,14 @@ fn simulate_gates_256(sat: &SatSolver, cnf: &CanonicalCnf) -> Vec<[u64; 4]> {
     sim
 }
 
-fn compute_active_gate_coi(cnf: &CanonicalCnf) -> Vec<bool> {
+fn compute_active_gate_coi(
+    cnf: &CanonicalCnf,
+    cut: Option<usize>,
+    sat: Option<&SatSolver>,
+) -> Vec<bool> {
+    // Level-zero values only prune speculative lemma selection. They
+    // never replace a literal or its reason in an emitted RUP step.
+    let value = |l| sat.map_or(0, |s| s.lit_val(dimacs_to_sat_lit(l)));
     let n = cnf.num_vars as usize;
     let mut active = vec![false; n + 1];
     for &rl in &cnf.root_lits {
@@ -2090,19 +2245,23 @@ fn compute_active_gate_coi(cnf: &CanonicalCnf) -> Vec<bool> {
         }
     }
     for v in (1..=n).rev() {
-        if !active[v] {
+        if !active[v] || Some(v) == cut {
             continue;
         }
+        let mut mark = |lit: i32| active[lit.unsigned_abs() as usize] = true;
         match cnf.gates[v] {
             GateDef::Input => {}
+            GateDef::And(x, _) if value(x) == -1 => mark(x),
+            GateDef::And(_, y) if value(y) == -1 => mark(y),
             GateDef::And(x, y) | GateDef::Xor(x, y) => {
-                active[x.unsigned_abs() as usize] = true;
-                active[y.unsigned_abs() as usize] = true;
+                mark(x);
+                mark(y);
             }
             GateDef::Ite(c, t, e) => {
-                active[c.unsigned_abs() as usize] = true;
-                active[t.unsigned_abs() as usize] = true;
-                active[e.unsigned_abs() as usize] = true;
+                mark(c);
+                let sel = value(c);
+                if sel >= 0 { mark(t); }
+                if sel <= 0 { mark(e); }
             }
         }
     }
@@ -2216,7 +2375,7 @@ fn run_certified_fraig(
     if n == 0 {
         return SolveStatus::Unknown;
     }
-    let active = compute_active_gate_coi(cnf);
+    let active = compute_active_gate_coi(cnf, None, None);
     let sim = simulate_gates_256(sat, cnf);
 
     let mut buckets: HashMap<[u64; 4], EquivBucket, BuildHasherDefault<FxHasher>> =
@@ -2650,7 +2809,7 @@ fn certified_congruence_closure(
         return (SolveStatus::Unknown, 0);
     }
 
-    let active = compute_active_gate_coi(cnf);
+    let active = compute_active_gate_coi(cnf, None, None);
     let mut uf: Vec<(usize, bool)> = (0..=n).map(|v| (v, false)).collect();
     for (v1, v2, inv) in sat.collect_known_equivalences() {
         if v1 <= n && v2 <= n {
@@ -2817,3 +2976,22 @@ fn certified_congruence_closure(
 
 
 
+
+
+#[test]
+fn canonical_cache_hits_preserve_polarity_and_original_ids() {
+    let mut bb = CanonicalBitBlaster::new();
+    let x = Wire::Lit(bb.next_var());
+    let y = Wire::Lit(bb.next_var());
+    let c = Wire::Lit(bb.next_var());
+    let a = bb.mk_and(x, y);
+    let b = bb.mk_xor(x, y);
+    let m = bb.mk_ite(c, x, y);
+    assert_eq!(bb.mk_and(y, x), a);
+    assert_eq!(bb.mk_xor(y, x.not()), b.not());
+    assert_eq!(bb.mk_ite(c.not(), y, x), m);
+    assert_eq!(bb.mk_ite(c, x.not(), y.not()), m.not());
+    assert_eq!(bb.num_vars, 6);
+    assert_eq!(bb.first_cid, [0, 1, 1, 1, 1, 4, 8]);
+    assert_eq!(bb.num_clauses, 13);
+}

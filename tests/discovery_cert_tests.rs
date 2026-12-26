@@ -209,6 +209,12 @@ fn assert_certified_obligation(
 #[test]
 fn ping_advertises_discovery_lrat_cert_v1() {
     let pong = parse_json(&handle_request_json(r#"{"cmd":"ping"}"#, None)).unwrap();
+    let alias = parse_json(&handle_request_json(r#"{"op":"ping"}"#, None)).unwrap();
+    assert_eq!(alias, pong);
+    for req in [r#"{"op":"solve"}"#, r#"{"cmd":"invalid","op":"ping"}"#] {
+        let reply = parse_json(&handle_request_json(req, None)).unwrap();
+        assert_eq!(reply.as_obj().unwrap()["ok"], Json::Bool(false));
+    }
     let pobj = pong.as_obj().unwrap();
     assert_eq!(pobj.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(pobj.get("evbd_v1"), Some(&Json::Bool(true)));
@@ -1305,3 +1311,272 @@ fn binary_cert_framing_v1_mode_b_memfd_scm_rights() {
     assert!(st.success(), "--serve-bin --sock-fd exited with {st}");
 }
 
+
+#[test]
+fn certified_input_tree_checks_all_leaves_and_falls_back_on_sat_or_budget() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // Make a large circuit with few inputs. The carry-free identity holds
+    // everywhere. Its mutant has a unique model at the very last leaf.
+    let build = |width: u16, mutant: bool| {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let z = b.unary(OP_ZERO_EXT, SORT_BV, 64, x, 64 - u32::from(width));
+        let k = b.bv_u64(0x9e37_79b9_7f4a_7c15, 64);
+        let a = b.binary(OP_BMUL, SORT_BV, 64, z, k);
+        let y = b.binary(OP_BMUL, SORT_BV, 64, a, k);
+        let p = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+        let g = b.binary(OP_BAND, SORT_BV, 64, a, y);
+        let one = b.bv_u64(1, 64);
+        let carries = b.binary(OP_BSHL, SORT_BV, 64, g, one);
+        let lhs = b.binary(OP_BADD, SORT_BV, 64, p, carries);
+        let rhs = b.binary(OP_BADD, SORT_BV, 64, a, y);
+        let mut bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        if mutant {
+            let last = b.bv_u64((1 << width) - 1, width);
+            let hit = b.binary(OP_EQ, SORT_BOOL, 1, x, last);
+            bad = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+        }
+        b.finish(&[bad])
+    };
+    let solve = |slab: &[u8], budget| {
+        solve_evbd_certified(slab, 15_000, true, false, false, 1, CutPlanOptions::default(), budget)
+            .unwrap()
+    };
+    let mut checker = ExternalChecker::try_spawn();
+    for width in [4, 5, 8] {
+        let slab = build(width, false);
+        let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = result.cert else { panic!("missing tree proof") };
+        assert!(art.num_vars >= 4_000);
+        assert!(art.num_steps >= (2 << width) - 1);
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+            assert!(chk.verify(&build(width, true), &art.bytes).is_err());
+        }
+    }
+    let sat = solve(&build(8, true), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
+    assert_eq!(sat.solve.model["x"], ModelVal::BvHex("0xff".into()));
+
+    let capped = solve(&build(4, false), CERT_HEADER_SIZE);
+    assert_eq!(capped.solve.status, SolveStatus::Unsat);
+    assert!(matches!(capped.cert, CertOutcome::BudgetExceeded(_)));
+}
+
+#[test]
+fn certified_root_and_conflict_traces_only_needed_original_clauses() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let x = b.sym_bool("x");
+    let y = b.sym_bool("y");
+    let z = b.sym_bool("z");
+    let xy = b.binary(OP_AND, SORT_BOOL, 1, x, y);
+    let no_xy = b.unary(OP_NOT, SORT_BOOL, 1, xy, 0);
+    let xz = b.binary(OP_AND, SORT_BOOL, 1, x, z);
+    let no_x = b.unary(OP_NOT, SORT_BOOL, 1, x, 0);
+    let solve = |slab: &[u8]| {
+        solve_evbd_certified(
+            slab, 5000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        )
+        .unwrap()
+    };
+    let mut checker = ExternalChecker::try_spawn();
+    for roots in [vec![no_xy, xz, xz, y], vec![no_x, xz]] {
+        let slab = b.finish(&roots);
+        let result = solve(&slab);
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = result.cert else { panic!("expected a root proof") };
+        assert_eq!(art.num_steps, 1);
+        // All IDs fit in one byte. The redundant z and repeated xz are unnecessary.
+        assert_eq!(art.bytes.len(), CERT_HEADER_SIZE + 4 + if roots.len() == 4 { 5 } else { 3 });
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+        }
+    }
+    let model = solve(&b.finish(&[no_xy, xz]));
+    assert_eq!(model.solve.status, SolveStatus::Sat);
+    assert!(matches!(model.cert, CertOutcome::NotApplicable));
+}
+
+#[test]
+fn certified_shift_guard_needs_both_the_overflow_and_in_range_proofs() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // The overflow branch forces all arithmetic inputs to zero. The low
+    // six bits suffice on the other branch only with the proved guard.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let k = b.bv_u64(0x9e37_79b9_7f4a_7c15, 64);
+    let a = b.binary(OP_BMUL, SORT_BV, 64, hot, k);
+    let y = b.binary(OP_BMUL, SORT_BV, 64, a, k);
+    let p = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+    let g = b.binary(OP_BAND, SORT_BV, 64, a, y);
+    let carry = b.binary(OP_BSHL, SORT_BV, 64, g, one);
+    let lhs = b.binary(OP_BADD, SORT_BV, 64, p, carry);
+    let rhs = b.binary(OP_BADD, SORT_BV, 64, a, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |slab: &[u8]| {
+        solve_evbd_certified(
+            slab, 15000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        )
+        .unwrap()
+    };
+    let result = solve(&slab);
+    let CertOutcome::Certified(art) = result.cert else { panic!("missing shift proof") };
+    assert_eq!(art.num_steps, 1 + 2 * 64 - 1);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    for shift in [63, 64] {
+        let value = b.bv_u64(shift, 64);
+        let hit = b.binary(OP_EQ, SORT_BOOL, 1, s, value);
+        let mutant = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+        let model = solve(&b.finish(&[mutant]));
+        assert_eq!(model.solve.status, SolveStatus::Sat);
+        assert!(matches!(model.cert, CertOutcome::NotApplicable));
+    }
+}
+
+#[test]
+fn certified_reassociated_xor_chains_share_parity_proofs() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let a = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, a, 7);
+    let z = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, a, 19);
+    let ay = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+    let yz = b.binary(OP_BXOR, SORT_BV, 64, y, z);
+    let mut lhs = b.binary(OP_BXOR, SORT_BV, 64, ay, z);
+    let mut rhs = b.binary(OP_BXOR, SORT_BV, 64, a, yz);
+    for _ in 0..40 {
+        for side in [&mut lhs, &mut rhs] {
+            let rotated = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, *side, 1);
+            *side = b.binary(OP_BXOR, SORT_BV, 64, *side, rotated);
+        }
+    }
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |s: &[u8], cap| {
+        solve_evbd_certified(s, 15000, true, false, false, 1, CutPlanOptions::default(), cap).unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else { panic!("expected parity proof") };
+    assert!(art.num_steps > 4_000 && art.bytes.len() < 400_000);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    assert!(matches!(solve(&slab, CERT_HEADER_SIZE).cert, CertOutcome::BudgetExceeded(_)));
+    let flipped = b.binary(OP_BXOR, SORT_BV, 64, rhs, a);
+    let mutant = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, flipped);
+    let sat = solve(&b.finish(&[mutant]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
+}
+
+#[test]
+fn certified_mux_xor_lifting_handles_swapped_operands_and_rejects_mutants() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let low = b.sym_bool("low");
+    let high = b.sym_bool("high");
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let mut x = b.sym_bv(&format!("x{i}"), 8);
+        let mut y = b.sym_bv(&format!("y{i}"), 8);
+        if i % 2 != 0 {
+            std::mem::swap(&mut x, &mut y);
+        }
+        rows.push([x, y, b.binary(OP_BXOR, SORT_BV, 8, x, y)]);
+    }
+    for sel in [low, high] {
+        rows = rows.chunks_exact(2).map(|pair| {
+            std::array::from_fn(|j| b.nary(OP_ITE, SORT_BV, 8, 0, &[sel, pair[0][j], pair[1][j]]))
+        }).collect();
+    }
+    let [x, y, z] = rows[0];
+    let xy = b.binary(OP_BXOR, SORT_BV, 8, x, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, xy, z);
+    let slab = b.finish(&[bad]);
+    let solve = |s: &[u8]| {
+        solve_evbd_certified(
+            s, 5000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        ).unwrap()
+    };
+    let result = solve(&slab);
+    assert_eq!(result.solve.fraig_sat_checks, 0);
+    let CertOutcome::Certified(art) = result.cert else { panic!("expected mux proof") };
+    let capped = solve_evbd_certified(
+        &slab, 5000, true, false, false, 1, CutPlanOptions::default(), art.bytes.len(),
+    ).unwrap();
+    let CertOutcome::Certified(tight) = capped.cert else { panic!("overcounted mux lemmas") };
+    assert_eq!(tight.bytes, art.bytes);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    let hit = b.binary(OP_DISTINCT, SORT_BOOL, 1, x, z);
+    let mutant = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+    assert_eq!(solve(&b.finish(&[mutant])).solve.status, SolveStatus::Sat);
+}
+
+#[test]
+fn certified_shift_work_estimate_is_not_a_minimum_proof_size() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // The wide intermediate stays in the canonical clause numbering, but
+    // its gates drop out of the proof when the result is masked to zero.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let wide = b.binary(OP_BMUL, SORT_BV, 64, hot, s);
+    let zero = b.bv_u64(0, 64);
+    let dead = b.binary(OP_BAND, SORT_BV, 64, wide, zero);
+    let x = b.binary(OP_BOR, SORT_BV, 64, hot, dead);
+    let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, hot, 7);
+    let either = b.binary(OP_BXOR, SORT_BV, 64, x, y);
+    let both = b.binary(OP_BAND, SORT_BV, 64, x, y);
+    let carry = b.binary(OP_BSHL, SORT_BV, 64, both, one);
+    let lhs = b.binary(OP_BADD, SORT_BV, 64, either, carry);
+    let rhs = b.binary(OP_BADD, SORT_BV, 64, x, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |cap| {
+        solve_evbd_certified(&slab, 5000, false, false, false, 1, CutPlanOptions::default(), cap)
+            .unwrap()
+    };
+    let CertOutcome::Certified(full) = solve(DEFAULT_CERT_MAX_BYTES).cert else { panic!() };
+    let cap = full.num_vars as usize * 32;
+    assert!(full.bytes.len() <= cap);
+    let CertOutcome::Certified(tight) = solve(cap).cert else { panic!() };
+    assert_eq!(tight.bytes, full.bytes);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &tight.bytes).unwrap();
+    }
+}

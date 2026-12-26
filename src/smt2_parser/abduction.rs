@@ -216,6 +216,26 @@ pub fn abduce_guard(
     };
     let result = (|| -> Proof<()> {
         p.load(base_smt2)?;
+        // Finding a model for a large arithmetic base can cost more
+        // than checking a guard. Give CDCL corresponding low bits
+        // together so carries propagate across words early. Only boost
+        // inputs already in the base CNF, without lowering unused terms.
+        let ctx = &mut p.sess.ctx;
+        if ctx.solver.sat.num_vars() >= 1024 {
+            let mut bits = Vec::new();
+            for (_, term) in &ctx.declared {
+                if let TermVal::Bv(word) = term {
+                    for (bit, &sig) in word.bits.iter().enumerate() {
+                        if let Some(lit) = ctx.solver.lowerer.try_cached_lit(sig) {
+                            bits.push((bit, lit.var()));
+                        }
+                    }
+                }
+            }
+            bits.sort_by_key(|&(bit, _)| bit);
+            let vars: Vec<_> = bits.into_iter().map(|(_, v)| v).collect();
+            ctx.solver.sat.focus_vars(&vars);
+        }
         if !p.sat(&[])? {
             out.status = "vacuous";
             return Ok(());
@@ -654,13 +674,34 @@ pub fn abduce_invariant(req: &AbduceInvariantRequest) -> Result<AbduceInvariantR
             if !active.is_empty() {
                 out.rounds += 1;
             }
-            let next = p.and(active.iter().map(|c| c.next));
-            let Some(model) = p.probe(&[now, exit.inv(), step, next.inv()], |s| {
-                s.ctx.eval_all_nodes_from_sat()
-            })?
-            else {
-                break now;
+            // Keep the whole current-state hypothesis in every probe.
+            // For a small remaining set of wide predicates, checking
+            // pairs of conclusions avoids a costly disjunction of
+            // arithmetic failures. The round succeeds only if *every*
+            // group holds. A witness restarts elimination on the weaker
+            // hypothesis. Certification still proves the full conjunction.
+            let split = (3..=8).contains(&active.len())
+                && req.phi_vars.iter().any(|v| v.width >= 32)
+                && p.sess.ctx.ack_sites.is_empty();
+            let mut check = |group: &[Predicate]| {
+                let next = p.and(group.iter().map(|c| c.next));
+                p.probe(&[now, exit.inv(), step, next.inv()], |s| {
+                    s.ctx.eval_all_nodes_from_sat()
+                })
             };
+            let witness = if split {
+                let mut found = None;
+                for group in active.chunks(2) {
+                    found = check(group)?;
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            } else {
+                check(&active)?
+            };
+            let Some(model) = witness else { break now };
             let old = active.len();
             active.retain(|c| model[c.next.node()] ^ c.next.is_inv());
             if active.len() == old {
