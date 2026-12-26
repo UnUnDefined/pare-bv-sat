@@ -7,6 +7,7 @@
 
 mod affine;
 mod input_tree;
+mod lanes;
 mod parity;
 
 use std::collections::hash_map::Entry;
@@ -657,7 +658,7 @@ enum SymWires {
     Bv(Vec<Option<i32>>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GateDef {
     Input,
     And(i32, i32),
@@ -719,6 +720,36 @@ struct CanonicalCnf {
 }
 
 impl CanonicalCnf {
+    /// Decompose a disequality into XOR outputs and the ANDs joining their
+    /// negations. A repeated gate is propagated only once. Check polarity
+    /// on every edge, even if its variable has already been seen.
+    fn xor_miter(&self, root: i32) -> Option<(Vec<usize>, Vec<usize>)> {
+        let mut pending = vec![-root];
+        let mut joins = Vec::new();
+        let mut outputs = Vec::new();
+        let mut seen = vec![false; self.gates.len()];
+        while let Some(lit) = pending.pop() {
+            let v = lit.unsigned_abs() as usize;
+            match self.gates[v] {
+                GateDef::And(a, b) if lit > 0 => {
+                    if !seen[v] {
+                        pending.extend([a, b]);
+                        joins.push(v);
+                    }
+                }
+                GateDef::Xor(..) if lit < 0 => {
+                    if !seen[v] {
+                        outputs.push(v);
+                    }
+                }
+                _ => return None,
+            }
+            seen[v] = true;
+        }
+        joins.sort_unstable();
+        Some((outputs, joins))
+    }
+
     /// Try one RUP step before building watch lists. A positive AND forces both
     /// inputs, and those literals may in turn imply a forbidden conjunction.
     fn root_conflict(&self) -> Option<Vec<u64>> {
@@ -1815,6 +1846,7 @@ pub(crate) fn solve_evbd_certified_cached(
         Some(lrat)
     } else {
         parity::prove(&cnf, cert_max_bytes, deadline)
+            .or_else(|| lanes::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {

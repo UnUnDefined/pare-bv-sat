@@ -346,26 +346,11 @@ pub(super) fn prove(
             _ => splitmix64(&mut seed),
         };
     }
-    // A negative AND tree asserting that at least one XOR differs.
-    let mut pending = vec![-root];
-    let mut seen = vec![0; n + 1];
-    let mut joins = Vec::new();
-    let mut goals = Vec::new();
-    while let Some(lit) = pending.pop() {
-        let v = lit.unsigned_abs() as usize;
-        if seen[v] == lit {
-            continue;
-        }
-        seen[v] = lit;
-        match cnf.gates[v] {
-            GateDef::And(a, b) if lit > 0 => {
-                pending.extend([a, b]);
-                joins.push(v);
-            }
-            GateDef::Xor(..) if lit < 0 && sig[v] == 0 => goals.push([0, 0, v]),
-            _ => return None,
-        }
+    let (outputs, joins) = cnf.xor_miter(root)?;
+    if outputs.iter().any(|&v| sig[v] != 0) {
+        return None;
     }
+    let goals: Vec<_> = outputs.into_iter().map(|v| [0, 0, v]).collect();
     let mut proof = LratState::new(n, cnf.num_clauses, budget);
     let mut done: FxMap<Goal, Fact> = FxMap::default();
     // Explicit postorder avoids recursion on deep chains. Each subgoal
@@ -435,7 +420,6 @@ pub(super) fn prove(
     for g in goals {
         hints.push(done[&g].ids[0]);
     }
-    joins.sort_unstable();
     for v in joins {
         hints.push(cnf.first_cid[v] + 2);
     }

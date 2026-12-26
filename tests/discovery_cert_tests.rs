@@ -1637,6 +1637,58 @@ fn certified_sparse_xor_prefix_excludes_only_proved_selectors() {
 }
 
 #[test]
+fn certified_simd_lanes_preserve_aliases_and_reject_one_bad_bit() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    for width in [8, 16, 32, 64, 256] {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let y = b.sym_bv("y", width);
+        let z = b.sym_bv("z", width);
+        let xy = b.binary(OP_BXOR, SORT_BV, width, x, y);
+        let yz = b.binary(OP_BXOR, SORT_BV, width, y, z);
+        let lhs = b.binary(OP_BXOR, SORT_BV, width, xy, z);
+        let rhs = b.binary(OP_BXOR, SORT_BV, width, x, yz);
+        let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        let slab = b.finish(&[bad]);
+        let solve = |slab: &[u8], cap| {
+            solve_evbd_certified(
+                slab,
+                5000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                cap,
+            )
+            .unwrap()
+        };
+        let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+        let CertOutcome::Certified(art) = result.cert else {
+            panic!("missing SIMD proof")
+        };
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        // All lanes replay one template. Only the final root step is shared.
+        assert!(art.num_steps > u64::from(width));
+        assert_eq!((art.num_steps - 1) % u64::from(width), 0);
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+        }
+        let one = b.bv_u64(1, width);
+        let changed = b.binary(OP_BXOR, SORT_BV, width, rhs, one);
+        let bug = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+        let mutant = solve(&b.finish(&[bug]), DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(mutant.solve.status, SolveStatus::Sat);
+        assert!(matches!(mutant.cert, CertOutcome::NotApplicable));
+    }
+}
+
+#[test]
 fn dense_decoder_parity_cuts_preserve_cancellation_and_the_last_selector() {
     use pare_bv_sat::bindag::*;
     use pare_bv_sat::bv_cert::solve_evbd_certified;
