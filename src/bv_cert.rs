@@ -8,6 +8,7 @@
 mod input_tree;
 mod parity;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
@@ -878,12 +879,13 @@ impl CanonicalBitBlaster {
                     return Wire::Const(false);
                 }
                 let key = if la < lb { (la, lb) } else { (lb, la) };
-                if let Some(&v) = self.and_cache.get(&key) {
-                    return Wire::Lit(v);
-                }
-                let (x, y) = key;
-                let z = self.next_var_with(GateDef::And(x, y));
-                self.and_cache.insert(key, z);
+                let z = match self.and_cache.entry(key) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        slot.insert(self.gates.len() as i32);
+                        self.next_var_with(GateDef::And(key.0, key.1))
+                    }
+                };
                 Wire::Lit(z)
             }
         }
@@ -909,12 +911,13 @@ impl CanonicalBitBlaster {
                 let va = la.abs();
                 let vb = lb.abs();
                 let key = if va < vb { (va, vb) } else { (vb, va) };
-                if let Some(&v) = self.xor_cache.get(&key) {
-                    return Wire::Lit(if flip { -v } else { v });
-                }
-                let (x, y) = key;
-                let z = self.next_var_with(GateDef::Xor(x, y));
-                self.xor_cache.insert(key, z);
+                let z = match self.xor_cache.entry(key) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        slot.insert(self.gates.len() as i32);
+                        self.next_var_with(GateDef::Xor(key.0, key.1))
+                    }
+                };
                 Wire::Lit(if flip { -z } else { z })
             }
         }
@@ -968,11 +971,13 @@ impl CanonicalBitBlaster {
             (false, t1, e1)
         };
         let key = (c_pos, t_norm, e_norm);
-        if let Some(&v) = self.ite_cache.get(&key) {
-            return Wire::Lit(if flip { -v } else { v });
-        }
-        let z = self.next_var_with(GateDef::Ite(c_pos, t_norm, e_norm));
-        self.ite_cache.insert(key, z);
+        let z = match self.ite_cache.entry(key) {
+            Entry::Occupied(slot) => *slot.get(),
+            Entry::Vacant(slot) => {
+                slot.insert(self.gates.len() as i32);
+                self.next_var_with(GateDef::Ite(c_pos, t_norm, e_norm))
+            }
+        };
         Wire::Lit(if flip { -z } else { z })
     }
 
@@ -1222,11 +1227,18 @@ fn bitblast_pure_bv_evbd(
         live[r] = true;
     }
     let mut children = Vec::with_capacity(8);
+    let mut mux_bits = 0usize;
+    let mut xor_bits = 0usize;
     for i in (0..dag.num_nodes).rev() {
         if !live[i] {
             continue;
         }
         let n = dag.node(i);
+        match n.op {
+            OP_ITE => mux_bits = mux_bits.saturating_add(usize::from(n.width)),
+            OP_BXOR => xor_bits = xor_bits.saturating_add(usize::from(n.width)),
+            _ => {}
+        }
         dag.fill_children(n, &mut children);
         for &c in &children {
             live[c] = true;
@@ -1235,6 +1247,13 @@ fn bitblast_pure_bv_evbd(
 
     // 2. Forward canonical bit-blasting in node order `0..num_nodes`.
     let mut bb = CanonicalBitBlaster::new();
+    // Upper estimates from live word operations. Cap speculative storage
+    // since constant propagation can discard most of a wide operation.
+    bb.ite_cache.reserve(mux_bits.min(48 * 1024));
+    bb.xor_cache.reserve(xor_bits.min(48 * 1024));
+    let capacity = mux_bits.saturating_add(xor_bits).min(64 * 1024);
+    bb.gates.reserve(capacity);
+    bb.first_cid.reserve(capacity);
     let mut vals: Vec<Option<Val>> = vec![None; dag.num_nodes];
     let mut sym_vals: HashMap<u32, Val> = HashMap::new();
     let mut sym_order: Vec<u32> = Vec::new();
@@ -2500,3 +2519,22 @@ fn run_certified_fraig(
 }
 
 
+
+
+#[test]
+fn canonical_cache_hits_preserve_polarity_and_original_ids() {
+    let mut bb = CanonicalBitBlaster::new();
+    let x = Wire::Lit(bb.next_var());
+    let y = Wire::Lit(bb.next_var());
+    let c = Wire::Lit(bb.next_var());
+    let a = bb.mk_and(x, y);
+    let b = bb.mk_xor(x, y);
+    let m = bb.mk_ite(c, x, y);
+    assert_eq!(bb.mk_and(y, x), a);
+    assert_eq!(bb.mk_xor(y, x.not()), b.not());
+    assert_eq!(bb.mk_ite(c.not(), y, x), m);
+    assert_eq!(bb.mk_ite(c, x.not(), y.not()), m.not());
+    assert_eq!(bb.num_vars, 6);
+    assert_eq!(bb.first_cid, [0, 1, 1, 1, 1, 4, 8]);
+    assert_eq!(bb.num_clauses, 13);
+}
