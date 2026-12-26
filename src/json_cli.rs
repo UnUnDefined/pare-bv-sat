@@ -596,6 +596,7 @@ pub(crate) fn format_solve_result_json(
         m.insert("cuts".to_string(), Json::Array(cuts_json));
         let plan_json: Vec<Json> = res.cut_plan.into_iter().map(Json::Str).collect();
         m.insert("cut_plan".to_string(), Json::Array(plan_json));
+        m.insert("cut_plan_capped".to_string(), Json::Bool(res.cut_plan_capped));
     }
     if produce_model && res.status == crate::sat::SolveStatus::Sat {
         let mut model_map = BTreeMap::new();
@@ -637,6 +638,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
             m.insert("evbd_v1".to_string(), Json::Bool(true));
+            m.insert("cut_plan_hard_cap".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
                 "default_threads".to_string(),
@@ -971,13 +973,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .map(|n| n as usize)
                 .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
-            let mut cut_opts = crate::smt2_parser::CutPlanOptions::default();
-            if let Some(v) = obj.get("coalesce_lane_group") {
-                cut_opts.coalesce_lane_group = v.as_u64()? as usize;
-            }
-            if let Some(v) = obj.get("coalesce_max_steps") {
-                cut_opts.coalesce_max_steps = v.as_u64()? as usize;
-            }
+            let cut_opts = parse_cut_plan_options(obj)?;
 
             let res = crate::smt2_parser::solve_smt2_with_options(
                 smt2,
@@ -1045,13 +1041,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .map(|n| n as usize)
                 .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
-            let mut cut_opts = crate::smt2_parser::CutPlanOptions::default();
-            if let Some(v) = obj.get("coalesce_lane_group") {
-                cut_opts.coalesce_lane_group = v.as_u64()? as usize;
-            }
-            if let Some(v) = obj.get("coalesce_max_steps") {
-                cut_opts.coalesce_max_steps = v.as_u64()? as usize;
-            }
+            let cut_opts = parse_cut_plan_options(obj)?;
             let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
 
             let res = crate::bindag::solve_evbd_with_options(
@@ -1460,6 +1450,29 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
         }
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+fn parse_cut_plan_options(
+    obj: &BTreeMap<String, Json>,
+) -> Result<crate::smt2_parser::CutPlanOptions, String> {
+    let mut cut_opts = crate::smt2_parser::CutPlanOptions::default();
+    if let Some(v) = obj.get("coalesce_lane_group") {
+        cut_opts.coalesce_lane_group = usize::try_from(v.as_u64()?)
+            .map_err(|_| "coalesce_lane_group out of range".to_string())?;
+    }
+    if let Some(v) = obj.get("coalesce_max_steps") {
+        cut_opts.coalesce_max_steps = usize::try_from(v.as_u64()?)
+            .map_err(|_| "coalesce_max_steps out of range".to_string())?;
+    }
+    if let Some(v) = obj.get("hard_max_cut_steps") {
+        cut_opts.hard_max_cut_steps = usize::try_from(v.as_u64()?)
+            .map_err(|_| "hard_max_cut_steps out of range".to_string())?;
+    }
+    if let Some(v) = obj.get("max_cut_plan_bytes") {
+        cut_opts.max_cut_plan_bytes = usize::try_from(v.as_u64()?)
+            .map_err(|_| "max_cut_plan_bytes out of range".to_string())?;
+    }
+    Ok(cut_opts)
 }
 
 fn sessions() -> &'static std::sync::Mutex<std::collections::HashMap<u64, crate::smt2_parser::Smt2Session>> {
