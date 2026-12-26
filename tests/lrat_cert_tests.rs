@@ -871,4 +871,31 @@ fn lrat_3tier_lbd_and_periodic_inprocessing_strict_check() {
         .unwrap_or_else(|e| panic!("3-tier LBD + periodic inprocessing LRAT check failed: {e}"));
 }
 
-
+#[test]
+fn vivify_false_literal_with_another_clause_literal_in_its_reason() {
+    let [a, b, c, x] = [0, 1, 2, 3].map(Lit::pos);
+    for via in [c, c.neg()] {
+        // Vivifying (a | b | c) decides !a, implying x -> (+/-c) -> !b.
+        // The RUP check for (a | c) already assumes !c, so replaying that
+        // chain directly would conflict early or encounter a satisfied hint.
+        let orig = [
+            vec![a, b, c],
+            vec![a, x],
+            vec![x.neg(), via],
+            vec![via.neg(), b.neg()],
+            vec![c.neg()],
+            vec![a.neg()],
+        ];
+        let mut sat = SatSolver::with_capacity(4, orig.len());
+        sat.reserve_vars(4);
+        sat.enable_lrat(orig.len() as u64, DEFAULT_CERT_MAX_BYTES);
+        for (i, cl) in orig[..4].iter().enumerate() {
+            assert!(sat.add_orig_clause_lrat(i as u64 + 1, cl));
+        }
+        assert!(sat.vivify_lrat(1, true, None));
+        assert!(sat.add_orig_clause_lrat(5, &orig[4]));
+        assert!(!sat.add_orig_clause_lrat(6, &orig[5]));
+        let cert = sat.take_lrat().unwrap().into_cert([0; 32]).unwrap();
+        check_raw_lrat(4, &orig, &cert).unwrap();
+    }
+}
