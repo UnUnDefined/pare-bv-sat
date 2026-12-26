@@ -22,7 +22,7 @@ pub enum ModelVal {
     BvHex(String),
 }
 
-/// Controls wave-leveled lane coalescing in `build_cut_plan`.
+/// Controls wave-leveled lane coalescing and opt-in hard step/byte caps in `build_cut_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CutPlanOptions {
     /// Max independent wide (`>= 32`-bit) lane cuts to coalesce into one wave script.
@@ -32,6 +32,17 @@ pub struct CutPlanOptions {
     /// Optional soft cap on total cut-plan lemma scripts (`0` = auto). When `> 0`, widens lane
     /// grouping as needed to stay near this step budget.
     pub coalesce_max_steps: usize,
+    /// Opt-in hard upper bound on total emitted `cut_plan` steps (including the final reduced
+    /// goal). Default: `0` (legacy unbounded behavior). When `> 0`, strictly guarantees
+    /// `cut_plan.len() <= hard_max_cut_steps` via O(N+E) wave leveling, wave striding/packing,
+    /// and frontier abstraction before SMT-LIB2 string serialization (or cleanly returns an
+    /// empty `cut_plan` with `cut_plan_capped = true` if no valid plan can fit, e.g. cap == 1).
+    pub hard_max_cut_steps: usize,
+    /// Opt-in hard total byte budget across all emitted `cut_plan` SMT-LIB2 scripts combined.
+    /// Default: `0` (unlimited). When `> 0`, aborts string serialization immediately once the
+    /// cumulative byte count would exceed `max_cut_plan_bytes`, returning `cut_plan = []` and
+    /// `cut_plan_capped = true`.
+    pub max_cut_plan_bytes: usize,
 }
 
 impl Default for CutPlanOptions {
@@ -39,6 +50,8 @@ impl Default for CutPlanOptions {
         Self {
             coalesce_lane_group: 1,
             coalesce_max_steps: 0,
+            hard_max_cut_steps: 0,
+            max_cut_plan_bytes: 0,
         }
     }
 }
@@ -73,6 +86,9 @@ pub struct Smt2SolveResult {
     /// bottom-up symbol substitution so a second solver (Bitwuzla/Yices2) can verify all
     /// sub-lemmas independently (even in parallel) with zero trust in `pare-bv-sat`.
     pub cut_plan: Vec<String>,
+    /// `true` when an opt-in hard cut-plan cap (`hard_max_cut_steps` or `max_cut_plan_bytes`)
+    /// triggered wave striding or early abort of `cut_plan` serialization.
+    pub cut_plan_capped: bool,
     pub reason: Option<String>,
 }
 
@@ -2964,6 +2980,7 @@ pub fn solve_smt2_with_options(
             dead_defs_sliced: 0,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
+            cut_plan_capped: false,
             reason: last.reason,
         });
     }
@@ -3189,6 +3206,7 @@ pub fn solve_smt2_with_options(
                     dead_defs_sliced,
                     cuts: Vec::new(),
                     cut_plan: Vec::new(),
+                    cut_plan_capped: false,
                     reason: Some("timeout during parsing/lowering".to_string()),
                 });
             }
@@ -3208,6 +3226,7 @@ pub fn solve_smt2_with_options(
             dead_defs_sliced,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
+            cut_plan_capped: false,
             reason: None,
         });
     }
@@ -3234,6 +3253,7 @@ pub fn solve_smt2_with_options(
             dead_defs_sliced,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
+            cut_plan_capped: false,
             reason: if status == SolveStatus::Unknown {
                 Some("timeout".to_string())
             } else {
@@ -3258,13 +3278,13 @@ pub fn solve_smt2_with_options(
         BTreeMap::new()
     };
 
-    let (cuts, cut_plan) =
+    let (cuts, cut_plan, cut_plan_capped) =
         if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2 && ctx.ack_sites.is_empty() {
             let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
-            let plan = build_cut_plan(active_cmds, &c, cut_opts);
-            (c, plan)
+            let (plan, capped) = build_cut_plan(active_cmds, &c, cut_opts);
+            (c, plan, capped)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), false)
         };
 
     Ok(Smt2SolveResult {
@@ -3278,6 +3298,7 @@ pub fn solve_smt2_with_options(
         dead_defs_sliced,
         cuts,
         cut_plan,
+        cut_plan_capped,
         reason: if res.status == SolveStatus::Unknown {
             Some("timeout".to_string())
         } else {
@@ -3736,24 +3757,31 @@ fn collect_coi_def_names(
 /// Build a pruned, coalesced, self-contained, symbol-substituted SMT-LIB2 cut plan
 /// `[lemma_0, ..., reduced_goal]` from bottom-up untrusted cuts `cuts`.
 ///
-/// - Each emitted SMT-LIB2 script contains ONLY the minimal backward COI of its target `(lhs, rhs)`
-///   with all earlier proved `rhs -> lhs` substitutions already applied; cuts whose bodies become
-///   syntactically identical after earlier substitutions are pruned for free.
-/// - Independent narrow cuts (`width <= 16`, e.g. 64×8-bit AVX-512 lanes) with small COIs are
-///   coalesced (up to 8 per batch, COI budget `<= 64` defs) into a single `(or (distinct ...) ...)`
-///   sub-query to slash solver round-trip overhead on 512/1024-bit proofs, while wide arithmetic
-///   cuts (`width > 16`) remain isolated 1-per-script to preserve full lane-isolation speedup.
-/// - Every script is 100% self-contained and verifiable in parallel with zero trust in `pare-bv-sat`.
-fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOptions) -> Vec<String> {
+/// Returns `(cut_plan, cut_plan_capped)`:
+/// - Legacy mode (`hard_max_cut_steps == 0 && max_cut_plan_bytes == 0`): preserves legacy
+///   unbounded wave-coalesced behavior with `cut_plan_capped = false`.
+/// - Opt-in hard-capped mode (`hard_max_cut_steps > 0 || max_cut_plan_bytes > 0`): uses O(N+E)
+///   topological wave leveling, syntactic pre-pruning, wave striding + quota packing, shared
+///   proved-frontier abstraction, and streaming byte-budget checks (serializing the final
+///   reduced step first so uncompactable queries abort in milliseconds).
+fn build_cut_plan(
+    active_cmds: &[Sexp<'_>],
+    cuts: &[CutLemma],
+    opts: CutPlanOptions,
+) -> (Vec<String>, bool) {
     if cuts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
+    }
+    // Any valid cut_plan needs at least 2 steps (1 lemma + 1 final reduced goal).
+    if opts.hard_max_cut_steps == 1 {
+        return (Vec::new(), true);
     }
 
     let mut decl_order: Vec<String> = Vec::new();
     let mut decl_cmds: HashMap<String, String> = HashMap::new();
     let mut macro_cmds: HashMap<String, (String, OwnedSexp)> = HashMap::new();
     let mut def_order: Vec<String> = Vec::new();
-    let mut defs: HashMap<String, (OwnedSexp, OwnedSexp)> = HashMap::new();
+    let mut defs: HashMap<String, (OwnedSexp, OwnedSexp)> = HashMap::with_capacity(active_cmds.len());
     let mut pre_asserts: Vec<OwnedSexp> = Vec::new();
     let mut goal_asserts: Vec<OwnedSexp> = Vec::new();
 
@@ -3842,6 +3870,92 @@ fn build_cut_plan(active_cmds: &[Sexp<'_>], cuts: &[CutLemma], opts: CutPlanOpti
     )
 }
 
+/// O(N + E) topological wave leveling over `def_order`.
+/// Guarantees every cut in wave `w` only depends on cuts in waves `< w`, so cuts within the
+/// same wave are mutually independent.
+fn compute_cut_waves_topo(
+    def_order: &[String],
+    defs: &HashMap<String, (OwnedSexp, OwnedSexp)>,
+    macro_cmds: &HashMap<String, (String, OwnedSexp)>,
+    cuts: &[CutLemma],
+) -> Vec<usize> {
+    let num_defs = def_order.len();
+    let mut def_to_id: HashMap<&str, usize> = HashMap::with_capacity(num_defs);
+    for (id, name) in def_order.iter().enumerate() {
+        def_to_id.insert(name.as_str(), id);
+    }
+
+    let mut rhs_to_cuts: Vec<Vec<usize>> = vec![Vec::new(); num_defs];
+    for (cidx, cut) in cuts.iter().enumerate() {
+        if let Some(&rid) = def_to_id.get(cut.rhs.as_str()) {
+            rhs_to_cuts[rid].push(cidx);
+        }
+    }
+
+    let mut out_wave = vec![0usize; num_defs];
+    let mut cut_waves = vec![0usize; cuts.len()];
+    let mut syms: Vec<&str> = Vec::with_capacity(32);
+    let mut macro_stack: Vec<&OwnedSexp> = Vec::new();
+    let mut seen_macros: HashSet<&str> = HashSet::new();
+
+    for (id, name) in def_order.iter().enumerate() {
+        let mut w = 0usize;
+        if let Some((_, body)) = defs.get(name.as_str()) {
+            syms.clear();
+            collect_owned_syms(body, &mut syms);
+            if !macro_cmds.is_empty() {
+                seen_macros.clear();
+                let mut i = 0;
+                while i < syms.len() {
+                    let s = syms[i];
+                    i += 1;
+                    if let Some(&dep_id) = def_to_id.get(s) {
+                        if dep_id < id {
+                            w = w.max(out_wave[dep_id]);
+                        }
+                    } else if let Some((_, mbody)) = macro_cmds.get(s) {
+                        if seen_macros.insert(s) {
+                            macro_stack.clear();
+                            macro_stack.push(mbody);
+                            while let Some(cur) = macro_stack.pop() {
+                                match cur {
+                                    OwnedSexp::Atom(a) | OwnedSexp::Quoted(a) => syms.push(a.as_str()),
+                                    OwnedSexp::List(v) => macro_stack.extend(v.iter()),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &s in &syms {
+                    if let Some(&dep_id) = def_to_id.get(s) {
+                        if dep_id < id {
+                            w = w.max(out_wave[dep_id]);
+                        }
+                    }
+                }
+            }
+        }
+        if rhs_to_cuts[id].is_empty() {
+            out_wave[id] = w;
+        } else {
+            let mut max_cw = w;
+            for &cidx in &rhs_to_cuts[id] {
+                let lhs_w = def_to_id
+                    .get(cuts[cidx].lhs.as_str())
+                    .map(|&lid| out_wave[lid])
+                    .unwrap_or(0);
+                let cw = w.max(lhs_w);
+                cut_waves[cidx] = cw;
+                max_cw = max_cw.max(cw);
+            }
+            out_wave[id] = max_cw + 1;
+        }
+    }
+
+    cut_waves
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cut_plan_from_parts(
     decl_order: &[String],
@@ -3853,28 +3967,38 @@ pub(crate) fn build_cut_plan_from_parts(
     goal_asserts: &[OwnedSexp],
     cuts: &[CutLemma],
     opts: CutPlanOptions,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     if cuts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
+    }
+    if opts.hard_max_cut_steps == 1 {
+        return (Vec::new(), true);
     }
 
-    // Topological wave leveling: group independent cuts across lanes into the same wave
-    // even when SSA defines lanes sequentially (`stage1_lane0, stage2_lane0, stage1_lane1, ...`).
-    // Guarantees every wave only depends on strictly earlier waves while maximizing coalescing!
-    let mut rhs_to_wave: HashMap<&str, usize> = HashMap::with_capacity(cuts.len());
-    let mut cut_waves: Vec<(usize, usize)> = Vec::with_capacity(cuts.len());
-    let empty_subst: HashMap<String, String> = HashMap::new();
-    for (idx, cut) in cuts.iter().enumerate() {
-        let coi = collect_coi_def_names(&[cut.lhs.as_str(), cut.rhs.as_str()], &defs, &empty_subst);
-        let mut wave = 0usize;
-        for sym in &coi {
-            if let Some(&prev_w) = rhs_to_wave.get(sym.as_str()) {
-                wave = wave.max(prev_w + 1);
-            }
-        }
-        rhs_to_wave.insert(cut.rhs.as_str(), wave);
-        cut_waves.push((wave, idx));
+    // O(N + E) topological wave leveling across independent lanes.
+    let wave_of_cut = compute_cut_waves_topo(def_order, defs, macro_cmds, cuts);
+
+    if opts.hard_max_cut_steps > 0 || opts.max_cut_plan_bytes > 0 {
+        return build_cut_plan_hard_capped(
+            decl_order,
+            decl_cmds,
+            macro_cmds,
+            def_order,
+            defs,
+            pre_asserts,
+            goal_asserts,
+            cuts,
+            &wave_of_cut,
+            opts,
+        );
     }
+
+    // Legacy unbounded behavior (100% backwards-compatible default when hard caps are 0).
+    let mut cut_waves: Vec<(usize, usize)> = wave_of_cut
+        .iter()
+        .enumerate()
+        .map(|(idx, &w)| (w, idx))
+        .collect();
     cut_waves.sort_unstable();
 
     let mut subst: HashMap<String, String> = HashMap::new();
@@ -3967,9 +4091,7 @@ pub(crate) fn build_cut_plan_from_parts(
         let (Some((_, body_l)), Some((_, body_r))) = (defs.get(&l), defs.get(&r)) else {
             continue;
         };
-        let rew_l = subst_owned(body_l, &subst, &empty_bound);
-        let rew_r = subst_owned(body_r, &subst, &empty_bound);
-        if rew_l == rew_r {
+        if sexp_eq_mod_subst_owned(body_l, body_r, &subst, &empty_bound) {
             // Syntactically identical after earlier cuts — prune redundant lemma for free!
             if !batch_goals.is_empty() {
                 flush_batch(
@@ -4071,7 +4193,7 @@ pub(crate) fn build_cut_plan_from_parts(
     );
 
     if plan.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     // Final reduced goal with ALL cut substitutions applied!
@@ -4090,7 +4212,429 @@ pub(crate) fn build_cut_plan_from_parts(
         &reduced_goals,
     );
     plan.push(final_script);
-    plan
+    (plan, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cut_plan_hard_capped(
+    decl_order: &[String],
+    decl_cmds: &HashMap<String, String>,
+    macro_cmds: &HashMap<String, (String, OwnedSexp)>,
+    def_order: &[String],
+    defs: &HashMap<String, (OwnedSexp, OwnedSexp)>,
+    pre_asserts: &[OwnedSexp],
+    goal_asserts: &[OwnedSexp],
+    cuts: &[CutLemma],
+    wave_of_cut: &[usize],
+    opts: CutPlanOptions,
+) -> (Vec<String>, bool) {
+    let lemma_budget = if opts.hard_max_cut_steps > 0 {
+        opts.hard_max_cut_steps - 1
+    } else {
+        usize::MAX
+    };
+    let max_bytes = if opts.max_cut_plan_bytes > 0 {
+        Some(opts.max_cut_plan_bytes)
+    } else {
+        None
+    };
+
+    // Group valid cuts by topological wave (sorted ascending by wave, then cut index).
+    let mut wave_pairs_idx: Vec<(usize, usize)> = wave_of_cut
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| {
+            defs.contains_key(cuts[idx].lhs.as_str()) && defs.contains_key(cuts[idx].rhs.as_str())
+        })
+        .map(|(idx, &w)| (w, idx))
+        .collect();
+    if wave_pairs_idx.is_empty() {
+        return (Vec::new(), false);
+    }
+    wave_pairs_idx.sort_unstable();
+
+    let mut raw_waves: Vec<Vec<usize>> = Vec::new();
+    let mut cur_w = usize::MAX;
+    for (w, idx) in wave_pairs_idx {
+        if w != cur_w {
+            raw_waves.push(Vec::new());
+            cur_w = w;
+        }
+        raw_waves.last_mut().unwrap().push(idx);
+    }
+
+    // Dry-run syntactic classification (zero SMT-LIB2 string allocation) to identify semantic waves.
+    let empty_bound: HashSet<&str> = HashSet::new();
+    let mut dry_subst: HashMap<&str, &str> = HashMap::with_capacity(cuts.len());
+    let mut semantic_wave_indices: Vec<usize> = Vec::new();
+    for (w_idx, wave_cuts) in raw_waves.iter().enumerate() {
+        let mut has_semantic = false;
+        for &cidx in wave_cuts {
+            let l = resolve_subst_ref(&dry_subst, cuts[cidx].lhs.as_str());
+            let r = resolve_subst_ref(&dry_subst, cuts[cidx].rhs.as_str());
+            if l == r {
+                continue;
+            }
+            let (Some((_, bl)), Some((_, br))) = (defs.get(l), defs.get(r)) else {
+                continue;
+            };
+            if !sexp_eq_mod_subst_ref(bl, br, &dry_subst, &empty_bound) {
+                has_semantic = true;
+            }
+            dry_subst.insert(r, l);
+        }
+        if has_semantic {
+            semantic_wave_indices.push(w_idx);
+        }
+    }
+
+    if semantic_wave_indices.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    // Wave striding when semantic waves exceed `lemma_budget`: pick evenly spaced waves,
+    // ALWAYS retaining the final semantic wave so the top-level miter frontier collapses cleanly.
+    let mut strided = false;
+    let keep_wave_set: HashSet<usize> = if semantic_wave_indices.len() > lemma_budget {
+        strided = true;
+        let s_len = semantic_wave_indices.len();
+        let stride = s_len.div_ceil(lemma_budget);
+        semantic_wave_indices
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| (s_len - 1 - k) % stride == 0)
+            .map(|(_, &w_idx)| w_idx)
+            .collect()
+    } else {
+        semantic_wave_indices.iter().copied().collect()
+    };
+
+    // Phase 1: Real planning pass over selected waves (pure `&str` references, zero serialization).
+    // Only proved cuts and true syntactic consequences enter `subst`, guaranteeing 100% soundness
+    // and acceptance by zero-trust `cut_verify.py`.
+    let can_abstract = pre_asserts.is_empty() && macro_cmds.is_empty();
+    let mut subst: HashMap<&str, &str> = HashMap::with_capacity(cuts.len());
+    let mut proved_reps: HashSet<&str> = HashSet::new();
+
+    struct PlannedWave<'a> {
+        syntactic_before: Vec<(&'a str, &'a str)>,
+        pairs: Vec<(&'a str, &'a str, usize)>,
+    }
+
+    let mut planned_waves: Vec<PlannedWave<'_>> = Vec::with_capacity(keep_wave_set.len());
+    let mut pending_syntactic: Vec<(&str, &str)> = Vec::new();
+
+    for (w_idx, wave_cuts) in raw_waves.iter().enumerate() {
+        if !keep_wave_set.contains(&w_idx) {
+            // Unselected wave: apply ONLY free syntactic collapses modulo already-proved cuts.
+            for &cidx in wave_cuts {
+                let l = resolve_subst_ref(&subst, cuts[cidx].lhs.as_str());
+                let r = resolve_subst_ref(&subst, cuts[cidx].rhs.as_str());
+                if l == r {
+                    continue;
+                }
+                let (Some((_, bl)), Some((_, br))) = (defs.get(l), defs.get(r)) else {
+                    continue;
+                };
+                if sexp_eq_mod_subst_ref(bl, br, &subst, &empty_bound) {
+                    subst.insert(r, l);
+                    pending_syntactic.push((l, r));
+                    if can_abstract && !is_range_narrowing_body(bl) {
+                        proved_reps.insert(l);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut active: Vec<(&str, &str, usize)> = Vec::new();
+        let mut seen_r: HashSet<&str> = HashSet::new();
+        for &cidx in wave_cuts {
+            let l = resolve_subst_ref(&subst, cuts[cidx].lhs.as_str());
+            let r = resolve_subst_ref(&subst, cuts[cidx].rhs.as_str());
+            if l == r {
+                continue;
+            }
+            let (Some((_, bl)), Some((_, br))) = (defs.get(l), defs.get(r)) else {
+                continue;
+            };
+            if sexp_eq_mod_subst_ref(bl, br, &subst, &empty_bound) {
+                subst.insert(r, l);
+                pending_syntactic.push((l, r));
+                if can_abstract && !is_range_narrowing_body(bl) {
+                    proved_reps.insert(l);
+                }
+                continue;
+            }
+            if seen_r.insert(r) {
+                active.push((l, r, cuts[cidx].width));
+            }
+        }
+
+        if !active.is_empty() {
+            let syn_before = std::mem::take(&mut pending_syntactic);
+            for &(l, r, _) in &active {
+                let rep = resolve_subst_ref(&subst, l);
+                subst.insert(r, rep);
+                if can_abstract {
+                    if let Some((_, body)) = defs.get(rep) {
+                        if !is_range_narrowing_body(body) {
+                            proved_reps.insert(rep);
+                        }
+                    }
+                }
+            }
+            planned_waves.push(PlannedWave {
+                syntactic_before: syn_before,
+                pairs: active,
+            });
+        }
+    }
+
+    if planned_waves.is_empty() {
+        return (Vec::new(), strided);
+    }
+
+    // Compute per-wave step quotas strictly satisfying `sum(quotas) <= lemma_budget`.
+    let total_wide_kept: usize = planned_waves
+        .iter()
+        .flat_map(|w| w.pairs.iter())
+        .filter(|&&(_, _, width)| width > 16)
+        .count();
+    let mut wide_grp = opts.coalesce_lane_group.max(1);
+    if opts.coalesce_max_steps > 0 && total_wide_kept > opts.coalesce_max_steps {
+        wide_grp = wide_grp.max(total_wide_kept.div_ceil(opts.coalesce_max_steps));
+    }
+    const NARROW_GRP: usize = 8;
+
+    let mut pref_quotas: Vec<usize> = Vec::with_capacity(planned_waves.len());
+    for w in &planned_waves {
+        let n_wide = w.pairs.iter().filter(|&&(_, _, wd)| wd > 16).count();
+        let n_narrow = w.pairs.len() - n_wide;
+        let p = (n_wide.div_ceil(wide_grp) + n_narrow.div_ceil(NARROW_GRP))
+            .max(1)
+            .min(w.pairs.len());
+        pref_quotas.push(p);
+    }
+
+    let total_pref: usize = pref_quotas.iter().sum();
+    let quotas: Vec<usize> = if total_pref <= lemma_budget {
+        pref_quotas.clone()
+    } else {
+        // Weight waves by arithmetic heaviness (bvmul/bvdiv > bvadd/bvsub > cmp/ite > bitwise)
+        // so extra step slots split multiplier/adder waves before trivial rotate/bitwise waves.
+        let wave_weights: Vec<usize> = planned_waves
+            .iter()
+            .map(|w| {
+                w.pairs
+                    .iter()
+                    .map(|&(l, r, _)| {
+                        let wl = defs.get(l).map_or(1, |(_, b)| expr_arith_weight(b));
+                        let wr = defs.get(r).map_or(1, |(_, b)| expr_arith_weight(b));
+                        wl.max(wr)
+                    })
+                    .max()
+                    .unwrap_or(1)
+            })
+            .collect();
+        let mut q = vec![1usize; planned_waves.len()];
+        let mut rem = lemma_budget.saturating_sub(planned_waves.len());
+        while rem > 0 {
+            let mut best_w: Option<usize> = None;
+            let mut best_key: (usize, usize) = (0, 0);
+            for (idx, w) in planned_waves.iter().enumerate() {
+                if q[idx] >= pref_quotas[idx] || q[idx] >= w.pairs.len() {
+                    continue;
+                }
+                let max_chunk = w.pairs.len().div_ceil(q[idx]);
+                let max_wd = w.pairs.iter().map(|&(_, _, wd)| wd).max().unwrap_or(0);
+                let key = (max_chunk.saturating_mul(wave_weights[idx]), max_wd);
+                if best_w.is_none() || key > best_key {
+                    best_w = Some(idx);
+                    best_key = key;
+                }
+            }
+            let Some(chosen) = best_w else {
+                break;
+            };
+            q[chosen] += 1;
+            rem -= 1;
+        }
+        q
+    };
+
+    // Phase 2: Byte-budgeted SMT-LIB2 serialization.
+    // Serialize the final reduced goal FIRST so queries whose residual goal alone blows the
+    // byte budget abort in ~1-2 ms without formatting any lemma steps!
+    let (final_abs, final_keep) = if can_abstract && !proved_reps.is_empty() {
+        if let Some(goal_pairs) = extract_goal_comparison_pairs(goal_asserts, defs) {
+            let mut keep: HashSet<&str> = HashSet::new();
+            if refine_unabstracted_for_pairs(
+                &goal_pairs,
+                defs,
+                &subst,
+                &proved_reps,
+                &mut keep,
+            ) {
+                (Some(&proved_reps), keep)
+            } else {
+                (None, HashSet::new())
+            }
+        } else {
+            (None, HashSet::new())
+        }
+    } else {
+        (None, HashSet::new())
+    };
+    let Some(final_script) = emit_minimal_smt2_budgeted(
+        decl_order,
+        decl_cmds,
+        macro_cmds,
+        def_order,
+        defs,
+        &subst,
+        final_abs,
+        &final_keep,
+        pre_asserts,
+        goal_asserts,
+        max_bytes,
+    ) else {
+        return (Vec::new(), true);
+    };
+    let mut used_bytes = final_script.len();
+
+    let total_steps_est: usize = quotas.iter().sum::<usize>() + 1;
+    let mut plan: Vec<String> = Vec::with_capacity(total_steps_est);
+    let mut replay_subst: HashMap<&str, &str> = HashMap::with_capacity(cuts.len());
+    let mut replay_proved: HashSet<&str> = HashSet::new();
+    let mut keep_expanded: HashSet<&str> = HashSet::new();
+
+    for (w_idx, w) in planned_waves.iter().enumerate() {
+        for &(l, r) in &w.syntactic_before {
+            let rep = resolve_subst_ref(&replay_subst, l);
+            replay_subst.insert(r, rep);
+            if can_abstract {
+                if let Some((_, body)) = defs.get(rep) {
+                    if !is_range_narrowing_body(body) {
+                        replay_proved.insert(rep);
+                    }
+                }
+            }
+        }
+
+        let quota = quotas[w_idx].max(1);
+        let mut chunks: Vec<Vec<(&str, &str)>> = Vec::with_capacity(quota);
+        if quota == pref_quotas[w_idx] {
+            // Preserve clean wide/narrow separation when wave fits natural grouping.
+            let wide: Vec<(&str, &str)> = w
+                .pairs
+                .iter()
+                .filter(|&&(_, _, wd)| wd > 16)
+                .map(|&(l, r, _)| (l, r))
+                .collect();
+            let narrow: Vec<(&str, &str)> = w
+                .pairs
+                .iter()
+                .filter(|&&(_, _, wd)| wd <= 16)
+                .map(|&(l, r, _)| (l, r))
+                .collect();
+            for ch in wide.chunks(wide_grp) {
+                chunks.push(ch.to_vec());
+            }
+            for ch in narrow.chunks(NARROW_GRP) {
+                chunks.push(ch.to_vec());
+            }
+        } else {
+            let chunk_sz = w.pairs.len().div_ceil(quota);
+            for ch in w.pairs.chunks(chunk_sz) {
+                chunks.push(ch.iter().map(|&(l, r, _)| (l, r)).collect());
+            }
+        }
+
+        for batch in chunks {
+            if batch.is_empty() {
+                continue;
+            }
+            let rem_bytes = max_bytes.map(|lim| lim.saturating_sub(used_bytes));
+            if rem_bytes == Some(0) {
+                return (Vec::new(), true);
+            }
+
+            keep_expanded.clear();
+            let mut batch_goals: Vec<OwnedSexp> = Vec::with_capacity(batch.len());
+            for &(l, r) in &batch {
+                keep_expanded.insert(l);
+                keep_expanded.insert(r);
+                batch_goals.push(OwnedSexp::List(vec![
+                    OwnedSexp::Atom("distinct".to_string()),
+                    sym_to_owned_sexp(l),
+                    sym_to_owned_sexp(r),
+                ]));
+            }
+            let combined_goal = if batch_goals.len() == 1 {
+                batch_goals.pop().unwrap()
+            } else {
+                let mut or_items = Vec::with_capacity(batch_goals.len() + 1);
+                or_items.push(OwnedSexp::Atom("or".to_string()));
+                or_items.append(&mut batch_goals);
+                OwnedSexp::List(or_items)
+            };
+
+            let abs_now = if can_abstract && !replay_proved.is_empty() {
+                let pair_sexps: Vec<(OwnedSexp, OwnedSexp)> = batch
+                    .iter()
+                    .map(|&(l, r)| (sym_to_owned_sexp(l), sym_to_owned_sexp(r)))
+                    .collect();
+                let pair_refs: Vec<(&OwnedSexp, &OwnedSexp)> =
+                    pair_sexps.iter().map(|(a, b)| (a, b)).collect();
+                if refine_unabstracted_for_pairs(
+                    &pair_refs,
+                    defs,
+                    &replay_subst,
+                    &replay_proved,
+                    &mut keep_expanded,
+                ) {
+                    Some(&replay_proved)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(script) = emit_minimal_smt2_budgeted(
+                decl_order,
+                decl_cmds,
+                macro_cmds,
+                def_order,
+                defs,
+                &replay_subst,
+                abs_now,
+                &keep_expanded,
+                pre_asserts,
+                &[combined_goal],
+                rem_bytes,
+            ) else {
+                return (Vec::new(), true);
+            };
+            used_bytes += script.len();
+            plan.push(script);
+
+            for &(l, r) in &batch {
+                let rep = resolve_subst_ref(&replay_subst, l);
+                replay_subst.insert(r, rep);
+                if can_abstract {
+                    if let Some((_, body)) = defs.get(rep) {
+                        if !is_range_narrowing_body(body) {
+                            replay_proved.insert(rep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    plan.push(final_script);
+    (plan, strided)
 }
 
 fn owned_sym(s: &OwnedSexp) -> Option<&str> {
@@ -4118,6 +4662,16 @@ pub(crate) fn sym_to_owned_sexp(s: &str) -> OwnedSexp {
         OwnedSexp::Atom(s.to_string())
     } else {
         OwnedSexp::Quoted(s.to_string())
+    }
+}
+
+fn write_smt2_sym(s: &str, out: &mut String) {
+    if is_bare_smt2_sym(s) {
+        out.push_str(s);
+    } else {
+        out.push('|');
+        out.push_str(s);
+        out.push('|');
     }
 }
 
@@ -4156,6 +4710,584 @@ fn resolve_subst<'a>(subst: &'a HashMap<String, String>, mut name: &'a str) -> &
         name = next.as_str();
     }
     name
+}
+
+fn resolve_subst_ref<'a, 'b>(subst: &HashMap<&'a str, &'a str>, mut name: &'b str) -> &'b str
+where
+    'a: 'b,
+{
+    while let Some(&next) = subst.get(name) {
+        if next == name {
+            break;
+        }
+        name = next;
+    }
+    name
+}
+
+fn sexp_eq_mod_subst_owned(
+    a: &OwnedSexp,
+    b: &OwnedSexp,
+    subst: &HashMap<String, String>,
+    bound: &HashSet<&str>,
+) -> bool {
+    match (a, b) {
+        (
+            OwnedSexp::Atom(sa) | OwnedSexp::Quoted(sa),
+            OwnedSexp::Atom(sb) | OwnedSexp::Quoted(sb),
+        ) => {
+            let ra = if bound.contains(sa.as_str()) {
+                sa.as_str()
+            } else {
+                resolve_subst(subst, sa.as_str())
+            };
+            let rb = if bound.contains(sb.as_str()) {
+                sb.as_str()
+            } else {
+                resolve_subst(subst, sb.as_str())
+            };
+            ra == rb
+        }
+        (OwnedSexp::List(va), OwnedSexp::List(vb)) => {
+            if va.len() != vb.len() {
+                return false;
+            }
+            if va.len() == 3
+                && owned_sym(&va[0]) == Some("let")
+                && owned_sym(&vb[0]) == Some("let")
+            {
+                if let (OwnedSexp::List(ba), OwnedSexp::List(bb)) = (&va[1], &vb[1]) {
+                    if ba.len() != bb.len() {
+                        return false;
+                    }
+                    let mut inner = bound.clone();
+                    for (p1, p2) in ba.iter().zip(bb.iter()) {
+                        if let (OwnedSexp::List(k1), OwnedSexp::List(k2)) = (p1, p2) {
+                            if k1.len() == 2 && k2.len() == 2 {
+                                let n1 = owned_sym(&k1[0]);
+                                let n2 = owned_sym(&k2[0]);
+                                if n1 != n2 || !sexp_eq_mod_subst_owned(&k1[1], &k2[1], subst, bound) {
+                                    return false;
+                                }
+                                if let Some(vn) = n1 {
+                                    inner.insert(vn);
+                                }
+                                continue;
+                            }
+                        }
+                        if !sexp_eq_mod_subst_owned(p1, p2, subst, bound) {
+                            return false;
+                        }
+                    }
+                    return sexp_eq_mod_subst_owned(&va[2], &vb[2], subst, &inner);
+                }
+            }
+            va.iter()
+                .zip(vb.iter())
+                .all(|(x, y)| sexp_eq_mod_subst_owned(x, y, subst, bound))
+        }
+        _ => false,
+    }
+}
+
+fn sexp_eq_mod_subst_ref<'a>(
+    a: &'a OwnedSexp,
+    b: &'a OwnedSexp,
+    subst: &HashMap<&'a str, &'a str>,
+    bound: &HashSet<&'a str>,
+) -> bool {
+    match (a, b) {
+        (
+            OwnedSexp::Atom(sa) | OwnedSexp::Quoted(sa),
+            OwnedSexp::Atom(sb) | OwnedSexp::Quoted(sb),
+        ) => {
+            let ra = if bound.contains(sa.as_str()) {
+                sa.as_str()
+            } else {
+                resolve_subst_ref(subst, sa.as_str())
+            };
+            let rb = if bound.contains(sb.as_str()) {
+                sb.as_str()
+            } else {
+                resolve_subst_ref(subst, sb.as_str())
+            };
+            ra == rb
+        }
+        (OwnedSexp::List(va), OwnedSexp::List(vb)) => {
+            if va.len() != vb.len() {
+                return false;
+            }
+            if va.len() == 3
+                && owned_sym(&va[0]) == Some("let")
+                && owned_sym(&vb[0]) == Some("let")
+            {
+                if let (OwnedSexp::List(ba), OwnedSexp::List(bb)) = (&va[1], &vb[1]) {
+                    if ba.len() != bb.len() {
+                        return false;
+                    }
+                    let mut inner = bound.clone();
+                    for (p1, p2) in ba.iter().zip(bb.iter()) {
+                        if let (OwnedSexp::List(k1), OwnedSexp::List(k2)) = (p1, p2) {
+                            if k1.len() == 2 && k2.len() == 2 {
+                                let n1 = owned_sym(&k1[0]);
+                                let n2 = owned_sym(&k2[0]);
+                                if n1 != n2 || !sexp_eq_mod_subst_ref(&k1[1], &k2[1], subst, bound) {
+                                    return false;
+                                }
+                                if let Some(vn) = n1 {
+                                    inner.insert(vn);
+                                }
+                                continue;
+                            }
+                        }
+                        if !sexp_eq_mod_subst_ref(p1, p2, subst, bound) {
+                            return false;
+                        }
+                    }
+                    return sexp_eq_mod_subst_ref(&va[2], &vb[2], subst, &inner);
+                }
+            }
+            va.iter()
+                .zip(vb.iter())
+                .all(|(x, y)| sexp_eq_mod_subst_ref(x, y, subst, bound))
+        }
+        _ => false,
+    }
+}
+
+fn is_bv_lit_sexp(s: &OwnedSexp) -> bool {
+    match s {
+        OwnedSexp::Atom(a) => a.starts_with("#x") || a.starts_with("#b"),
+        OwnedSexp::List(v) if v.len() == 3 => {
+            owned_sym(&v[0]) == Some("_")
+                && owned_sym(&v[1]).is_some_and(|op| {
+                    op.starts_with("bv")
+                        && op.len() > 2
+                        && op[2..].bytes().all(|b| b.is_ascii_digit())
+                })
+                && owned_sym(&v[2])
+                    .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
+/// Heuristic SAT-heaviness weight of a `define-fun` body (checked up to depth 2) used by
+/// `build_cut_plan_hard_capped` to prioritize splitting multiplier/adder waves over pure bitwise waves.
+fn expr_arith_weight(body: &OwnedSexp) -> usize {
+    fn visit(node: &OwnedSexp, depth: usize) -> usize {
+        let OwnedSexp::List(v) = node else {
+            return 1;
+        };
+        let Some(first) = v.first() else {
+            return 1;
+        };
+        let mut w = match owned_sym(first) {
+            Some("bvmul" | "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem" | "bvsmod") => 4,
+            Some("bvadd" | "bvsub") => 3,
+            Some("bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" | "ite") => 2,
+            _ => 1,
+        };
+        if depth > 0 && w < 4 {
+            for child in &v[1..] {
+                w = w.max(visit(child, depth - 1));
+                if w == 4 {
+                    break;
+                }
+            }
+        }
+        w
+    }
+    visit(body, 2)
+}
+
+/// Extract `(lhs, rhs)` pairs from `(distinct a b)` / `(not (= a b))` goal assertions
+/// (unwrapping a single named boolean `define-fun` wrapper if present). Returns `None` if any
+/// goal is single-sided (e.g. comparing against a constant literal) so frontier abstraction is
+/// never applied to single-sided assertions.
+fn extract_goal_comparison_pairs<'a>(
+    goals: &'a [OwnedSexp],
+    defs: &'a HashMap<String, (OwnedSexp, OwnedSexp)>,
+) -> Option<Vec<(&'a OwnedSexp, &'a OwnedSexp)>> {
+    if goals.is_empty() {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(goals.len());
+    for g in goals {
+        let expr = match g {
+            OwnedSexp::Atom(s) | OwnedSexp::Quoted(s) => {
+                if let Some((_, body)) = defs.get(s.as_str()) {
+                    body
+                } else {
+                    return None;
+                }
+            }
+            other => other,
+        };
+        let OwnedSexp::List(v) = expr else {
+            return None;
+        };
+        let (a, b) = match v.first().and_then(owned_sym) {
+            Some("distinct") if v.len() == 3 => (&v[1], &v[2]),
+            Some("not") if v.len() == 2 => {
+                if let OwnedSexp::List(iv) = &v[1] {
+                    if iv.first().and_then(owned_sym) == Some("=") && iv.len() == 3 {
+                        (&iv[1], &iv[2])
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        if is_bv_lit_sexp(a) || is_bv_lit_sexp(b) {
+            return None;
+        }
+        pairs.push((a, b));
+    }
+    Some(pairs)
+}
+
+/// Collect `proved_reps` symbols reached on the boundary of `root`'s COI modulo `subst`,
+/// expanding any symbol in `keep_expanded` and stopping at symbols in `proved_reps \ keep_expanded`.
+fn collect_frontier_hits<'a, 'g>(
+    root: &'g OwnedSexp,
+    defs: &'a HashMap<String, (OwnedSexp, OwnedSexp)>,
+    subst: &HashMap<&'a str, &'a str>,
+    proved_reps: &HashSet<&'a str>,
+    keep_expanded: &HashSet<&'a str>,
+    hits_out: &mut HashSet<&'a str>,
+) where
+    'a: 'g,
+{
+    hits_out.clear();
+    let empty_bound: HashSet<&'g str> = HashSet::new();
+    let mut worklist: Vec<&'g str> = Vec::with_capacity(32);
+    collect_free_syms_subst_ref(root, subst, &empty_bound, &mut worklist);
+    let mut visited: HashSet<&'g str> = HashSet::new();
+    while let Some(sym) = worklist.pop() {
+        if !visited.insert(sym) {
+            continue;
+        }
+        if let Some(&canon) = proved_reps.get(sym) {
+            if !keep_expanded.contains(canon) {
+                hits_out.insert(canon);
+                continue;
+            }
+        }
+        if let Some((_, body)) = defs.get(sym) {
+            collect_free_syms_subst_ref(body, subst, &empty_bound, &mut worklist);
+        }
+    }
+}
+
+/// Unabstract any `proved_reps` symbol that appears on only ONE side of any `(lhs, rhs)` pair
+/// (e.g. a one-sided syntactic CSE duplicate like `(bvand b m)`), preventing false-SAT
+/// over-abstraction while preserving O(1)-depth abstraction for all true cross-side cut frontiers.
+/// Returns `true` if refinement converged within 4 passes; `false` falls back to concrete expansion.
+fn refine_unabstracted_for_pairs<'a, 'g>(
+    pairs: &[(&'g OwnedSexp, &'g OwnedSexp)],
+    defs: &'a HashMap<String, (OwnedSexp, OwnedSexp)>,
+    subst: &HashMap<&'a str, &'a str>,
+    proved_reps: &HashSet<&'a str>,
+    keep_expanded: &mut HashSet<&'a str>,
+) -> bool
+where
+    'a: 'g,
+{
+    let mut hit_l: HashSet<&'a str> = HashSet::new();
+    let mut hit_r: HashSet<&'a str> = HashSet::new();
+    for _ in 0..4 {
+        let mut changed = false;
+        for &(lhs, rhs) in pairs {
+            collect_frontier_hits(lhs, defs, subst, proved_reps, keep_expanded, &mut hit_l);
+            collect_frontier_hits(rhs, defs, subst, proved_reps, keep_expanded, &mut hit_r);
+            for &sym in hit_l.symmetric_difference(&hit_r) {
+                if keep_expanded.insert(sym) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+    false
+}
+
+/// Conservative check for range-narrowing expressions whose narrowed value domain downstream
+/// lemmas may depend on (`zero_extend`, `sign_extend`, `bvand` with constant mask, constant shifts).
+fn is_range_narrowing_body(body: &OwnedSexp) -> bool {
+    let OwnedSexp::List(v) = body else {
+        return false;
+    };
+    let Some(first) = v.first() else {
+        return false;
+    };
+    if let OwnedSexp::List(idx_op) = first {
+        if idx_op.len() >= 3 && owned_sym(&idx_op[0]) == Some("_") {
+            if matches!(owned_sym(&idx_op[1]), Some("zero_extend" | "sign_extend")) {
+                return true;
+            }
+        }
+    }
+    match owned_sym(first) {
+        Some("bvand") if v.len() == 3 => is_bv_lit_sexp(&v[1]) || is_bv_lit_sexp(&v[2]),
+        Some("bvlshr" | "bvashr" | "bvshl") if v.len() == 3 => is_bv_lit_sexp(&v[2]),
+        _ => false,
+    }
+}
+
+fn collect_free_syms_subst_ref<'a, 'b>(
+    node: &'b OwnedSexp,
+    subst: &HashMap<&'a str, &'a str>,
+    bound: &HashSet<&'b str>,
+    out: &mut Vec<&'b str>,
+) where
+    'a: 'b,
+{
+    match node {
+        OwnedSexp::Atom(s) | OwnedSexp::Quoted(s) => {
+            if !bound.contains(s.as_str()) {
+                out.push(resolve_subst_ref(subst, s.as_str()));
+            }
+        }
+        OwnedSexp::List(items) => {
+            if items.len() == 3 && owned_sym(&items[0]) == Some("let") {
+                if let OwnedSexp::List(bindings) = &items[1] {
+                    let mut inner_bound = bound.clone();
+                    for b in bindings {
+                        if let OwnedSexp::List(pair) = b {
+                            if pair.len() == 2 {
+                                collect_free_syms_subst_ref(&pair[1], subst, bound, out);
+                                if let Some(vn) = owned_sym(&pair[0]) {
+                                    inner_bound.insert(vn);
+                                }
+                                continue;
+                            }
+                        }
+                        collect_free_syms_subst_ref(b, subst, bound, out);
+                    }
+                    collect_free_syms_subst_ref(&items[2], subst, &inner_bound, out);
+                    return;
+                }
+            }
+            for item in items {
+                collect_free_syms_subst_ref(item, subst, bound, out);
+            }
+        }
+    }
+}
+
+fn write_owned_sexp_subst_ref<'a, 'b>(
+    node: &'b OwnedSexp,
+    subst: &HashMap<&'a str, &'a str>,
+    bound: &HashSet<&'b str>,
+    out: &mut String,
+) where
+    'a: 'b,
+{
+    match node {
+        OwnedSexp::Atom(s) => {
+            if bound.contains(s.as_str()) {
+                out.push_str(s);
+            } else {
+                let r = resolve_subst_ref(subst, s.as_str());
+                if r == s.as_str() {
+                    out.push_str(s);
+                } else {
+                    write_smt2_sym(r, out);
+                }
+            }
+        }
+        OwnedSexp::Quoted(s) => {
+            if bound.contains(s.as_str()) {
+                out.push('|');
+                out.push_str(s);
+                out.push('|');
+            } else {
+                let r = resolve_subst_ref(subst, s.as_str());
+                write_smt2_sym(r, out);
+            }
+        }
+        OwnedSexp::List(items) => {
+            if items.len() == 3 && owned_sym(&items[0]) == Some("let") {
+                if let OwnedSexp::List(bindings) = &items[1] {
+                    let mut inner_bound = bound.clone();
+                    out.push_str("(let (");
+                    for (i, b) in bindings.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        if let OwnedSexp::List(pair) = b {
+                            if pair.len() == 2 {
+                                out.push('(');
+                                write_owned_sexp(&pair[0], out);
+                                out.push(' ');
+                                write_owned_sexp_subst_ref(&pair[1], subst, bound, out);
+                                out.push(')');
+                                if let Some(vn) = owned_sym(&pair[0]) {
+                                    inner_bound.insert(vn);
+                                }
+                                continue;
+                            }
+                        }
+                        write_owned_sexp_subst_ref(b, subst, bound, out);
+                    }
+                    out.push_str(") ");
+                    write_owned_sexp_subst_ref(&items[2], subst, &inner_bound, out);
+                    out.push(')');
+                    return;
+                }
+            }
+            out.push('(');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_owned_sexp_subst_ref(item, subst, bound, out);
+            }
+            out.push(')');
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_minimal_smt2_budgeted<'a, 'g>(
+    decl_order: &'a [String],
+    decl_cmds: &'a HashMap<String, String>,
+    macro_cmds: &'a HashMap<String, (String, OwnedSexp)>,
+    def_order: &'a [String],
+    defs: &'a HashMap<String, (OwnedSexp, OwnedSexp)>,
+    subst: &HashMap<&'a str, &'a str>,
+    abstract_reps: Option<&HashSet<&'a str>>,
+    keep_expanded: &HashSet<&'a str>,
+    pre_asserts: &'a [OwnedSexp],
+    goals: &'g [OwnedSexp],
+    max_bytes: Option<usize>,
+) -> Option<String>
+where
+    'a: 'g,
+{
+    let empty_bound: HashSet<&'g str> = HashSet::new();
+    let mut worklist: Vec<&'g str> = Vec::with_capacity(64);
+    for g in goals {
+        collect_free_syms_subst_ref(g, subst, &empty_bound, &mut worklist);
+    }
+    for p in pre_asserts {
+        collect_free_syms_subst_ref(p, subst, &empty_bound, &mut worklist);
+    }
+
+    let mut live_decls: HashSet<&'g str> = HashSet::new();
+    let mut live_abs_decls: HashSet<&'g str> = HashSet::new();
+    let mut live_macros: HashSet<&'g str> = HashSet::new();
+    let mut live_defs: HashSet<&'g str> = HashSet::new();
+
+    while let Some(sym) = worklist.pop() {
+        if decl_cmds.contains_key(sym) {
+            live_decls.insert(sym);
+            continue;
+        }
+        if let Some((_, mbody)) = macro_cmds.get(sym) {
+            if live_macros.insert(sym) {
+                collect_free_syms_subst_ref(mbody, subst, &empty_bound, &mut worklist);
+            }
+            continue;
+        }
+        if let Some((_, body)) = defs.get(sym) {
+            if abstract_reps.is_some_and(|abs| abs.contains(sym)) && !keep_expanded.contains(sym) {
+                live_abs_decls.insert(sym);
+                continue;
+            }
+            if live_defs.insert(sym) {
+                if let Some(lim) = max_bytes {
+                    // Lower bound: every `(define-fun x () Bool ...)\n` is >= 24 bytes.
+                    if live_defs.len().saturating_mul(24) > lim {
+                        return None;
+                    }
+                }
+                collect_free_syms_subst_ref(body, subst, &empty_bound, &mut worklist);
+            }
+        }
+    }
+
+    let est_cap = (live_defs.len() * 64 + live_decls.len() * 48 + 128)
+        .min(max_bytes.unwrap_or(usize::MAX).saturating_add(128));
+    let mut out = String::with_capacity(est_cap);
+    out.push_str("(set-logic QF_BV)\n");
+    if max_bytes.is_some_and(|lim| out.len() > lim) {
+        return None;
+    }
+
+    for d in decl_order {
+        if live_decls.contains(d.as_str()) {
+            out.push_str(&decl_cmds[d]);
+            out.push('\n');
+            if max_bytes.is_some_and(|lim| out.len() > lim) {
+                return None;
+            }
+        }
+    }
+    for name in def_order {
+        if live_abs_decls.contains(name.as_str()) {
+            let (sort, _) = &defs[name];
+            out.push_str("(declare-fun ");
+            write_smt2_sym(name, &mut out);
+            out.push_str(" () ");
+            write_owned_sexp(sort, &mut out);
+            out.push_str(")\n");
+            if max_bytes.is_some_and(|lim| out.len() > lim) {
+                return None;
+            }
+        }
+    }
+    for (mname, (mcmd, _)) in macro_cmds {
+        if live_macros.contains(mname.as_str()) {
+            out.push_str(mcmd);
+            out.push('\n');
+            if max_bytes.is_some_and(|lim| out.len() > lim) {
+                return None;
+            }
+        }
+    }
+    for name in def_order {
+        if live_defs.contains(name.as_str()) {
+            let (sort, body) = &defs[name];
+            out.push_str("(define-fun ");
+            write_smt2_sym(name, &mut out);
+            out.push_str(" () ");
+            write_owned_sexp(sort, &mut out);
+            out.push(' ');
+            write_owned_sexp_subst_ref(body, subst, &empty_bound, &mut out);
+            out.push_str(")\n");
+            if max_bytes.is_some_and(|lim| out.len() > lim) {
+                return None;
+            }
+        }
+    }
+    for p in pre_asserts {
+        out.push_str("(assert ");
+        write_owned_sexp_subst_ref(p, subst, &empty_bound, &mut out);
+        out.push_str(")\n");
+        if max_bytes.is_some_and(|lim| out.len() > lim) {
+            return None;
+        }
+    }
+    for g in goals {
+        out.push_str("(assert ");
+        write_owned_sexp_subst_ref(g, subst, &empty_bound, &mut out);
+        out.push_str(")\n");
+        if max_bytes.is_some_and(|lim| out.len() > lim) {
+            return None;
+        }
+    }
+    out.push_str("(check-sat)\n");
+    if max_bytes.is_some_and(|lim| out.len() > lim) {
+        return None;
+    }
+    Some(out)
 }
 
 fn subst_owned(
@@ -4346,6 +5478,7 @@ pub(crate) fn unsupported_result(
         dead_defs_sliced,
         cuts: Vec::new(),
         cut_plan: Vec::new(),
+        cut_plan_capped: false,
         reason: Some(reason),
     }
 }

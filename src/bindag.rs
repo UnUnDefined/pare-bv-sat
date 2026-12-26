@@ -105,6 +105,10 @@ pub const MAX_OPCODE: u8 = OP_EXT_ROTATE_RIGHT;
 pub const REQ_FLAG_PRODUCE_MODEL: u32 = 0x01;
 pub const REQ_FLAG_FRAIG: u32 = 0x02;
 pub const REQ_FLAG_EMIT_CUTS: u32 = 0x04;
+/// Opt-in Mode B (`--sock-fd`) flag: when set, a 16-byte little-endian `EvbdCutOptsExt`
+/// (`coalesce_lane_group`, `coalesce_max_steps`, `hard_max_cut_steps`, `max_cut_plan_bytes`)
+/// immediately follows the 16-byte `EvbdReqHdr`. Legacy 16-byte frames leave this bit 0.
+pub const REQ_FLAG_HAS_CUT_OPTS: u32 = 0x08;
 
 /// Maximum accepted inline/memfd EVBD slab size (512 MiB) to guard against bogus framing headers.
 pub const MAX_SLAB_BYTES: usize = 512 * 1024 * 1024;
@@ -825,6 +829,7 @@ pub fn solve_evbd_with_options(
             dead_defs_sliced: 0,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
+            cut_plan_capped: false,
             reason: None,
         });
     }
@@ -877,6 +882,7 @@ pub fn solve_evbd_with_options(
                         dead_defs_sliced,
                         cuts: Vec::new(),
                         cut_plan: Vec::new(),
+                        cut_plan_capped: false,
                         reason: Some("timeout during EVBD lowering".to_string()),
                     });
                 }
@@ -993,6 +999,7 @@ pub fn solve_evbd_with_options(
             dead_defs_sliced,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
+            cut_plan_capped: false,
             reason: if status == SolveStatus::Unknown {
                 Some("timeout".to_string())
             } else {
@@ -1017,17 +1024,17 @@ pub fn solve_evbd_with_options(
         std::collections::BTreeMap::new()
     };
 
-    let (cuts, cut_plan) = if emit_cuts
+    let (cuts, cut_plan, cut_plan_capped) = if emit_cuts
         && res.status == SolveStatus::Unsat
         && named_defs.len() >= 2
         && ctx.ack_sites.is_empty()
     {
         let top_goal_pairs = collect_evbd_top_distinct_pairs(&dag, &node_def_names);
         let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
-        let plan = build_evbd_cut_plan(&dag, &live, &node_def_names, &c, cut_opts);
-        (c, plan)
+        let (plan, capped) = build_evbd_cut_plan(&dag, &live, &node_def_names, &c, cut_opts);
+        (c, plan, capped)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), false)
     };
 
     Ok(Smt2SolveResult {
@@ -1041,6 +1048,7 @@ pub fn solve_evbd_with_options(
         dead_defs_sliced,
         cuts,
         cut_plan,
+        cut_plan_capped,
         reason: if res.status == SolveStatus::Unknown {
             Some("timeout".to_string())
         } else {
@@ -1686,9 +1694,12 @@ fn build_evbd_cut_plan(
     node_def_names: &[Option<String>],
     cuts: &[crate::smt2_parser::CutLemma],
     opts: CutPlanOptions,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     if cuts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
+    }
+    if opts.hard_max_cut_steps == 1 {
+        return (Vec::new(), true);
     }
     let mut decl_order: Vec<String> = Vec::new();
     let mut decl_cmds: HashMap<String, String> = HashMap::new();
@@ -1933,7 +1944,8 @@ impl Drop for MmapSlab {
 
 #[cfg(target_os = "linux")]
 mod linux_ipc {
-    use super::{HEADER_SIZE, MAX_SLAB_BYTES, MmapSlab, SlabBuf};
+    use super::{HEADER_SIZE, MAX_SLAB_BYTES, MmapSlab, REQ_FLAG_HAS_CUT_OPTS, SlabBuf};
+    use crate::smt2_parser::CutPlanOptions;
     use std::ffi::{c_int, c_short, c_void};
     use std::os::fd::RawFd;
 
@@ -2088,9 +2100,41 @@ mod linux_ipc {
         (len + align - 1) & !(align - 1)
     }
 
-    /// Receive one 16-byte `EvbdReqHdr` + optional `SCM_RIGHTS` memfd over `AF_UNIX` socket `sock_fd`.
+    /// Optional 16-byte extension header following `EvbdReqHdr` when `REQ_FLAG_HAS_CUT_OPTS` is set.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EvbdCutOptsExt {
+        pub coalesce_lane_group: u32,
+        pub coalesce_max_steps: u32,
+        pub hard_max_cut_steps: u32,
+        pub max_cut_plan_bytes: u32,
+    }
+
+    impl EvbdCutOptsExt {
+        pub fn from_le_bytes(b: [u8; 16]) -> Self {
+            Self {
+                coalesce_lane_group: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                coalesce_max_steps: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                hard_max_cut_steps: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                max_cut_plan_bytes: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            }
+        }
+
+        pub fn to_cut_plan_options(self) -> CutPlanOptions {
+            CutPlanOptions {
+                coalesce_lane_group: (self.coalesce_lane_group as usize).max(1),
+                coalesce_max_steps: self.coalesce_max_steps as usize,
+                hard_max_cut_steps: self.hard_max_cut_steps as usize,
+                max_cut_plan_bytes: self.max_cut_plan_bytes as usize,
+            }
+        }
+    }
+
+    /// Receive one 16-byte `EvbdReqHdr` + optional `SCM_RIGHTS` memfd (and optional 16-byte
+    /// `EvbdCutOptsExt` when `REQ_FLAG_HAS_CUT_OPTS` is set) over `AF_UNIX` socket `sock_fd`.
     /// Returns `Ok(None)` on clean EOF.
-    pub fn recv_evbd_sock_req(sock_fd: RawFd) -> Result<Option<(EvbdReqHdr, Option<RawFd>)>, String> {
+    pub fn recv_evbd_sock_req(
+        sock_fd: RawFd,
+    ) -> Result<Option<(EvbdReqHdr, CutPlanOptions, Option<RawFd>)>, String> {
         let mut hdr_buf = [0u8; 16];
         let mut got = 0usize;
         let mut received_fd: Option<RawFd> = None;
@@ -2176,7 +2220,89 @@ mod linux_ipc {
             }
         }
 
-        Ok(Some((EvbdReqHdr::from_le_bytes(hdr_buf), received_fd)))
+        let hdr = EvbdReqHdr::from_le_bytes(hdr_buf);
+        let mut cut_opts = CutPlanOptions::default();
+        if (hdr.req_flags & REQ_FLAG_HAS_CUT_OPTS) != 0 {
+            let mut ext_buf = [0u8; 16];
+            let mut ext_got = 0usize;
+            while ext_got < 16 {
+                let mut iov = IoVec {
+                    iov_base: ext_buf[ext_got..].as_mut_ptr().cast(),
+                    iov_len: 16 - ext_got,
+                };
+                let mut ctrl = CtrlBuf([0u8; 64]);
+                let mut msg = MsgHdr {
+                    msg_name: std::ptr::null_mut(),
+                    msg_namelen: 0,
+                    msg_iov: &mut iov,
+                    msg_iovlen: 1,
+                    msg_control: ctrl.0.as_mut_ptr().cast(),
+                    msg_controllen: ctrl.0.len(),
+                    msg_flags: 0,
+                };
+                let n = unsafe { recvmsg(sock_fd, &mut msg, MSG_CMSG_CLOEXEC) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if let Some(fd) = received_fd.take() {
+                        unsafe {
+                            close(fd);
+                        }
+                    }
+                    return Err(format!("recvmsg cut-opts ext on sock-fd {sock_fd} failed: {err}"));
+                }
+                if n == 0 {
+                    if let Some(fd) = received_fd.take() {
+                        unsafe {
+                            close(fd);
+                        }
+                    }
+                    return Err(format!(
+                        "truncated EVBD cut-opts extension header ({ext_got}/16 bytes)"
+                    ));
+                }
+                ext_got += n as usize;
+                // Extract fd if it arrived on the extension read, closing any extras.
+                let mut off = 0usize;
+                let hdr_sz = cmsg_align(std::mem::size_of::<CMsgHdr>());
+                while off + std::mem::size_of::<CMsgHdr>() <= msg.msg_controllen {
+                    let cm = unsafe { &*(ctrl.0.as_ptr().add(off) as *const CMsgHdr) };
+                    if cm.cmsg_len < std::mem::size_of::<CMsgHdr>()
+                        || off + cm.cmsg_len > msg.msg_controllen
+                    {
+                        break;
+                    }
+                    if cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS {
+                        let data_start = off + hdr_sz;
+                        let data_end = off + cm.cmsg_len;
+                        let mut p = data_start;
+                        while p + std::mem::size_of::<c_int>() <= data_end {
+                            let fd = unsafe {
+                                std::ptr::read_unaligned(ctrl.0.as_ptr().add(p) as *const c_int)
+                            };
+                            if received_fd.is_none() {
+                                received_fd = Some(fd);
+                            } else if fd >= 0 {
+                                unsafe {
+                                    close(fd);
+                                }
+                            }
+                            p += std::mem::size_of::<c_int>();
+                        }
+                    }
+                    let step = cmsg_align(cm.cmsg_len);
+                    if step == 0 {
+                        break;
+                    }
+                    off += step;
+                }
+            }
+            cut_opts = EvbdCutOptsExt::from_le_bytes(ext_buf).to_cut_plan_options();
+        }
+
+        Ok(Some((hdr, cut_opts, received_fd)))
     }
 }
 
@@ -2280,21 +2406,70 @@ fn parse_flags_hex(tok: &str) -> Result<u32, String> {
 fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), String> {
     let mut cut_opts = CutPlanOptions::default();
     let mut req_id = None;
-    if let Some(&s) = parts.first() {
-        cut_opts.coalesce_lane_group = s
-            .parse::<usize>()
-            .map_err(|_| format!("invalid coalesce_lane_group '{s}'"))?;
-    }
-    if let Some(&s) = parts.get(1) {
-        cut_opts.coalesce_max_steps = s
-            .parse::<usize>()
-            .map_err(|_| format!("invalid coalesce_max_steps '{s}'"))?;
-    }
-    if let Some(&s) = parts.get(2) {
-        req_id = Some(
-            s.parse::<u64>()
-                .map_err(|_| format!("invalid req_id '{s}'"))?,
-        );
+    let mut pos_idx = 0usize;
+    for &tok in parts {
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "coalesce_lane_group" => {
+                    cut_opts.coalesce_lane_group = v
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid coalesce_lane_group '{v}'"))?;
+                }
+                "coalesce_max_steps" => {
+                    cut_opts.coalesce_max_steps = v
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid coalesce_max_steps '{v}'"))?;
+                }
+                "hard_max_cut_steps" => {
+                    cut_opts.hard_max_cut_steps = v
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid hard_max_cut_steps '{v}'"))?;
+                }
+                "max_cut_plan_bytes" => {
+                    cut_opts.max_cut_plan_bytes = v
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid max_cut_plan_bytes '{v}'"))?;
+                }
+                "req_id" => {
+                    req_id = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| format!("invalid req_id '{v}'"))?,
+                    );
+                }
+                _ => return Err(format!("unknown --serve-bin header option '{k}'")),
+            }
+        } else {
+            match pos_idx {
+                0 => {
+                    cut_opts.coalesce_lane_group = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid coalesce_lane_group '{tok}'"))?;
+                }
+                1 => {
+                    cut_opts.coalesce_max_steps = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid coalesce_max_steps '{tok}'"))?;
+                }
+                2 => {
+                    req_id = Some(
+                        tok.parse::<u64>()
+                            .map_err(|_| format!("invalid req_id '{tok}'"))?,
+                    );
+                }
+                3 => {
+                    cut_opts.hard_max_cut_steps = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid hard_max_cut_steps '{tok}'"))?;
+                }
+                4 => {
+                    cut_opts.max_cut_plan_bytes = tok
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid max_cut_plan_bytes '{tok}'"))?;
+                }
+                _ => return Err(format!("unexpected trailing --serve-bin header token '{tok}'")),
+            }
+            pos_idx += 1;
+        }
     }
     Ok((cut_opts, req_id))
 }
@@ -2483,7 +2658,7 @@ pub fn run_serve_bin(
                     None => {
                         sock_open = false;
                     }
-                    Some((hdr, fd_opt)) => {
+                    Some((hdr, cut_opts, fd_opt)) => {
                         let req_id = Some(hdr.req_id as u64);
                         let resp = match fd_opt {
                             None => error_json_line(
@@ -2499,7 +2674,7 @@ pub fn run_serve_bin(
                                         slab.as_slice(),
                                         hdr.timeout_ms as u64,
                                         hdr.req_flags,
-                                        CutPlanOptions::default(),
+                                        cut_opts,
                                         req_id,
                                     ),
                                     Err(e) => error_json_line(&e, req_id),

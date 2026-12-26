@@ -359,6 +359,7 @@ fn evbd_precondition_bounds_and_emit_cuts_cut_plan_sound() {
         CutPlanOptions {
             coalesce_lane_group: 2,
             coalesce_max_steps: 0,
+            ..CutPlanOptions::default()
         },
     )
     .unwrap();
@@ -435,6 +436,10 @@ fn cli_serve_bin_mode_a_and_serve_solve_bindag_end_to_end() {
     let j1 = parse_json(&line).unwrap();
     assert_eq!(j1.as_obj().unwrap().get("ok"), Some(&Json::Bool(true)));
     assert_eq!(j1.as_obj().unwrap().get("evbd_v1"), Some(&Json::Bool(true)));
+    assert_eq!(
+        j1.as_obj().unwrap().get("cut_plan_hard_cap"),
+        Some(&Json::Bool(true))
+    );
 
     // Req 2: Mode A SAT with model (flags = 0x03 = produce_model | fraig)
     write!(stdin, "B {} 5000 03\n", slab_sat.len()).unwrap();
@@ -708,4 +713,372 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
     }
     let st = child.wait().unwrap();
     assert!(st.success());
+}
+
+fn build_evbd_multistage_blend_slab(lanes: u32, stages: u32) -> Vec<u8> {
+    let w_tot = (lanes * 32) as u16;
+    let mut b = EvbdBuilder::new();
+    let v0 = b.sym_bv("v0", w_tot);
+    let v1 = b.sym_bv("v1", w_tot);
+    let vm = b.sym_bv("vm", w_tot);
+    let mut ol = Vec::with_capacity(lanes as usize);
+    let mut nl = Vec::with_capacity(lanes as usize);
+    for lane in 0..lanes {
+        let lo = lane * 32;
+        let hi = lo + 31;
+        let ext = (hi << 16) | lo;
+        let a = b.unary(OP_EXTRACT, SORT_BV, 32, v0, ext);
+        let bb = b.unary(OP_EXTRACT, SORT_BV, 32, v1, ext);
+        let m = b.unary(OP_EXTRACT, SORT_BV, 32, vm, ext);
+        let not_m = b.unary(OP_BNOT, SORT_BV, 32, m, 0);
+        let mut o = a;
+        let mut n = a;
+        for st in 1..=stages {
+            let k = (0x9E37_79B9u64 * (lane as u64 + 1) + 0x7F4A_7C15u64 * st as u64) & 0xFFFF_FFFF;
+            let ck = b.bv_u64(k, 32);
+            let o1 = b.binary(OP_BAND, SORT_BV, 32, o, not_m);
+            let o2 = b.binary(OP_BAND, SORT_BV, 32, bb, m);
+            let ob = b.binary(OP_BOR, SORT_BV, 32, o1, o2);
+            o = b.binary(OP_BXOR, SORT_BV, 32, ob, ck);
+
+            let n1 = b.binary(OP_BXOR, SORT_BV, 32, n, bb);
+            let n2 = b.binary(OP_BAND, SORT_BV, 32, m, n1);
+            let nb = b.binary(OP_BXOR, SORT_BV, 32, n, n2);
+            n = b.binary(OP_BXOR, SORT_BV, 32, nb, ck);
+        }
+        ol.push(o);
+        nl.push(n);
+    }
+    ol.reverse();
+    nl.reverse();
+    let old_v = b.nary(OP_CONCAT, SORT_BV, w_tot, 0, &ol);
+    let new_v = b.nary(OP_CONCAT, SORT_BV, w_tot, 0, &nl);
+    let ne = b.binary(OP_DISTINCT, SORT_BOOL, 1, old_v, new_v);
+    b.finish(&[ne])
+}
+
+#[test]
+fn evbd_cut_plan_hard_cap_serve_bin_mode_a_and_solve_bindag() {
+    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
+    let slab = build_evbd_multistage_blend_slab(4, 24);
+    let hex_slab: String = slab.iter().map(|b| format!("{b:02x}")).collect();
+
+    let mut child = Command::new(bin)
+        .args(["--serve-bin", "--threads", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    // 1. Legacy Mode A frame (3 tail args, no hard cap): produces > 12 steps, `cut_plan_capped: false`
+    write!(stdin, "B {} 10000 0x06 4 0 10\n", slab.len()).unwrap();
+    stdin.write_all(&slab).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_leg = parse_json(&line).unwrap();
+    let o_leg = j_leg.as_obj().unwrap();
+    assert_eq!(o_leg.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_leg.get("req_id"), Some(&Json::Int(10)));
+    assert_eq!(o_leg.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_leg.get("cut_plan_capped"), Some(&Json::Bool(false)));
+    let leg_steps = o_leg.get("cut_plan").unwrap().as_array().unwrap().len();
+    assert!(leg_steps > 12, "expected > 12 legacy steps, got {leg_steps}");
+
+    // 2. Mode A positional hard cap (`hard_max_cut_steps=10`, `max_cut_plan_bytes=262144`)
+    write!(stdin, "B {} 10000 0x06 4 10 11 10 262144\n", slab.len()).unwrap();
+    stdin.write_all(&slab).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_pos = parse_json(&line).unwrap();
+    let o_pos = j_pos.as_obj().unwrap();
+    assert_eq!(o_pos.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_pos.get("req_id"), Some(&Json::Int(11)));
+    assert_eq!(o_pos.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_pos.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    let pos_plan = o_pos.get("cut_plan").unwrap().as_array().unwrap();
+    assert!(pos_plan.len() >= 2 && pos_plan.len() <= 10);
+    for (idx, step) in pos_plan.iter().enumerate() {
+        assert_eq!(
+            solve_smt2(step.as_str().unwrap(), 5000, false, true)
+                .unwrap()
+                .status,
+            SolveStatus::Unsat,
+            "EVBD Mode A capped step {idx} failed independent check"
+        );
+    }
+
+    // 3. Mode A `key=value` byte-budget abort (`max_cut_plan_bytes=512`)
+    write!(
+        stdin,
+        "B {} 10000 0x06 4 48 req_id=12 hard_max_cut_steps=10 max_cut_plan_bytes=512\n",
+        slab.len()
+    )
+    .unwrap();
+    stdin.write_all(&slab).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_kv = parse_json(&line).unwrap();
+    let o_kv = j_kv.as_obj().unwrap();
+    assert_eq!(o_kv.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_kv.get("req_id"), Some(&Json::Int(12)));
+    assert_eq!(o_kv.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_kv.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    assert!(o_kv.get("cut_plan").unwrap().as_array().unwrap().is_empty());
+
+    // 4. NDJSON `solve_bindag` with `hard_max_cut_steps=10` and `max_cut_plan_bytes=262144`
+    writeln!(
+        stdin,
+        "{{\"cmd\":\"solve_bindag\",\"evbd_hex\":\"{hex_slab}\",\"timeout_ms\":10000,\"produce_model\":false,\"emit_cuts\":true,\"coalesce_lane_group\":4,\"coalesce_max_steps\":10,\"hard_max_cut_steps\":10,\"max_cut_plan_bytes\":262144,\"req_id\":13}}"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_rpc = parse_json(&line).unwrap();
+    let o_rpc = j_rpc.as_obj().unwrap();
+    assert_eq!(o_rpc.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_rpc.get("req_id"), Some(&Json::Int(13)));
+    assert_eq!(o_rpc.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_rpc.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    let rpc_plan = o_rpc.get("cut_plan").unwrap().as_array().unwrap();
+    assert!(rpc_plan.len() >= 2 && rpc_plan.len() <= 10);
+
+    // 5. Unknown key=value header option fails closed without breaking stream sync!
+    write!(stdin, "B {} 5000 0x06 bogus_opt=1\n", slab.len()).unwrap();
+    stdin.write_all(&slab).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_bad = parse_json(&line).unwrap();
+    assert_eq!(j_bad.as_obj().unwrap().get("ok"), Some(&Json::Bool(false)));
+
+    // Verify stream stayed synced right after the rejected header option
+    writeln!(stdin, "{{\"cmd\":\"ping\"}}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j_ping = parse_json(&line).unwrap();
+    assert_eq!(j_ping.as_obj().unwrap().get("ok"), Some(&Json::Bool(true)));
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_serve_bin_mode_b_memfd_cut_opts_ext_header() {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::os::unix::process::CommandExt;
+
+    const AF_UNIX: c_int = 1;
+    const SOCK_STREAM: c_int = 1;
+    const SOCK_CLOEXEC: c_int = 0x80000;
+    const SOL_SOCKET: c_int = 1;
+    const SCM_RIGHTS: c_int = 1;
+    const MFD_CLOEXEC: c_uint = 0x0001;
+    const F_SETFD: c_int = 2;
+
+    #[repr(C)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+    #[repr(C)]
+    struct MsgHdr {
+        msg_name: *mut c_void,
+        msg_namelen: u32,
+        msg_iov: *mut IoVec,
+        msg_iovlen: usize,
+        msg_control: *mut c_void,
+        msg_controllen: usize,
+        msg_flags: c_int,
+    }
+    #[repr(C)]
+    struct CMsgHdr {
+        cmsg_len: usize,
+        cmsg_level: c_int,
+        cmsg_type: c_int,
+    }
+
+    unsafe extern "C" {
+        fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+        fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+        fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    let make_memfd = |slab: &[u8]| -> c_int {
+        let fd = unsafe { memfd_create(c"test_evbd_cap".as_ptr(), MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut off = 0usize;
+        while off < slab.len() {
+            let n = unsafe { write(fd, slab[off..].as_ptr().cast(), slab.len() - off) };
+            assert!(n > 0);
+            off += n as usize;
+        }
+        assert_eq!(unsafe { lseek(fd, 0, 0) }, 0);
+        fd
+    };
+
+    let send_req_with_ext = |sock: c_int,
+                             memfd: c_int,
+                             slab_len: usize,
+                             timeout_ms: u32,
+                             flags: u32,
+                             req_id: u32,
+                             ext: Option<[u32; 4]>| {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&(slab_len as u32).to_le_bytes());
+        buf[4..8].copy_from_slice(&timeout_ms.to_le_bytes());
+        buf[8..12].copy_from_slice(&flags.to_le_bytes());
+        buf[12..16].copy_from_slice(&req_id.to_le_bytes());
+        let wire_len = if let Some(e) = ext {
+            buf[16..20].copy_from_slice(&e[0].to_le_bytes());
+            buf[20..24].copy_from_slice(&e[1].to_le_bytes());
+            buf[24..28].copy_from_slice(&e[2].to_le_bytes());
+            buf[28..32].copy_from_slice(&e[3].to_le_bytes());
+            32
+        } else {
+            16
+        };
+        let mut iov = IoVec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: wire_len,
+        };
+        #[repr(C, align(8))]
+        struct Ctrl([u8; 24]);
+        let mut ctrl = Ctrl([0u8; 24]);
+        let cm = ctrl.0.as_mut_ptr() as *mut CMsgHdr;
+        unsafe {
+            (*cm).cmsg_len = 20;
+            (*cm).cmsg_level = SOL_SOCKET;
+            (*cm).cmsg_type = SCM_RIGHTS;
+            std::ptr::write_unaligned(ctrl.0.as_mut_ptr().add(16) as *mut c_int, memfd);
+        }
+        let msg = MsgHdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: ctrl.0.as_mut_ptr().cast(),
+            msg_controllen: 24,
+            msg_flags: 0,
+        };
+        let n = unsafe { sendmsg(sock, &msg, 0) };
+        assert_eq!(n as usize, wire_len);
+    };
+
+    let mut sv = [-1 as c_int; 2];
+    assert_eq!(
+        unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+        0
+    );
+    let (parent_sock, child_sock) = (sv[0], sv[1]);
+
+    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
+    let mut cmd = Command::new(bin);
+    cmd.args(["--serve-bin", "--threads", "1", "--sock-fd", &child_sock.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            fcntl(child_sock, F_SETFD, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    unsafe {
+        close(child_sock);
+    }
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let slab = build_evbd_multistage_blend_slab(4, 24);
+
+    // 1. Mode B with REQ_FLAG_HAS_CUT_OPTS (32-byte header): hard_max_cut_steps=10, max_cut_plan_bytes=262144
+    let fd1 = make_memfd(&slab);
+    send_req_with_ext(
+        parent_sock,
+        fd1,
+        slab.len(),
+        10_000,
+        REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS | REQ_FLAG_HAS_CUT_OPTS,
+        501,
+        Some([4, 10, 10, 262_144]),
+    );
+    unsafe {
+        close(fd1);
+    }
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j1 = parse_json(&line).unwrap();
+    let o1 = j1.as_obj().unwrap();
+    assert_eq!(o1.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o1.get("req_id"), Some(&Json::Int(501)));
+    assert_eq!(o1.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    let p1 = o1.get("cut_plan").unwrap().as_array().unwrap();
+    assert!(p1.len() >= 2 && p1.len() <= 10);
+
+    // 2. Mode B byte-budget abort (`max_cut_plan_bytes = 512`)
+    let fd2 = make_memfd(&slab);
+    send_req_with_ext(
+        parent_sock,
+        fd2,
+        slab.len(),
+        10_000,
+        REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS | REQ_FLAG_HAS_CUT_OPTS,
+        502,
+        Some([4, 10, 10, 512]),
+    );
+    unsafe {
+        close(fd2);
+    }
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j2 = parse_json(&line).unwrap();
+    let o2 = j2.as_obj().unwrap();
+    assert_eq!(o2.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o2.get("req_id"), Some(&Json::Int(502)));
+    assert_eq!(o2.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    assert!(o2.get("cut_plan").unwrap().as_array().unwrap().is_empty());
+
+    // 3. Legacy 16-byte Mode B header right after (verifies backwards-compatibility & stream sync!)
+    let fd3 = make_memfd(&slab);
+    send_req_with_ext(
+        parent_sock,
+        fd3,
+        slab.len(),
+        10_000,
+        REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS,
+        503,
+        None,
+    );
+    unsafe {
+        close(fd3);
+    }
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let j3 = parse_json(&line).unwrap();
+    let o3 = j3.as_obj().unwrap();
+    assert_eq!(o3.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o3.get("req_id"), Some(&Json::Int(503)));
+    assert_eq!(o3.get("cut_plan_capped"), Some(&Json::Bool(false)));
+    assert!(o3.get("cut_plan").unwrap().as_array().unwrap().len() > 12);
+
+    unsafe {
+        close(parent_sock);
+    }
+    assert!(child.wait().unwrap().success());
 }

@@ -1732,6 +1732,7 @@ fn smt2_track_c_bvmul_exhaustive_div_and_wide_cut_plan() {
         CutPlanOptions {
             coalesce_lane_group: 1,
             coalesce_max_steps: 0,
+            ..CutPlanOptions::default()
         },
     )
     .unwrap();
@@ -1745,6 +1746,7 @@ fn smt2_track_c_bvmul_exhaustive_div_and_wide_cut_plan() {
         CutPlanOptions {
             coalesce_lane_group: 4,
             coalesce_max_steps: 0,
+            ..CutPlanOptions::default()
         },
     )
     .unwrap();
@@ -2127,4 +2129,239 @@ fn abduce_invariant_rejects_hidden_assumptions_and_checks_empty_conjunction() {
     let unknown = abduce_invariant(&req).unwrap();
     assert_eq!(unknown.status, "unknown");
     assert!(unknown.invariant_smt2.is_none());
+}
+
+fn build_deep_multistage_blend_smt2(lanes: usize, stages: usize) -> String {
+    let w_tot = lanes * 32;
+    let mut s = format!(
+        "(set-logic QF_BV)\n\
+         (declare-fun |v0| () (_ BitVec {w_tot}))\n\
+         (declare-fun |v1| () (_ BitVec {w_tot}))\n\
+         (declare-fun |vm| () (_ BitVec {w_tot}))\n"
+    );
+    let mut ol = Vec::with_capacity(lanes);
+    let mut nl = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        let lo = lane * 32;
+        let hi = lo + 31;
+        s.push_str(&format!(
+            "(define-fun a_{lane} () (_ BitVec 32) ((_ extract {hi} {lo}) |v0|))\n\
+             (define-fun b_{lane} () (_ BitVec 32) ((_ extract {hi} {lo}) |v1|))\n\
+             (define-fun m_{lane} () (_ BitVec 32) ((_ extract {hi} {lo}) |vm|))\n\
+             (define-fun o_{lane}_0 () (_ BitVec 32) a_{lane})\n\
+             (define-fun n_{lane}_0 () (_ BitVec 32) a_{lane})\n"
+        ));
+        for st in 1..=stages {
+            let p = st - 1;
+            let k: u32 = ((0x9E37_79B9u64 * (lane as u64 + 1) + 0x7F4A_7C15u64 * st as u64)
+                & 0xFFFF_FFFF) as u32;
+            s.push_str(&format!(
+                "(define-fun ob_{lane}_{st} () (_ BitVec 32) \
+                 (bvor (bvand o_{lane}_{p} (bvnot m_{lane})) (bvand b_{lane} m_{lane})))\n\
+                 (define-fun o_{lane}_{st} () (_ BitVec 32) (bvxor ob_{lane}_{st} (_ bv{k} 32)))\n\
+                 (define-fun nb_{lane}_{st} () (_ BitVec 32) \
+                 (bvxor n_{lane}_{p} (bvand m_{lane} (bvxor n_{lane}_{p} b_{lane}))))\n\
+                 (define-fun n_{lane}_{st} () (_ BitVec 32) (bvxor nb_{lane}_{st} (_ bv{k} 32)))\n"
+            ));
+        }
+        ol.push(format!("o_{lane}_{stages}"));
+        nl.push(format!("n_{lane}_{stages}"));
+    }
+    ol.reverse();
+    nl.reverse();
+    s.push_str(&format!(
+        "(define-fun old_out () (_ BitVec {w_tot}) (concat {}))\n\
+         (define-fun new_out () (_ BitVec {w_tot}) (concat {}))\n\
+         (assert (distinct old_out new_out))\n(check-sat)\n",
+        ol.join(" "),
+        nl.join(" ")
+    ));
+    s
+}
+
+#[test]
+fn cut_plan_hard_cap_steps_bytes_legacy_and_ping_capability() {
+    use pare_bv_sat::json_cli::{Json, handle_request_json, parse_json};
+    use pare_bv_sat::smt2_parser::{CutPlanOptions, solve_smt2_with_options};
+
+    // 1. `ping` advertises `"cut_plan_hard_cap": true`.
+    let ping = parse_json(&handle_request_json(r#"{"cmd":"ping"}"#, None)).unwrap();
+    let pobj = ping.as_obj().unwrap();
+    assert_eq!(pobj.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(pobj.get("cut_plan_hard_cap"), Some(&Json::Bool(true)));
+
+    // 2. Deep 4-lane x 60-stage miter (60 sequential semantic waves > 48).
+    let q = build_deep_multistage_blend_smt2(4, 60);
+
+    // 2a. Legacy mode (`hard_max_cut_steps = 0, max_cut_plan_bytes = 0`): unbounded, NOT capped.
+    let r_legacy = solve_smt2_with_options(
+        &q,
+        15_000,
+        false,
+        true,
+        true,
+        1,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 48,
+            hard_max_cut_steps: 0,
+            max_cut_plan_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_legacy.status, SolveStatus::Unsat);
+    assert!(!r_legacy.cut_plan_capped);
+    assert!(
+        r_legacy.cut_plan.len() > 48,
+        "legacy soft coalesce_max_steps=48 on 60 sequential stages should exceed 48 steps, got {}",
+        r_legacy.cut_plan.len()
+    );
+    let legacy_bytes: usize = r_legacy.cut_plan.iter().map(String::len).sum();
+
+    // 2b. Opt-in `hard_max_cut_steps = 48`: strictly <= 48 steps, every step independently UNSAT,
+    //     and frontier abstraction drastically slashes total byte size!
+    let r_cap48 = solve_smt2_with_options(
+        &q,
+        15_000,
+        false,
+        true,
+        true,
+        1,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 48,
+            hard_max_cut_steps: 48,
+            max_cut_plan_bytes: 524_288,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_cap48.status, SolveStatus::Unsat);
+    assert!(
+        r_cap48.cut_plan_capped,
+        "striding 60 stages to <= 48 steps must set cut_plan_capped"
+    );
+    assert!(
+        r_cap48.cut_plan.len() >= 2 && r_cap48.cut_plan.len() <= 48,
+        "expected 2..=48 steps, got {}",
+        r_cap48.cut_plan.len()
+    );
+    let cap48_bytes: usize = r_cap48.cut_plan.iter().map(String::len).sum();
+    assert!(cap48_bytes <= 524_288);
+    assert!(
+        cap48_bytes * 4 < legacy_bytes,
+        "frontier abstraction should shrink bytes >4x: cap48={cap48_bytes} vs legacy={legacy_bytes}"
+    );
+    for (idx, step) in r_cap48.cut_plan.iter().enumerate() {
+        let chk = solve_smt2(step, 5_000, false, true).unwrap();
+        assert_eq!(
+            chk.status,
+            SolveStatus::Unsat,
+            "hard-capped cut_plan step {idx} failed independent verification:\n{step}"
+        );
+    }
+
+    // 2c. Tight `hard_max_cut_steps = 8`: strictly <= 8 steps, all steps UNSAT!
+    let r_cap8 = solve_smt2_with_options(
+        &q,
+        15_000,
+        false,
+        true,
+        true,
+        1,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 8,
+            hard_max_cut_steps: 8,
+            max_cut_plan_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_cap8.status, SolveStatus::Unsat);
+    assert!(r_cap8.cut_plan_capped);
+    assert!(r_cap8.cut_plan.len() >= 2 && r_cap8.cut_plan.len() <= 8);
+    for (idx, step) in r_cap8.cut_plan.iter().enumerate() {
+        assert_eq!(
+            solve_smt2(step, 5_000, false, true).unwrap().status,
+            SolveStatus::Unsat,
+            "hard_max_cut_steps=8 step {idx} failed verification"
+        );
+    }
+
+    // 2d. `hard_max_cut_steps = 1`: impossible to fit a valid >=2-step plan -> clean empty + capped!
+    let r_cap1 = solve_smt2_with_options(
+        &q,
+        15_000,
+        false,
+        true,
+        true,
+        1,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 48,
+            hard_max_cut_steps: 1,
+            max_cut_plan_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_cap1.status, SolveStatus::Unsat);
+    assert!(r_cap1.cut_plan.is_empty());
+    assert!(r_cap1.cut_plan_capped);
+    assert!(!r_cap1.cuts.is_empty());
+
+    // 2e. `max_cut_plan_bytes` early abort: budget smaller than emitted bytes -> empty + capped!
+    let r_byte_abort = solve_smt2_with_options(
+        &q,
+        15_000,
+        false,
+        true,
+        true,
+        1,
+        CutPlanOptions {
+            coalesce_lane_group: 4,
+            coalesce_max_steps: 48,
+            hard_max_cut_steps: 48,
+            max_cut_plan_bytes: 1024,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_byte_abort.status, SolveStatus::Unsat);
+    assert!(r_byte_abort.cut_plan.is_empty());
+    assert!(r_byte_abort.cut_plan_capped);
+    assert!(!r_byte_abort.cuts.is_empty());
+
+    // 3. JSON RPC `solve_smt2` roundtrip with `hard_max_cut_steps` & `max_cut_plan_bytes`.
+    let q_json_escaped = Json::Str(q.clone()).to_json_string();
+    let req_ok = format!(
+        r#"{{"cmd":"solve_smt2","smt2":{q_json_escaped},"timeout_ms":15000,"produce_model":false,"fraig":true,"emit_cuts":true,"max_threads":1,"coalesce_lane_group":4,"coalesce_max_steps":48,"hard_max_cut_steps":48,"max_cut_plan_bytes":524288}}"#
+    );
+    let j_ok = parse_json(&handle_request_json(&req_ok, None)).unwrap();
+    let o_ok = j_ok.as_obj().unwrap();
+    assert_eq!(o_ok.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_ok.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_ok.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    let j_plan = o_ok.get("cut_plan").unwrap().as_array().unwrap();
+    assert!(j_plan.len() >= 2 && j_plan.len() <= 48);
+
+    let req_abort = format!(
+        r#"{{"cmd":"solve_smt2","smt2":{q_json_escaped},"timeout_ms":15000,"produce_model":false,"fraig":true,"emit_cuts":true,"max_threads":1,"hard_max_cut_steps":48,"max_cut_plan_bytes":512}}"#
+    );
+    let j_ab = parse_json(&handle_request_json(&req_abort, None)).unwrap();
+    let o_ab = j_ab.as_obj().unwrap();
+    assert_eq!(o_ab.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(o_ab.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_ab.get("cut_plan_capped"), Some(&Json::Bool(true)));
+    assert!(o_ab.get("cut_plan").unwrap().as_array().unwrap().is_empty());
+
+    // 4. Compact query that naturally fits inside hard_max_cut_steps=48 -> NOT capped (`false`).
+    let q_small = build_deep_multistage_blend_smt2(4, 4);
+    let q_small_esc = Json::Str(q_small).to_json_string();
+    let req_small = format!(
+        r#"{{"cmd":"solve_smt2","smt2":{q_small_esc},"timeout_ms":5000,"produce_model":false,"fraig":true,"emit_cuts":true,"max_threads":1,"coalesce_lane_group":4,"coalesce_max_steps":48,"hard_max_cut_steps":48,"max_cut_plan_bytes":524288}}"#
+    );
+    let j_sm = parse_json(&handle_request_json(&req_small, None)).unwrap();
+    let o_sm = j_sm.as_obj().unwrap();
+    assert_eq!(o_sm.get("status"), Some(&Json::Str("unsat".to_string())));
+    assert_eq!(o_sm.get("cut_plan_capped"), Some(&Json::Bool(false)));
+    let sm_plan = o_sm.get("cut_plan").unwrap().as_array().unwrap();
+    assert!(sm_plan.len() >= 2 && sm_plan.len() <= 48);
 }
