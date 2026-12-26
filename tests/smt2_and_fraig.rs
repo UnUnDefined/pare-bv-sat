@@ -1466,6 +1466,73 @@ fn smt2_track_b_avx512_coalesced_cut_plan_and_large_bitwise_ring_gate() {
     assert_eq!(big_res.status, SolveStatus::Unsat);
 }
 
+#[test]
+fn aig_mux_blend_and_majority3_carry_sharing() {
+    use pare_bv_sat::aig::{Circuit, Signal};
+    use pare_bv_sat::bv::BvSolver;
+
+    // 1. Exhaustively check all 8 sign/polarity combinations of De Morgan MUX and XOR-blend!
+    let mut c = Circuit::new();
+    let a = c.new_input();
+    let b = c.new_input();
+    let m = c.new_input();
+    for fa in [false, true] {
+        for fb in [false, true] {
+            for fm in [false, true] {
+                let sa = a.apply_inv(fa);
+                let sb = b.apply_inv(fb);
+                let sm = m.apply_inv(fm);
+                let p = c.and(sa, sm.inv());
+                let q = c.and(sb, sm);
+                let dm_mux = c.or(p, q);
+                let xor_ab = c.xor(sa, sb);
+                let masked = c.and(sm, xor_ab);
+                let xor_blend = c.xor(sa, masked);
+                let direct_ite = c.ite(sm, sb, sa);
+                assert_eq!(
+                    dm_mux, direct_ite,
+                    "De Morgan MUX must canonicalize to ITE (fa={fa}, fb={fb}, fm={fm})"
+                );
+                assert_eq!(
+                    xor_blend, direct_ite,
+                    "XOR blend must canonicalize to ITE (fa={fa}, fb={fb}, fm={fm})"
+                );
+            }
+        }
+    }
+
+    // 2. Verify `(bvor (bvand a (bvnot m)) (bvand b m))` vs `(bvxor a (bvand m (bvxor a b)))`
+    //    collapses structurally with 0 FRAIG SAT checks!
+    let smt_blend = r#"
+(set-logic QF_BV)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const m (_ BitVec 64))
+(define-fun lhs () (_ BitVec 64) (bvor (bvand a (bvnot m)) (bvand b m)))
+(define-fun rhs () (_ BitVec 64) (bvxor a (bvand m (bvxor a b))))
+(assert (distinct lhs rhs))
+(check-sat)
+"#;
+    let r = solve_smt2(smt_blend, 5000, false, true).unwrap();
+    assert_eq!(r.status, SolveStatus::Unsat);
+    assert_eq!(r.fraig_sat_checks, 0, "blend identity should collapse structurally in O(1)");
+
+    // 3. Verify `bv_uge(a, b)` shares 100% of carry nodes with `bv_sub_borrow(a, b)`!
+    let mut bvs = BvSolver::new(32);
+    let va = bvs.var("a");
+    let vb = bvs.var("b");
+    let (_diff, borrow_out) = bvs.bv_sub_borrow(&va, &vb);
+    let nodes_after_sub = bvs.circuit.num_nodes();
+    let uge_out = bvs.bv_uge(&va, &vb);
+    assert_eq!(uge_out, borrow_out, "bv_uge must produce the exact same Signal as bv_sub_borrow");
+    assert_eq!(
+        bvs.circuit.num_nodes(),
+        nodes_after_sub,
+        "bv_uge must allocate ZERO extra nodes after bv_sub_borrow"
+    );
+    assert_ne!(uge_out, Signal::FALSE);
+}
+
 
 
 

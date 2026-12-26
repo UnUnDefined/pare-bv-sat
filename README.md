@@ -4,9 +4,9 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 
 ## Architecture
 
-- **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & inline zero-allocation binary clauses, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap, **Glucose fast/slow LBD EMA restarts alternating focused & stable modes**, **target-phase saving & periodic rephasing**, **DRAT-sound root-level failed-literal probing**, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
+- **Incremental CDCL core (`src/sat.rs`)**: flat `u32` literals, contiguous clause literal pool, 2-watched literals with blocking literals & zero-allocation short-clause (`<= 4` lits) / binary paths, 1-UIP conflict analysis with recursive minimization, EVSIDS intrusive binary max-heap with **BFS cone-focused variable boosting (`focus_vars`)** for incremental FRAIG checks, **Glucose fast/slow LBD EMA restarts alternating focused & stable modes**, **target-phase saving & periodic rephasing**, **DRAT-sound root-level failed-literal probing**, LBD clause reduction, and real wall-clock `Instant` deadline cancellation (`timeout_ms`).
 - **Hash-consed AXIG + x86-64 SIMD/GF(2) Engine + Parallel COI FRAIG Sweeping (`src/aig.rs`)**:
-  - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, symmetric `full_adder` canonicalization, O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
+  - Native `And`, `Xor`, and `Ite` gates with 2-level structural hashing, **O(1) De Morgan MUX (`(c & x) | (!c & y)`) & XOR-blend (`a ^ (m & (a ^ b))`) → `Ite` canonicalization**, canonical sorted `majority3`/`full_adder` carry-chain sharing across `bvult`/`bvuge`/`bvsub` (zero duplicate borrow chains on Rust `saturating_sub`), O(1) 1-level ITE cofactoring (for x86 `PSHUFB` / `VPBLENDVB` / `CMOV` mux trees), and ITE consensus clauses.
   - **O(N) 512-leaf GF(2) linear XOR-cone canonicalization**: automatically flattens, sorts, and cancels duplicate parity terms ($x \oplus x = 0$) across arbitrary XOR tree schedules (collapsing `PCLMULQDQ` / `GF2P8AFFINEQB` / CRC32 parity miters before SAT starts).
   - **x86-64 Parallel COI Lane Miter Decomposition + Fast-SAT Edge Simulation (`coi_partition_and_solve_mt`)**: runs 256-pattern simulation seeded with x86-64 edge bytes (`0x00`, `0xFF`, `0x80`, `0x7F`, `0x55`, `0xAA`, `0x0F`, `0x01`) for instant counterexample detection, then partitions `(distinct old_ymm new_ymm)` into disjoint SIMD lane cones and FRAIG-sweeps them in parallel (or sequentially with `--threads 1`).
 - **Exact 256-bit SMT-LIB2 Ring Normalizer + Known-Bits + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
@@ -29,17 +29,17 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 
 | x86-64 Miter | Result | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Speedup vs. Z3 / Bitwuzla |
 |---|---|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | `unsat` | 3,545.50 ms | 3,105.72 ms | **33.26 ms** | **107× / 93×** |
-| `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **15.34 ms** | **>650× / >650×** |
+| `256b_ymm_8x32_sat_miter` | `unsat` | 3,711.04 ms | 3,100.55 ms | **24.05 ms** | **154× / 129×** |
+| `256b_crc_xor_tree_miter` | `unsat` | *TO (10s)* | *TO (10s)* | **16.84 ms** | **>590× / >590×** |
 | `256b_avx2_32x8_hex_codec` | `unsat` | 77.57 ms | 4.31 ms | **2.92 ms** | **27× / 1.5×** |
-| `256b_2stage_sat_blend` | `unsat` | 412.20 ms | 1,063.96 ms | **27.62 ms** | **15× / 39×** |
+| `256b_2stage_sat_blend` | `unsat` | 414.11 ms | 1,083.99 ms | **15.84 ms** | **26× / 68×** |
 | `256b_vpshufb_hex_lut` | `unsat` | 40.63 ms | 23.38 ms | **3.36 ms** | **12× / 7.0×** |
-| `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **19.16 ms** | **>520× / >520×** |
+| `128b_pclmul_gf2_fold` | `unsat` | *TO (10s)* | *TO (10s)* | **18.09 ms** | **>550× / >550×** |
 | `128b_mulx_adcx_2limb` | `unsat` | *TO (10s)* | *TO (10s)* | **25.19 ms** | **>397× / >397×** |
-| `64b_wordcut_or_and_mul` | `unsat` | *TO (5s)* | 176.24 ms | **21.24 ms** | **>235× / 8.3×** |
-| `64b_ashr_shl_sext_mul` | `unsat` | 18.54 ms | 86.37 ms | **4.90 ms** | **3.8× / 17.6×** |
-| `64b_ite_distrib_mul` | `unsat` | 1.59 ms | 65.45 ms | **13.42 ms** | **0.1× / 4.9×** |
-| `64b_bvnot_mul_ident` | `unsat` | *TO (5s)* | 0.84 ms | **9.29 ms** | **>538× / 0.1×** |
+| `64b_wordcut_or_and_mul` | `unsat` | *TO (5s)* | 169.59 ms | **21.21 ms** | **>235× / 8.0×** |
+| `64b_ashr_shl_sext_mul` | `unsat` | 23.44 ms | 103.37 ms | **4.73 ms** | **5.0× / 21.9×** |
+| `64b_ite_distrib_mul` | `unsat` | 1.70 ms | 72.30 ms | **16.26 ms** | **0.1× / 4.4×** |
+| `64b_bvnot_mul_ident` | `unsat` | *TO (5s)* | 0.83 ms | **12.08 ms** | **>414× / 0.1×** |
 | `64b_fam5_ptr_nowrap` | `unsat` | 26.01 ms | 2.41 ms | **0.14 ms** | **186× / 17×** |
 | `256b_avx2_buggy_lane_sat` | `sat` | 465.71 ms | 21.61 ms | **2.13 ms** | **219× / 10×** |
 
@@ -47,10 +47,10 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 
 | SIMD Miter | Monolithic Bitwuzla | `pare-bv-sat` (`emit_cuts`) | Cuts → Steps | Cut-Plan Bitwuzla (1T) | Bitwuzla Speedup |
 |---|---:|---:|---:|---:|---:|
-| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | 33.26 ms | 24 → 17 | **94.83 ms** | **33.2×** |
-| `256b_2stage_sat_blend` | 1,059.02 ms | 27.62 ms | 24 → 17 | **22.35 ms** | **47.4×** |
-| `avx512_64x8_2stage` | 94.04 ms | 24.86 ms | 128 → 17 | **55.09 ms** | **1.7×** *(7.5× fewer steps)* |
-| `avx512_16x32_sat_miter` | *TO (5s)* | 145.00 ms | 48 → 33 | **210.98 ms** | **>24×** *(rescued!)* |
+| `256b_ymm_8x32_sat_miter` | 3,150.22 ms | **24.05 ms** | 24 → 17 | **94.83 ms** | **33.2×** |
+| `256b_2stage_sat_blend` | 1,059.02 ms | **15.84 ms** | 24 → 17 | **22.35 ms** | **47.4×** |
+| `avx512_64x8_2stage` | 92.66 ms | **14.97 ms** | 128 → 17 | **53.50 ms** | **1.7×** *(7.5× fewer steps)* |
+| `avx512_16x32_sat_miter` | *TO (5s)* | **89.12 ms** | 48 → 33 | **202.55 ms** | **>24×** *(rescued!)* |
 
 ### Bounded `QF_ABV` / `QF_AUFBV`, `bvsmod`, Layer-1 Hints, Incremental Sessions, & Pare Loop IR v2
 

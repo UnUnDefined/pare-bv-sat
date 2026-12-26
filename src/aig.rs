@@ -176,6 +176,27 @@ impl Circuit {
             }
         }
 
+        // De Morgan MUX / ITE canonicalization:
+        // `!(c & x) & !(!c & y)` == `ite(c, !x, !y)` (so `(c & x) | (!c & y)` == `ite(c, x, y)`!).
+        if a.is_inv() && b.is_inv() {
+            if let (Gate::And(a1, a2), Gate::And(b1, b2)) =
+                (self.nodes[a.node()], self.nodes[b.node()])
+            {
+                if a1 == b1.inv() {
+                    return self.ite(a1, a2.inv(), b2.inv());
+                }
+                if a1 == b2.inv() {
+                    return self.ite(a1, a2.inv(), b1.inv());
+                }
+                if a2 == b1.inv() {
+                    return self.ite(a2, a1.inv(), b2.inv());
+                }
+                if a2 == b2.inv() {
+                    return self.ite(a2, a1.inv(), b1.inv());
+                }
+            }
+        }
+
         if let Some(&idx) = self.and_table.get(&(a, b)) {
             return Signal::from_node(idx as usize, false);
         }
@@ -233,6 +254,15 @@ impl Circuit {
         let na = Signal::from_node(a_node, false);
         let nb = Signal::from_node(b_node, false);
 
+        // XOR-blend MUX canonicalization:
+        // `x ^ (m & (x ^ y))` == `ite(m, y, x)` (exact bitwise blend identity).
+        if let Some((m, y_eff, x_sig)) = self
+            .match_xor_blend(na, nb)
+            .or_else(|| self.match_xor_blend(nb, na))
+        {
+            return self.ite(m, y_eff, x_sig).apply_inv(flip);
+        }
+
         // Fast GF(2) symmetric-difference merge when either operand is a tracked XOR cone
         // (or both are singletons forming a 2-leaf cone).
         let a_single = [a_node as u32];
@@ -270,6 +300,23 @@ impl Circuit {
     #[inline]
     pub fn iff(&mut self, a: Signal, b: Signal) -> Signal {
         self.xor(a, b).inv()
+    }
+
+    #[inline]
+    fn match_xor_blend(&self, x_sig: Signal, rhs_sig: Signal) -> Option<(Signal, Signal, Signal)> {
+        if let Gate::And(u, v) = self.nodes[rhs_sig.node()] {
+            for (m, xor_s) in [(u, v), (v, u)] {
+                if let Gate::Xor(p, q) = self.nodes[xor_s.node()] {
+                    if p == x_sig {
+                        return Some((m, q.apply_inv(xor_s.is_inv()), x_sig));
+                    }
+                    if q == x_sig {
+                        return Some((m, p.apply_inv(xor_s.is_inv()), x_sig));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Hash-consed If-Then-Else: `if c { t } else { e }`.
@@ -407,6 +454,23 @@ impl Circuit {
         let sum = self.xor(a, b);
         let carry = self.and(a, b);
         (sum, carry)
+    }
+
+    /// Canonical hash-consed 3-input majority (`(a & b) | (a & c) | (b & c)`).
+    /// Sorting inputs by Signal ID guarantees `bv_uge`, `bv_ult`, `bv_add`, and `bv_sub`
+    /// structurally share identical ripple-carry / borrow chains (e.g. Rust `saturating_sub`).
+    pub fn majority3(&mut self, mut a: Signal, mut b: Signal, mut c: Signal) -> Signal {
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if b.0 > c.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let ab_xor = self.xor(a, b);
+        self.ite(ab_xor, c, a)
     }
 
     pub fn full_adder(&mut self, mut a: Signal, mut b: Signal, mut cin: Signal) -> (Signal, Signal) {
@@ -649,7 +713,7 @@ pub fn fraig_sweep_and_solve(
     let mut merges = 0usize;
     let mut const_merges = 0usize;
     let mut sat_checks = 0usize;
-    let fraig_conflict_limit: u64 = if order.len() < 400 { 24 } else { 48 };
+    let fraig_conflict_limit: u64 = if order.len() < 400 { 24 } else { 32 };
     const MAX_FRAIG_SAT_CHECKS: usize = 2_500;
     // Cap total sweeping time to <= min(20% of remaining budget, 350 ms) so small hard
     // arithmetic queries hand off promptly to CDCL without burning budget on futile merges!
@@ -665,6 +729,9 @@ pub fn fraig_sweep_and_solve(
         }
     };
     let mut sweep_aborted = false;
+
+    let mut focus_vars: Vec<usize> = Vec::with_capacity(32);
+    let mut focus_queue: Vec<usize> = Vec::with_capacity(32);
 
     for (pos, &node) in order.iter().enumerate() {
         let cur_sig = match orig.gate(node) {
@@ -737,6 +804,15 @@ pub fn fraig_sweep_and_solve(
             if refine_bits[node] == expected_ref {
                 let check_sig = if cur_flip { cur_sig.inv() } else { cur_sig };
                 let check_lit = lowerer.lower(&swept, &mut sat, check_sig);
+                collect_local_cone_vars(
+                    &swept,
+                    &lowerer,
+                    check_sig,
+                    24,
+                    &mut focus_queue,
+                    &mut focus_vars,
+                );
+                sat.focus_vars(&focus_vars);
                 sat_checks += 1;
                 match sat.solve_with_assumptions_deadline(
                     &[check_lit],
@@ -800,6 +876,15 @@ pub fn fraig_sweep_and_solve(
                         continue;
                     }
                     let diff_lit = lowerer.lower(&swept, &mut sat, diff_sig);
+                    collect_local_cone_vars(
+                        &swept,
+                        &lowerer,
+                        diff_sig,
+                        24,
+                        &mut focus_queue,
+                        &mut focus_vars,
+                    );
+                    sat.focus_vars(&focus_vars);
                     sat_checks += 1;
                     match sat.solve_with_assumptions_deadline(
                         &[diff_lit],
@@ -1388,6 +1473,60 @@ fn fraig_sweep_with_disjunction(
         res.input_model.resize(orig.num_inputs() as usize, false);
     }
     res
+}
+
+/// Collect up to `limit` lowered Tseitin variable IDs in a tiny BFS around `root`
+/// so incremental FRAIG SAT checks branch on the active local miter cone first.
+fn collect_local_cone_vars(
+    circuit: &Circuit,
+    lowerer: &TseitinLowerer,
+    root: Signal,
+    limit: usize,
+    queue: &mut Vec<usize>,
+    out_vars: &mut Vec<usize>,
+) {
+    queue.clear();
+    out_vars.clear();
+    let rnode = root.node();
+    if rnode == 0 {
+        return;
+    }
+    queue.push(rnode);
+    let mut head = 0usize;
+    while head < queue.len() && out_vars.len() < limit {
+        let n = queue[head];
+        head += 1;
+        if let Some(lit) = lowerer.try_cached_lit(Signal::from_node(n, false)) {
+            let v = lit.var();
+            if !out_vars.contains(&v) {
+                out_vars.push(v);
+            }
+        }
+        if queue.len() >= limit * 2 {
+            continue;
+        }
+        match circuit.gate(n) {
+            Gate::ConstFalse | Gate::Input(_) => {}
+            Gate::And(a, b) | Gate::Xor(a, b) => {
+                let an = a.node();
+                let bn = b.node();
+                if an != 0 && !queue.contains(&an) {
+                    queue.push(an);
+                }
+                if bn != 0 && !queue.contains(&bn) {
+                    queue.push(bn);
+                }
+            }
+            Gate::Ite(c, t, e) => {
+                // Push condition first so shared MUX selectors get top priority!
+                for cn in [c.node(), t.node(), e.node()] {
+                    if cn != 0 && !queue.contains(&cn) {
+                        queue.push(cn);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]

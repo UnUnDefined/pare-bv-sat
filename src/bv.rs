@@ -501,9 +501,7 @@ impl BvSolver {
         }
         let mut carry = Signal::TRUE;
         for i in 0..w {
-            let bi = b.bits[i].inv();
-            let ab_xor = self.circuit.xor(a.bits[i], bi);
-            carry = self.circuit.ite(ab_xor, carry, a.bits[i]);
+            carry = self.circuit.majority3(a.bits[i], b.bits[i].inv(), carry);
         }
         carry
     }

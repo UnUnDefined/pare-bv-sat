@@ -369,6 +369,84 @@ impl SatSolver {
             return false;
         }
 
+        // Fast zero-allocation path for short clauses (<= 4 literals: 100% of Tseitin CNF).
+        if lits.len() <= 4 {
+            let mut buf = [Lit(0); 4];
+            let mut n = 0usize;
+            for &lit in lits {
+                debug_assert!(lit.var() < self.num_vars);
+                let val = self.lit_val(lit);
+                if val == 1 {
+                    return true;
+                }
+                if val == -1 {
+                    continue;
+                }
+                buf[n] = lit;
+                n += 1;
+            }
+            // Insertion sort on <= 4 elements + dedup + tautology check.
+            for i in 1..n {
+                let key = buf[i];
+                let mut j = i;
+                while j > 0 && buf[j - 1] > key {
+                    buf[j] = buf[j - 1];
+                    j -= 1;
+                }
+                buf[j] = key;
+            }
+            let mut u = 0usize;
+            for i in 0..n {
+                if u > 0 {
+                    if buf[i] == buf[u - 1] {
+                        continue;
+                    }
+                    if buf[i] == buf[u - 1].neg() {
+                        return true;
+                    }
+                }
+                buf[u] = buf[i];
+                u += 1;
+            }
+            return match u {
+                0 => {
+                    if let Some(ref mut p) = self.proof {
+                        p.steps.push(ProofStep::Add(Vec::new()));
+                    }
+                    self.ok = false;
+                    false
+                }
+                1 => {
+                    self.enqueue(buf[0], REASON_DECISION);
+                    if self.propagate().is_some() {
+                        if let Some(ref mut p) = self.proof {
+                            p.steps.push(ProofStep::Add(Vec::new()));
+                        }
+                        self.ok = false;
+                        return false;
+                    }
+                    true
+                }
+                2 => {
+                    let a = buf[0];
+                    let b = buf[1];
+                    self.watches[a.0 as usize].push(Watch {
+                        blocker: b,
+                        cref: BINARY_CREF,
+                    });
+                    self.watches[b.0 as usize].push(Watch {
+                        blocker: a,
+                        cref: BINARY_CREF,
+                    });
+                    true
+                }
+                _ => {
+                    self.attach_clause(&buf[..u], false, 0);
+                    true
+                }
+            };
+        }
+
         // Simplify against level-0 assignments and deduplicate.
         let mut clean: Vec<Lit> = Vec::with_capacity(lits.len());
         for &lit in lits {
@@ -1003,6 +1081,43 @@ impl SatSolver {
         true
     }
 
+    /// Boost a small set of local cone variables above the current heap top so incremental
+    /// assumption checks (such as FRAIG equivalence checks) branch on the active cone first.
+    /// Earlier entries in `vars` (closest to the miter root / ITE selectors) receive slightly
+    /// higher priority so the heap pops them before deeper leaves.
+    pub fn focus_vars(&mut self, vars: &[usize]) {
+        if vars.is_empty() {
+            return;
+        }
+        let top_act = self
+            .heap
+            .heap
+            .first()
+            .map(|&v| self.activity[v])
+            .unwrap_or(0.0);
+        let step = (self.var_inc * 0.05).max(1e-30);
+        let n = vars.len();
+        let mut need_rescale = false;
+        for (i, &v) in vars.iter().enumerate() {
+            if v < self.num_vars && self.assigns[v] == 0 {
+                let boost = (top_act + self.var_inc).max(self.var_inc) + ((n - i) as f64) * step;
+                if self.activity[v] < boost {
+                    self.activity[v] = boost;
+                    if boost > 1e100 {
+                        need_rescale = true;
+                    }
+                    self.heap.bump(v, &self.activity);
+                }
+            }
+        }
+        if need_rescale {
+            for a in &mut self.activity {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+    }
+
     /// Solve under optional assumption literals, conflict budget, and real wall-clock deadline.
     pub fn solve_with_assumptions_deadline(
         &mut self,
@@ -1054,7 +1169,6 @@ impl SatSolver {
                 }
 
                 let (bt_level, lbd) = self.analyze(conflict);
-                let learnt = self.learnt_buf.clone();
                 self.stats.learnt_clauses += 1;
 
                 // Update Glucose/CaDiCaL fast & slow LBD EMAs with exact 1/n warmup!
@@ -1066,18 +1180,19 @@ impl SatSolver {
                 self.lbd_slow_ema += (lbd_f - self.lbd_slow_ema) * slow_alpha;
 
                 if let Some(ref mut p) = self.proof {
-                    p.steps.push(ProofStep::Add(learnt.clone()));
+                    p.steps.push(ProofStep::Add(self.learnt_buf.clone()));
                 }
 
                 self.cancel_until(bt_level);
 
-                match learnt.len() {
+                match self.learnt_buf.len() {
                     1 => {
-                        self.enqueue(learnt[0], REASON_DECISION);
+                        let u = self.learnt_buf[0];
+                        self.enqueue(u, REASON_DECISION);
                     }
                     2 => {
-                        let a = learnt[0];
-                        let b = learnt[1];
+                        let a = self.learnt_buf[0];
+                        let b = self.learnt_buf[1];
                         self.watches[a.0 as usize].push(Watch {
                             blocker: b,
                             cref: BINARY_CREF,
@@ -1089,9 +1204,12 @@ impl SatSolver {
                         self.enqueue(a, REASON_BINARY_BIT | b.0);
                     }
                     _ => {
-                        let cref = self.attach_clause(&learnt, true, lbd);
+                        let first = self.learnt_buf[0];
+                        let learnt_tmp = std::mem::take(&mut self.learnt_buf);
+                        let cref = self.attach_clause(&learnt_tmp, true, lbd);
+                        self.learnt_buf = learnt_tmp;
                         self.cla_bump(cref);
-                        self.enqueue(learnt[0], cref);
+                        self.enqueue(first, cref);
                     }
                 }
 

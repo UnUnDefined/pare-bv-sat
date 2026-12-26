@@ -421,11 +421,14 @@ struct Smt2Ctx {
     enable_ring: bool,
     ring: RingTable,
     bv_meta: HashMap<Vec<Signal>, BvMeta>,
-    /// Incremental 256-pattern word-level cut proving before `bvmul` (one-shot `solve_smt2` only).
+    /// Incremental 256-pattern word-level cut proving across `define-fun`s and `bvmul` operands
+    /// (one-shot `solve_smt2` only).
     enable_word_cuts: bool,
     sim_nodes: Vec<[u64; 4]>,
     word_sim_buckets: HashMap<(usize, u64, u64), Vec<Bv>>,
     word_cut_checks: usize,
+    word_cut_merges: usize,
+    word_cut_deadline: Option<Instant>,
     /// Precondition-derived unsigned variable intervals (only used in one-shot `solve_smt2`).
     var_bounds: HashMap<String, UInterval>,
     /// Set true while lowering top-level var-vs-const precondition assertions so SAT models
@@ -454,6 +457,8 @@ impl Smt2Ctx {
             sim_nodes: vec![[0u64; 4]],
             word_sim_buckets: HashMap::new(),
             word_cut_checks: 0,
+            word_cut_merges: 0,
+            word_cut_deadline: None,
             var_bounds: HashMap::new(),
             bypass_interval_cmp: false,
         }
@@ -518,7 +523,7 @@ impl Smt2Ctx {
                         z ^ (z >> 31)
                     };
                     let mut w0 = next();
-                    // Inject structured x86 edge patterns into low 16 bits of word 0:
+                    // Inject structured x86 edge patterns into low 8 bits of word 0:
                     let b = (id & 7) as usize;
                     let edge_bytes: [u8; 8] = [0x00, 0xFF, 0x80, 0x7F, 0x01, 0x55, 0xAA, 0x0F];
                     let mut edge_mask = 0u64;
@@ -576,6 +581,33 @@ impl Smt2Ctx {
                 .all(|(&sa, &sb)| eval_sig_sim(&self.sim_nodes, sa) == eval_sig_sim(&self.sim_nodes, sb))
     }
 
+    fn cone_exceeds_limit(&self, root: Signal, limit: usize) -> bool {
+        let c = &self.solver.circuit;
+        let mut seen: HashSet<usize> = HashSet::with_capacity(256);
+        let mut stack = vec![root.node()];
+        while let Some(n) = stack.pop() {
+            if n == 0 || !seen.insert(n) {
+                continue;
+            }
+            if seen.len() > limit {
+                return true;
+            }
+            match c.gate(n) {
+                Gate::ConstFalse | Gate::Input(_) => {}
+                Gate::And(a, b) | Gate::Xor(a, b) => {
+                    stack.push(a.node());
+                    stack.push(b.node());
+                }
+                Gate::Ite(cond, t, e) => {
+                    stack.push(cond.node());
+                    stack.push(t.node());
+                    stack.push(e.node());
+                }
+            }
+        }
+        false
+    }
+
     fn register_word_candidate(&mut self, bv: &Bv) {
         let w = bv.width();
         if !self.enable_word_cuts || w < 16 || w > 128 || bv.bits.iter().all(|s| s.is_const()) {
@@ -583,25 +615,41 @@ impl Smt2Ctx {
         }
         self.extend_sim_nodes();
         let (h1, h2) = self.hash_bv_sim(bv);
-        let bucket = self.word_sim_buckets.entry((w, h1, h2)).or_default();
-        if bucket.len() < 4 && !bucket.iter().any(|e| e.bits == bv.bits) {
-            bucket.push(bv.clone());
+        let entry = self.word_sim_buckets.entry((w, h1, h2)).or_default();
+        if entry.len() < 4 && !entry.iter().any(|e| e.bits == bv.bits) {
+            entry.push(bv.clone());
         }
     }
 
-    /// Word-level internal cut proving for `bvmul` operands: if an earlier BV `rep` matches
-    /// `bv` on all 256 x86-edge simulation patterns AND proves unconditionally equal (`(distinct bv rep)`
-    /// UNSAT within a tiny 4,000-conflict budget), replace `bv` with `rep` BEFORE bit-blasting
-    /// the multiplier!
-    fn try_canonicalize_mul_operand(&mut self, bv: Bv) -> Bv {
+    /// Word-level `bvmul` operand cut proving:
+    /// if an earlier BV `rep` matches `bv` on all 256 x86-edge simulation patterns AND proves
+    /// unconditionally equal (`(distinct bv rep)` UNSAT within a small isolated SAT conflict
+    /// budget), replace `bv` with `rep` IMMEDIATELY before building a Wallace multiplier!
+    fn try_canonicalize_word(
+        &mut self,
+        bv: Bv,
+        min_w: usize,
+        max_w: usize,
+        conflict_cap: u64,
+    ) -> Bv {
+        const MAX_WORD_CUT_CHECKS: usize = 64;
+        const MAX_WORD_CUT_NODES: usize = 80_000;
+        const MAX_CONE_NODES: usize = 6_000;
+
         let w = bv.width();
         if !self.enable_word_cuts
-            || w < 16
-            || w > 128
-            || self.word_cut_checks >= 64
+            || w < min_w
+            || w > max_w
+            || self.word_cut_checks >= MAX_WORD_CUT_CHECKS
+            || self.solver.circuit.num_nodes() > MAX_WORD_CUT_NODES
             || bv.bits.iter().all(|s| s.is_const())
         {
             return bv;
+        }
+        if let Some(dl) = self.word_cut_deadline {
+            if Instant::now() >= dl {
+                return bv;
+            }
         }
         self.extend_sim_nodes();
         let (h1, h2) = self.hash_bv_sim(&bv);
@@ -619,10 +667,9 @@ impl Smt2Ctx {
             if !self.bvs_match_sim(&bv, rep) {
                 continue;
             }
-            if self.word_cut_checks >= 64 {
+            if self.word_cut_checks >= MAX_WORD_CUT_CHECKS {
                 break;
             }
-            self.word_cut_checks += 1;
             let diff = self.solver.bv_eq(&bv, rep).inv();
             if diff == Signal::FALSE {
                 return rep.clone();
@@ -630,6 +677,10 @@ impl Smt2Ctx {
             if diff == Signal::TRUE {
                 continue;
             }
+            if self.cone_exceeds_limit(diff, MAX_CONE_NODES) {
+                continue;
+            }
+            self.word_cut_checks += 1;
             // Isolated tiny SAT check on ONLY the cone of `diff` (unconditional equivalence!).
             let mut probe_sat = crate::sat::SatSolver::new();
             let mut probe_low = crate::aig::TseitinLowerer::new(&mut probe_sat);
@@ -637,10 +688,15 @@ impl Smt2Ctx {
             let proved = if !probe_sat.add_unit(lit) {
                 true
             } else {
-                probe_sat.solve_with_assumptions(&[], Some(4_000)) == SolveStatus::Unsat
+                probe_sat.solve_with_assumptions_deadline(
+                    &[],
+                    Some(conflict_cap),
+                    self.word_cut_deadline,
+                ) == SolveStatus::Unsat
             };
             if proved {
-                // Unconditionally identical! Propagate metadata & unify to `rep` before `bvmul`!
+                // Unconditionally identical! Merge entire word in one shot before FRAIG/bvmul!
+                self.word_cut_merges += w;
                 if self.enable_ring {
                     let m_rep = self.get_meta(rep);
                     self.record_meta(&bv, m_rep);
@@ -1451,7 +1507,7 @@ impl Smt2Ctx {
                 }
                 let mut acc = self.lower_term(&args[0])?.as_bv()?.clone();
                 if self.enable_word_cuts {
-                    acc = self.try_canonicalize_mul_operand(acc);
+                    acc = self.try_canonicalize_word(acc, 16, 128, 4_000);
                 }
                 for a in &args[1..] {
                     let mut rb = self.lower_term(a)?.as_bv()?.clone();
@@ -1459,7 +1515,7 @@ impl Smt2Ctx {
                         return Err(LowerError::Parse("BV operand width mismatch".to_string()));
                     }
                     if self.enable_word_cuts {
-                        rb = self.try_canonicalize_mul_operand(rb);
+                        rb = self.try_canonicalize_word(rb, 16, 128, 4_000);
                     }
                     let w = acc.width();
                     let next = self.solver.bv_mul(&acc, &rb);
@@ -2321,6 +2377,7 @@ pub fn solve_smt2_full(
     // (`>= 100 KB`, 0 `bvmul`, no arrays, no precondition bounds) to eliminate lowering overhead!
     ctx.enable_ring = !(smt2.len() >= 100_000 && !has_bvmul && !has_array && ctx.var_bounds.is_empty());
     ctx.enable_word_cuts = has_bvmul;
+    ctx.word_cut_deadline = deadline;
     let mut saw_check_sat = false;
     let mut dead_defs_sliced = 0usize;
     let mut named_defs: Vec<NamedDef> = Vec::new();
@@ -2408,13 +2465,13 @@ pub fn solve_smt2_full(
                     // evaluate once and store directly in globals!
                     match ctx.lower_term(&items[4]) {
                         Ok(val) => {
+                            let is_bare_alias = items[4].sym().is_some();
                             if ctx.enable_word_cuts {
                                 if let TermVal::Bv(ref bv) = val {
                                     ctx.register_word_candidate(bv);
                                 }
                             }
                             if emit_cuts && !matches!(val, TermVal::Array(_)) {
-                                let is_bare_alias = items[4].sym().is_some();
                                 let is_const = val.is_const();
                                 if !is_bare_alias && !is_const {
                                     let width = match sort {
@@ -2503,9 +2560,9 @@ pub fn solve_smt2_full(
                     status: SolveStatus::Unknown,
                     elapsed_us: t0.elapsed().as_micros(),
                     model: BTreeMap::new(),
-                    fraig_merges: 0,
+                    fraig_merges: ctx.word_cut_merges,
                     fraig_const_merges: 0,
-                    fraig_sat_checks: 0,
+                    fraig_sat_checks: ctx.word_cut_checks,
                     aig_nodes: ctx.solver.circuit.num_nodes(),
                     dead_defs_sliced,
                     cuts: Vec::new(),
@@ -2522,9 +2579,9 @@ pub fn solve_smt2_full(
             status: SolveStatus::Unsat,
             elapsed_us: t0.elapsed().as_micros(),
             model: BTreeMap::new(),
-            fraig_merges: 0,
+            fraig_merges: ctx.word_cut_merges,
             fraig_const_merges: 0,
-            fraig_sat_checks: 0,
+            fraig_sat_checks: ctx.word_cut_checks,
             aig_nodes: ctx.solver.circuit.num_nodes(),
             dead_defs_sliced,
             cuts: Vec::new(),
@@ -2548,9 +2605,9 @@ pub fn solve_smt2_full(
             status,
             elapsed_us: t0.elapsed().as_micros(),
             model,
-            fraig_merges: 0,
+            fraig_merges: ctx.word_cut_merges,
             fraig_const_merges: 0,
-            fraig_sat_checks: 0,
+            fraig_sat_checks: ctx.word_cut_checks,
             aig_nodes,
             dead_defs_sliced,
             cuts: Vec::new(),
@@ -2591,9 +2648,9 @@ pub fn solve_smt2_full(
         status: res.status,
         elapsed_us: t0.elapsed().as_micros(),
         model,
-        fraig_merges: res.merges,
+        fraig_merges: res.merges + ctx.word_cut_merges,
         fraig_const_merges: res.const_merges,
-        fraig_sat_checks: res.sat_checks,
+        fraig_sat_checks: res.sat_checks + ctx.word_cut_checks,
         aig_nodes,
         dead_defs_sliced,
         cuts,
