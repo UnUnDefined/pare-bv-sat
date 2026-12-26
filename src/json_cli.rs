@@ -679,6 +679,117 @@ pub(crate) fn format_certified_solve_result_json(
     json
 }
 
+fn parse_emit_cert_opts(obj: &BTreeMap<String, Json>) -> Result<(bool, usize), String> {
+    let emit_cert = obj
+        .get("emit_cert")
+        .map(|v| v.as_bool())
+        .transpose()?
+        .unwrap_or(false);
+    let max_cert_bytes = obj
+        .get("max_cert_bytes")
+        .or_else(|| obj.get("cert_max_bytes"))
+        .map(|v| v.as_u64())
+        .transpose()?
+        .map(|n| {
+            if n == 0 {
+                crate::lrat::DEFAULT_CERT_MAX_BYTES
+            } else {
+                n as usize
+            }
+        })
+        .unwrap_or(crate::lrat::DEFAULT_CERT_MAX_BYTES);
+    Ok((emit_cert, max_cert_bytes))
+}
+
+fn remaining_ms_from_start(t_start: std::time::Instant, timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == 0 {
+        return Some(0);
+    }
+    let elapsed_ms = t_start.elapsed().as_millis() as u64;
+    if elapsed_ms >= timeout_ms {
+        None
+    } else {
+        Some((timeout_ms - elapsed_ms).max(1))
+    }
+}
+
+fn insert_obligation_cert_fields(
+    m: &mut BTreeMap<String, Json>,
+    ob: crate::smt2_parser::ObligationCert,
+) {
+    match ob.outcome {
+        crate::bv_cert::CertOutcome::Certified(art) => {
+            m.insert("cert_status".to_string(), Json::Str("certified".to_string()));
+            m.insert(
+                "cert_format".to_string(),
+                Json::Str("EVIS-CERT-v1".to_string()),
+            );
+            m.insert(
+                "cert_bytes".to_string(),
+                Json::Int(art.bytes.len() as i128),
+            );
+            m.insert("cert_sha256".to_string(), Json::Str(art.sha256_hex));
+            m.insert(
+                "cert_num_vars".to_string(),
+                Json::Int(art.num_vars as i128),
+            );
+            m.insert(
+                "cert_num_orig_clauses".to_string(),
+                Json::Int(art.num_orig_clauses as i128),
+            );
+            m.insert(
+                "cert_num_steps".to_string(),
+                Json::Int(art.num_steps as i128),
+            );
+            m.insert(
+                "cert_b64".to_string(),
+                Json::Str(crate::bindag::encode_base64(&art.bytes)),
+            );
+            m.insert(
+                "obligation_evbd_bytes".to_string(),
+                Json::Int(ob.evbd_slab.len() as i128),
+            );
+            m.insert(
+                "obligation_evbd_sha256".to_string(),
+                Json::Str(ob.evbd_sha256_hex),
+            );
+            m.insert(
+                "obligation_evbd_b64".to_string(),
+                Json::Str(crate::bindag::encode_base64(&ob.evbd_slab)),
+            );
+        }
+        crate::bv_cert::CertOutcome::Unsupported(reason) => {
+            m.insert(
+                "cert_status".to_string(),
+                Json::Str("unsupported".to_string()),
+            );
+            m.insert("cert_reason".to_string(), Json::Str(reason));
+        }
+        crate::bv_cert::CertOutcome::BudgetExceeded(reason) => {
+            m.insert(
+                "cert_status".to_string(),
+                Json::Str("budget_exceeded".to_string()),
+            );
+            m.insert("cert_reason".to_string(), Json::Str(reason));
+        }
+        crate::bv_cert::CertOutcome::NotApplicable => {
+            m.insert(
+                "cert_status".to_string(),
+                Json::Str("not_applicable".to_string()),
+            );
+        }
+        crate::bv_cert::CertOutcome::Timeout => {
+            m.insert("cert_status".to_string(), Json::Str("timeout".to_string()));
+        }
+    }
+}
+
+fn format_obligation_cert_json(ob: crate::smt2_parser::ObligationCert) -> Json {
+    let mut m = BTreeMap::new();
+    insert_obligation_cert_fields(&mut m, ob);
+    Json::Object(m)
+}
+
 pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
     match handle_request_inner(input, bitwuzla) {
         Ok(val) => val.to_json_string(),
@@ -703,6 +814,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
             m.insert("evbd_v1".to_string(), Json::Bool(true));
             m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
+            m.insert("discovery_lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
                 "default_threads".to_string(),
@@ -1105,23 +1217,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .map(|v| v.as_bool())
                 .transpose()?
                 .unwrap_or(false);
-            let emit_cert = obj
-                .get("emit_cert")
-                .map(|v| v.as_bool())
-                .transpose()?
-                .unwrap_or(false);
-            let cert_max_bytes = obj
-                .get("cert_max_bytes")
-                .map(|v| v.as_u64())
-                .transpose()?
-                .map(|n| {
-                    if n == 0 {
-                        crate::lrat::DEFAULT_CERT_MAX_BYTES
-                    } else {
-                        n as usize
-                    }
-                })
-                .unwrap_or(crate::lrat::DEFAULT_CERT_MAX_BYTES);
+            let (emit_cert, cert_max_bytes) = parse_emit_cert_opts(obj)?;
             let max_threads = obj
                 .get("max_threads")
                 .map(|v| v.as_u64())
@@ -1310,6 +1406,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             Ok(Json::Object(m))
         }
         "abduce_guard" => {
+            let t_req = std::time::Instant::now();
             let base_smt2 = obj.get("smt2").ok_or("missing 'smt2'")?.as_str()?;
             let bad = obj.get("bad").ok_or("missing 'bad'")?.as_str()?;
             let var = obj.get("var").ok_or("missing 'var'")?.as_str()?;
@@ -1324,9 +1421,32 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .unwrap_or(5_000);
             let var2 = obj.get("var2").map(Json::as_str).transpose()?;
+            let (emit_cert, max_cert_bytes) = parse_emit_cert_opts(obj)?;
             let res = crate::smt2_parser::abduce_guard(
                 base_smt2, bad, var, mode, var2, timeout_ms,
             )?;
+            let cert_opt = if emit_cert {
+                if res.non_vacuous
+                    && let Some(ref g) = res.guard_smt2
+                {
+                    let t_cert = std::time::Instant::now();
+                    let ob = match remaining_ms_from_start(t_req, timeout_ms) {
+                        Some(rem_ms) => crate::smt2_parser::certify_abduce_guard(
+                            base_smt2,
+                            bad,
+                            g,
+                            rem_ms,
+                            max_cert_bytes,
+                        )?,
+                        None => crate::smt2_parser::ObligationCert::timeout(),
+                    };
+                    Some((ob, t_cert.elapsed().as_micros()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("status".to_string(), Json::Str(res.status.to_string()));
@@ -1344,15 +1464,34 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("sat_queries".to_string(), Json::Int(res.sat_queries as i128));
             m.insert(
                 "elapsed_ms".to_string(),
-                Json::Float(res.elapsed_us as f64 / 1000.0),
+                Json::Float(if emit_cert {
+                    t_req.elapsed().as_micros() as f64 / 1000.0
+                } else {
+                    res.elapsed_us as f64 / 1000.0
+                }),
             );
             if let Some(reason) = res.reason {
                 m.insert("reason".to_string(), Json::Str(reason));
+            }
+            if emit_cert {
+                if let Some((ob, cert_us)) = cert_opt {
+                    insert_obligation_cert_fields(&mut m, ob);
+                    m.insert(
+                        "cert_elapsed_ms".to_string(),
+                        Json::Float(cert_us as f64 / 1000.0),
+                    );
+                } else {
+                    m.insert(
+                        "cert_status".to_string(),
+                        Json::Str("not_applicable".to_string()),
+                    );
+                }
             }
             Ok(Json::Object(m))
         }
         "abduce_invariant" => {
             use crate::smt2_parser::{AbduceInvariantRequest, PhiVar, abduce_invariant};
+            let t_req = std::time::Instant::now();
             let mut phi_vars = Vec::new();
             for item in obj.get("phi_vars").ok_or("missing 'phi_vars'")?.as_array()? {
                 let (name, next, width) = match item {
@@ -1376,7 +1515,9 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                     candidate_preds.push(pred.as_str()?.to_owned());
                 }
             }
-            let res = abduce_invariant(&AbduceInvariantRequest {
+            let timeout_ms = obj.get("timeout_ms").map(Json::as_u64).transpose()?.unwrap_or(5000);
+            let (emit_cert, max_cert_bytes) = parse_emit_cert_opts(obj)?;
+            let req = AbduceInvariantRequest {
                 base_smt2: obj.get("base_smt2").map(Json::as_str).transpose()?.unwrap_or("").into(),
                 init_smt2: obj.get("init_smt2").ok_or("missing 'init_smt2'")?.as_str()?.into(),
                 step_smt2: obj.get("step_smt2").ok_or("missing 'step_smt2'")?.as_str()?.into(),
@@ -1384,8 +1525,28 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 bad_smt2: obj.get("bad_smt2").ok_or("missing 'bad_smt2'")?.as_str()?.into(),
                 phi_vars,
                 candidate_preds,
-                timeout_ms: obj.get("timeout_ms").map(Json::as_u64).transpose()?.unwrap_or(5000),
-            })?;
+                timeout_ms,
+            };
+            let res = abduce_invariant(&req)?;
+            let cert_bundle_opt = if emit_cert && res.status == "proved" {
+                let t_cert = std::time::Instant::now();
+                let bundle = match remaining_ms_from_start(t_req, timeout_ms) {
+                    Some(rem_ms) => crate::smt2_parser::certify_abduce_invariant(
+                        &req,
+                        &res.predicates,
+                        rem_ms,
+                        max_cert_bytes,
+                    )?,
+                    None => crate::smt2_parser::InvariantCertBundle {
+                        init: crate::smt2_parser::ObligationCert::timeout(),
+                        inductive: crate::smt2_parser::ObligationCert::timeout(),
+                        safety: crate::smt2_parser::ObligationCert::timeout(),
+                    },
+                };
+                Some((bundle, t_cert.elapsed().as_micros()))
+            } else {
+                None
+            };
             let mut m = BTreeMap::from([
                 ("ok".into(), Json::Bool(true)),
                 ("status".into(), Json::Str(res.status.into())),
@@ -1393,7 +1554,14 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 ("predicates".into(), Json::Array(res.predicates.into_iter().map(Json::Str).collect())),
                 ("rounds".into(), Json::Int(res.rounds as i128)),
                 ("sat_queries".into(), Json::Int(res.sat_queries as i128)),
-                ("elapsed_ms".into(), Json::Float(res.elapsed_us as f64 / 1000.0)),
+                (
+                    "elapsed_ms".into(),
+                    Json::Float(if emit_cert {
+                        t_req.elapsed().as_micros() as f64 / 1000.0
+                    } else {
+                        res.elapsed_us as f64 / 1000.0
+                    }),
+                ),
             ]);
             if let Some(inv) = res.invariant_smt2 {
                 m.insert("invariant_smt2".into(), Json::Str(inv));
@@ -1401,9 +1569,72 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             if let Some(reason) = res.reason {
                 m.insert("reason".into(), Json::Str(reason));
             }
+            if emit_cert {
+                if let Some((bundle, cert_us)) = cert_bundle_opt {
+                    let mut all_certified = true;
+                    let mut total_bytes: usize = 0;
+                    let mut first_fail: Option<(&'static str, Option<String>)> = None;
+                    for ob in [&bundle.init, &bundle.inductive, &bundle.safety] {
+                        match &ob.outcome {
+                            crate::bv_cert::CertOutcome::Certified(art) => {
+                                total_bytes += art.bytes.len();
+                            }
+                            crate::bv_cert::CertOutcome::Unsupported(r) => {
+                                all_certified = false;
+                                if first_fail.is_none() {
+                                    first_fail = Some(("unsupported", Some(r.clone())));
+                                }
+                            }
+                            crate::bv_cert::CertOutcome::BudgetExceeded(r) => {
+                                all_certified = false;
+                                if first_fail.is_none() {
+                                    first_fail = Some(("budget_exceeded", Some(r.clone())));
+                                }
+                            }
+                            crate::bv_cert::CertOutcome::Timeout => {
+                                all_certified = false;
+                                if first_fail.is_none() {
+                                    first_fail = Some(("timeout", None));
+                                }
+                            }
+                            crate::bv_cert::CertOutcome::NotApplicable => {
+                                all_certified = false;
+                                if first_fail.is_none() {
+                                    first_fail = Some(("not_applicable", None));
+                                }
+                            }
+                        }
+                    }
+                    if all_certified {
+                        m.insert("cert_status".into(), Json::Str("certified".into()));
+                        m.insert("cert_format".into(), Json::Str("EVIS-CERT-v1".into()));
+                        m.insert("cert_bytes".into(), Json::Int(total_bytes as i128));
+                    } else if let Some((st, reason)) = first_fail {
+                        m.insert("cert_status".into(), Json::Str(st.into()));
+                        if let Some(r) = reason {
+                            m.insert("cert_reason".into(), Json::Str(r));
+                        }
+                    }
+                    let mut certs_map = BTreeMap::new();
+                    certs_map.insert("init".into(), format_obligation_cert_json(bundle.init));
+                    certs_map.insert(
+                        "inductive".into(),
+                        format_obligation_cert_json(bundle.inductive),
+                    );
+                    certs_map.insert("safety".into(), format_obligation_cert_json(bundle.safety));
+                    m.insert("certs".into(), Json::Object(certs_map));
+                    m.insert(
+                        "cert_elapsed_ms".into(),
+                        Json::Float(cert_us as f64 / 1000.0),
+                    );
+                } else {
+                    m.insert("cert_status".into(), Json::Str("not_applicable".into()));
+                }
+            }
             Ok(Json::Object(m))
         }
         "cegis_synth" => {
+            let t_req = std::time::Instant::now();
             let parse_vars = |arr: &[Json], label: &str| -> Result<Vec<crate::smt2_parser::SynthVar>, String> {
                 let mut out = Vec::with_capacity(arr.len());
                 for item in arr {
@@ -1517,6 +1748,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .transpose()?
                 .map(|n| n as usize)
                 .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
+            let (emit_cert, max_cert_bytes) = parse_emit_cert_opts(obj)?;
 
             let req = crate::smt2_parser::CegisSynthRequest {
                 params,
@@ -1532,6 +1764,21 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 max_threads,
             };
             let res = crate::smt2_parser::cegis_synth(&req)?;
+            let cert_opt = if emit_cert && res.status == crate::sat::SolveStatus::Sat {
+                let t_cert = std::time::Instant::now();
+                let ob = match remaining_ms_from_start(t_req, timeout_ms) {
+                    Some(rem_ms) => crate::smt2_parser::certify_cegis_synth(
+                        &req,
+                        &res.params,
+                        rem_ms,
+                        max_cert_bytes,
+                    )?,
+                    None => crate::smt2_parser::ObligationCert::timeout(),
+                };
+                Some((ob, t_cert.elapsed().as_micros()))
+            } else {
+                None
+            };
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("status".to_string(), Json::Str(status_to_str(res.status).to_string()));
@@ -1553,10 +1800,28 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("cex_count".to_string(), Json::Int(res.cex_count as i128));
             m.insert(
                 "elapsed_ms".to_string(),
-                Json::Float(res.elapsed_us as f64 / 1000.0),
+                Json::Float(if emit_cert {
+                    t_req.elapsed().as_micros() as f64 / 1000.0
+                } else {
+                    res.elapsed_us as f64 / 1000.0
+                }),
             );
             if let Some(reason) = res.reason {
                 m.insert("reason".to_string(), Json::Str(reason));
+            }
+            if emit_cert {
+                if let Some((ob, cert_us)) = cert_opt {
+                    insert_obligation_cert_fields(&mut m, ob);
+                    m.insert(
+                        "cert_elapsed_ms".to_string(),
+                        Json::Float(cert_us as f64 / 1000.0),
+                    );
+                } else {
+                    m.insert(
+                        "cert_status".to_string(),
+                        Json::Str("not_applicable".to_string()),
+                    );
+                }
             }
             Ok(Json::Object(m))
         }

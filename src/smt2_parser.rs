@@ -4854,6 +4854,9 @@ impl Default for Smt2Session {
 mod abduction;
 pub use abduction::*;
 
+mod discovery_cert;
+pub use discovery_cert::*;
+
 /// Variable declaration for `cegis_synth` (`width == 0` denotes `Bool`, `width >= 1` denotes `(_ BitVec width)`).
 #[derive(Debug, Clone)]
 pub struct SynthVar {

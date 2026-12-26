@@ -448,6 +448,13 @@ fn reject_free(node: &Sexp<'_>, forbidden: &HashSet<&str>, bound: &mut Vec<Strin
 }
 
 impl AbduceInvariantRequest {
+    pub(super) fn expanded_base_smt2(&self) -> Result<String, String> {
+        match self.base() {
+            Ok(s) => Ok(s),
+            Err(Stop::Invalid(e) | Stop::Unknown(e)) => Err(e),
+        }
+    }
+
     // Base assumptions must be loop constants. A state-dependent assumption
     // at level zero could silently rule out reachable states on the next step.
     fn base(&self) -> Proof<String> {
