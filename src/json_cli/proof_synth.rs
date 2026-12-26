@@ -227,3 +227,127 @@ pub(super) fn model_json(model: BTreeMap<String, smt::ModelVal>) -> Json {
             .collect(),
     )
 }
+
+// Costs are additive penalties on parameter-only predicates. Tables are
+// syntactic sugar for equalities on a finite opcode selector.
+fn penalties(
+    req: &smt::CegisSynthRequest,
+    value: &Json,
+    out: &mut Vec<smt::proof_synth::Weight>,
+) -> Result<(), String> {
+    let selector = || {
+        req.params
+            .iter()
+            .find(|p| matches!(p.name.as_str(), "op" | "opcode"))
+            .or_else(|| {
+                if req.params.len() == 1 {
+                    req.params.first()
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                "ambiguous opcode selector: nest costs under a parameter name".to_string()
+            })
+    };
+    let name = |p: &smt::SynthVar| smt::owned_sexp_to_smt2(&smt::sym_to_owned_sexp(&p.name));
+    let entry = |p: &smt::SynthVar, key: &str, cost: &Json| -> Result<_, String> {
+        let v = if let Some(hex) = key.strip_prefix("0x").or_else(|| key.strip_prefix("#x")) {
+            u64::from_str_radix(hex, 16)
+        } else if let Some(bits) = key.strip_prefix("#b") {
+            u64::from_str_radix(bits, 2)
+        } else {
+            key.parse::<u64>()
+        }
+        .map_err(|_| format!("invalid opcode '{key}'"))?;
+        let width = p.width.max(1);
+        if width < 64 && v >= (1u64 << width) {
+            return Err(format!("opcode {key} out of range"));
+        }
+        let literal = if p.width == 0 {
+            (v == 1).to_string()
+        } else {
+            format!("(_ bv{v} {width})")
+        };
+        Ok((format!("(= {} {literal})", name(p)), cost.as_u64()?))
+    };
+    match value {
+        Json::Object(table) => {
+            for (key, val) in table {
+                if let Some(p) = req.params.iter().find(|p| p.name == *key) {
+                    match val {
+                        Json::Object(map) => {
+                            for (k, n) in map {
+                                out.push(entry(p, k, n)?);
+                            }
+                        }
+                        Json::Array(arr) => {
+                            for (i, n) in arr.iter().enumerate() {
+                                out.push(entry(p, &i.to_string(), n)?);
+                            }
+                        }
+                        _ => {
+                            let pred = if p.width == 0 {
+                                name(p)
+                            } else {
+                                format!("(distinct {} (_ bv0 {}))", name(p), p.width)
+                            };
+                            out.push((pred, val.as_u64()?));
+                        }
+                    }
+                } else {
+                    out.push(entry(selector()?, key, val)?);
+                }
+            }
+        }
+        Json::Array(arr) => {
+            for (i, n) in arr.iter().enumerate() {
+                if let Json::Object(o) = n {
+                    let text = required(o, "smt2")?.as_str()?;
+                    out.push((text.into(), required(o, "cost")?.as_u64()?));
+                } else {
+                    out.push(entry(selector()?, &i.to_string(), n)?);
+                }
+            }
+        }
+        _ => return Err("expected a cost table or array".into()),
+    }
+    Ok(())
+}
+
+pub(super) fn cegis_options(
+    m: &Object,
+    req: &smt::CegisSynthRequest,
+) -> Result<smt::proof_synth::Options, String> {
+    let costs = if flag(m, "optimize_cost", false)? {
+        let mut weights = vec![];
+        for key in ["op_costs", "candidate_costs"] {
+            if let Some(value) = m.get(key) {
+                penalties(req, value, &mut weights)?;
+            }
+        }
+        if weights.is_empty() {
+            return Err("optimize_cost requires op_costs or candidate_costs".into());
+        }
+        Some(weights)
+    } else {
+        None
+    };
+    let predicates = if flag(m, "allow_branchless_split", false)? {
+        let mut terms = vec![];
+        if let Some(v) = m.get("split_predicates") {
+            for term in v.as_array()? {
+                let expr = if let Json::Object(o) = term {
+                    required(o, "smt2")?
+                } else {
+                    term
+                };
+                terms.push(expr.as_str()?.into());
+            }
+        }
+        Some(terms)
+    } else {
+        None
+    };
+    Ok(smt::proof_synth::Options { costs, predicates })
+}

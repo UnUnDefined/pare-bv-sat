@@ -1,9 +1,12 @@
 //! Untrusted discovery. Every certificate is rebuilt from the caller's
 //! declarations and a refutation in the original SMT vocabulary.
 mod interpolation;
+mod synthesis;
 use super::*;
 use crate::sat::SatSolver;
 use abduction::{Proof, ProofSession, Stop};
+pub(super) use synthesis::Objective;
+pub(crate) use synthesis::{Options, Weight, synthesize};
 
 pub(crate) struct Term {
     pub id: String,

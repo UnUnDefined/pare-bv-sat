@@ -980,7 +980,10 @@ fn handle_request_inner(
             m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("discovery_lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("binary_cert_framing_v1".to_string(), Json::Bool(true));
-            for capability in ["mus_mcs_v1", "backbone_equiv_v1", "craig_interpolate_v1"] {
+            for capability in [
+                "proof_synth_v1", "mus_mcs_v1", "backbone_equiv_v1",
+                "craig_interpolate_v1", "cegis_cost_and_split_v1",
+            ] {
                 m.insert(capability.into(), Json::Bool(true));
             }
             m.insert("lrat_bve_trim_v1".to_string(), Json::Bool(true));
@@ -1961,29 +1964,27 @@ fn handle_request_inner(
                 timeout_ms,
                 max_threads,
             };
-            let (res, cert_opt) = if emit_cert {
-                let (r, ob_opt, cert_us) =
-                    crate::smt2_parser::cegis_synth_certified(&req, max_cert_bytes)?;
-                (r, ob_opt.map(|ob| (ob, cert_us)))
-            } else {
-                (crate::smt2_parser::cegis_synth(&req)?, None)
-            };
+            let options = proof_synth::cegis_options(obj, &req)?;
+            let candidate = crate::smt2_parser::proof_synth::synthesize(
+                &req, options, emit_cert.then_some(max_cert_bytes),
+            )?;
+            let res = candidate.result;
+            let cert_opt = candidate.cert;
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("status".to_string(), Json::Str(status_to_str(res.status).to_string()));
-            if res.status == crate::sat::SolveStatus::Sat {
-                let mut pm = BTreeMap::new();
-                for (k, v) in res.params {
-                    match v {
-                        crate::smt2_parser::ModelVal::Bool(b) => {
-                            pm.insert(k, Json::Bool(b));
-                        }
-                        crate::smt2_parser::ModelVal::BvHex(hex) => {
-                            pm.insert(k, Json::Str(hex));
-                        }
-                    }
-                }
-                m.insert("params".to_string(), Json::Object(pm));
+            if let Some(cost) = candidate.cost {
+                m.insert("cost".into(), Json::Int(cost as i128));
+                m.insert("optimal".into(), Json::Bool(candidate.optimal));
+            }
+            if let Some(split) = candidate.split {
+                m.insert("split".into(), Json::Object(BTreeMap::from([
+                    ("cond_smt2".into(), Json::Str(split.condition)),
+                    ("params_true".into(), proof_synth::model_json(split.yes)),
+                    ("params_false".into(), proof_synth::model_json(split.no)),
+                ])));
+            } else if res.status == crate::sat::SolveStatus::Sat {
+                m.insert("params".into(), proof_synth::model_json(res.params));
             }
             m.insert("rounds".to_string(), Json::Int(res.rounds as i128));
             m.insert("cex_count".to_string(), Json::Int(res.cex_count as i128));

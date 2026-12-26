@@ -6224,7 +6224,7 @@ fn lower_constraint_list_in_ctx(
 /// paired with a constant-specialized verifier (leveraging GF(2) XOR-cones, exact RingPoly CSE,
 /// 256-bit exhaustive evaluation for `<= 24`-bit input domains, and parallel COI FRAIG!).
 pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> {
-    cegis_synth_inner(req, None)
+    cegis_synth_inner(req, None, None)
 }
 
 /// Native in-process CEGIS with direct single-pass `EVIS-CERT-v1` LRAT certification:
@@ -6236,7 +6236,7 @@ pub fn cegis_synth_certified(
     cert_max_bytes: usize,
 ) -> Result<(CegisSynthResult, Option<ObligationCert>, u128), String> {
     let mut cert_out: Option<(ObligationCert, u128)> = None;
-    let res = cegis_synth_inner(req, Some((cert_max_bytes, &mut cert_out)))?;
+    let res = cegis_synth_inner(req, Some((cert_max_bytes, &mut cert_out)), None)?;
     let (ob, us) = match cert_out {
         Some((o, u)) => (Some(o), u),
         None => (None, 0),
@@ -6247,6 +6247,7 @@ pub fn cegis_synth_certified(
 fn cegis_synth_inner(
     req: &CegisSynthRequest,
     mut cert_sink: Option<(usize, &mut Option<(ObligationCert, u128)>)>,
+    mut objective: Option<&mut proof_synth::Objective>,
 ) -> Result<CegisSynthResult, String> {
     let t0 = Instant::now();
     let deadline = if req.timeout_ms > 0 {
@@ -6358,6 +6359,10 @@ fn cegis_synth_inner(
                 });
             }
         }
+    }
+
+    if let Some(obj) = &mut objective {
+        obj.compile(&mut synth_sess.ctx)?;
     }
 
     // Helper: instantiate one concrete counterexample `cex_map` into `synth_sess` via lexical
@@ -6657,6 +6662,11 @@ fn cegis_synth_inner(
                 };
                 **slot = Some((ob, t_cert.elapsed().as_micros()));
             }
+            if let Some(obj) = &mut objective
+                && obj.tighten(&mut synth_sess, &cand_params)
+            {
+                continue;
+            }
             return Ok(CegisSynthResult {
                 status: SolveStatus::Sat,
                 params: cand_params,
@@ -6910,6 +6920,11 @@ fn cegis_synth_inner(
                 // Formally verified across ALL inputs!
                 if let (Some((_, slot)), Some(dc)) = (cert_sink.as_mut(), direct_cert) {
                     **slot = Some(dc);
+                }
+                if let Some(obj) = &mut objective
+                    && obj.tighten(&mut synth_sess, &cand_params)
+                {
+                    continue;
                 }
                 return Ok(CegisSynthResult {
                     status: SolveStatus::Sat,
