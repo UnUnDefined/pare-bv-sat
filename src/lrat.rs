@@ -85,9 +85,8 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
-    for chunk in chunks {
+    let (blocks, rem) = data.as_chunks::<64>();
+    for chunk in blocks {
         compress(&mut h, chunk);
     }
     let mut tail = [0u8; 128];
@@ -703,3 +702,28 @@ impl LratState {
     }
 }
 
+#[cfg(test)]
+mod sha256_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_including_multiblock() {
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            bytes_to_hex(&sha256_bytes(&million_a)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+}
