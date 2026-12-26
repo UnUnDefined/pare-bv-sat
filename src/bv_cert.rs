@@ -5,6 +5,8 @@
 //! reconstruct base CNF clauses `1..=N_orig` directly from the original `EVBD` v1 slab and
 //! check the binary `LRAT` refutation in linear time.
 
+mod input_tree;
+
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
@@ -1621,6 +1623,7 @@ pub fn solve_evbd_certified(
         }
     }
 
+    let mut tree_proof = None;
     let mut fraig_stats = CertifiedFraigStats::default();
     let status = if !load_ok {
         SolveStatus::Unsat
@@ -1649,17 +1652,23 @@ pub fn solve_evbd_certified(
         } else {
             let small_inputs = collect_unassigned_inputs(&sat, &cnf.sym_wires, 12);
             if let Some(ref small) = small_inputs {
-                // For circuits with 9..=12 remaining inputs, try a tightly budgeted Pure-RUP
-                // Certified FRAIG sweep before MSB-first branching. For <=8 remaining inputs
-                // (<=256 cases), MSB-first prioritized CDCL finishes faster without FRAIG probe
-                // overhead (eliminating ~450 wasted probes on 1-hot CRC/shift miters).
-                let fraig_res = if small.len() > 8 && cnf.num_vars >= 4_000 {
-                    run_certified_fraig(&mut sat, &cnf, false, true, deadline, &mut fraig_stats)
-                } else {
-                    SolveStatus::Unknown
-                };
-                if fraig_res != SolveStatus::Unknown {
-                    fraig_res
+                // A complete input tree has at most 256 leaves here. Larger
+                // input sets keep the existing budgeted FRAIG sweep.
+                let mut result = SolveStatus::Unknown;
+                if cnf.num_vars >= 4_000 {
+                    if small.len() <= 8 {
+                        tree_proof = input_tree::prove(&mut sat, &cnf, small, deadline);
+                        if tree_proof.is_some() {
+                            result = SolveStatus::Unsat;
+                        }
+                    } else {
+                        result = run_certified_fraig(
+                            &mut sat, &cnf, false, true, deadline, &mut fraig_stats,
+                        );
+                    }
+                }
+                if result != SolveStatus::Unknown {
+                    result
                 } else {
                     // MSB-first branching on tiny <=12-bit input cubes collapses half the circuit
                     // at every upper decision level (5x-10x faster & smaller LRAT proofs on CRC/shift).
@@ -1732,7 +1741,7 @@ pub fn solve_evbd_certified(
 
     match status {
         SolveStatus::Unsat => {
-            let lrat = sat.take_lrat().expect("LRAT enabled");
+            let lrat = tree_proof.unwrap_or_else(|| sat.take_lrat().expect("LRAT enabled"));
             let nv = lrat.num_vars;
             let no = lrat.num_orig_clauses;
             let cert = match lrat.into_cert(evbd_sha256) {
