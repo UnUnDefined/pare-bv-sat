@@ -1218,7 +1218,7 @@ impl SatSolver {
 
     /// Materialize a lazy level-0 unit clause on demand and return its 1-based LRAT ID.
     /// Does not touch `lrat.l0_seen`, `lrat.hint_buf`, `lrat.res_vars`, or `self.analyze_stack`.
-    fn lrat_ensure_l0_unit(&mut self, var: usize) -> u64 {
+    pub(crate) fn lrat_ensure_l0_unit(&mut self, var: usize) -> u64 {
         let existing = self.lrat.as_ref().unwrap().unit_id[var];
         if existing != 0 {
             return existing;

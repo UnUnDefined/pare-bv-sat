@@ -1305,3 +1305,60 @@ fn binary_cert_framing_v1_mode_b_memfd_scm_rights() {
     assert!(st.success(), "--serve-bin --sock-fd exited with {st}");
 }
 
+
+#[test]
+fn certified_input_tree_checks_all_leaves_and_falls_back_on_sat_or_budget() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // Make a large circuit with few inputs. The carry-free identity holds
+    // everywhere. Its mutant has a unique model at the very last leaf.
+    let build = |width: u16, mutant: bool| {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let z = b.unary(OP_ZERO_EXT, SORT_BV, 64, x, 64 - u32::from(width));
+        let k = b.bv_u64(0x9e37_79b9_7f4a_7c15, 64);
+        let a = b.binary(OP_BMUL, SORT_BV, 64, z, k);
+        let y = b.binary(OP_BMUL, SORT_BV, 64, a, k);
+        let p = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+        let g = b.binary(OP_BAND, SORT_BV, 64, a, y);
+        let one = b.bv_u64(1, 64);
+        let carries = b.binary(OP_BSHL, SORT_BV, 64, g, one);
+        let lhs = b.binary(OP_BADD, SORT_BV, 64, p, carries);
+        let rhs = b.binary(OP_BADD, SORT_BV, 64, a, y);
+        let mut bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        if mutant {
+            let last = b.bv_u64((1 << width) - 1, width);
+            let hit = b.binary(OP_EQ, SORT_BOOL, 1, x, last);
+            bad = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
+        }
+        b.finish(&[bad])
+    };
+    let solve = |slab: &[u8], budget| {
+        solve_evbd_certified(slab, 15_000, true, false, false, 1, CutPlanOptions::default(), budget)
+            .unwrap()
+    };
+    let mut checker = ExternalChecker::try_spawn();
+    for width in [4, 5, 8] {
+        let slab = build(width, false);
+        let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = result.cert else { panic!("missing tree proof") };
+        assert!(art.num_vars >= 4_000);
+        assert!(art.num_steps >= (2 << width) - 1);
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+            assert!(chk.verify(&build(width, true), &art.bytes).is_err());
+        }
+    }
+    let sat = solve(&build(8, true), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
+    assert_eq!(sat.solve.model["x"], ModelVal::BvHex("0xff".into()));
+
+    let capped = solve(&build(4, false), CERT_HEADER_SIZE);
+    assert_eq!(capped.solve.status, SolveStatus::Unsat);
+    assert!(matches!(capped.cert, CertOutcome::BudgetExceeded(_)));
+}
