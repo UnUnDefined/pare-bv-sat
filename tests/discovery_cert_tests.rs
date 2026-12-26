@@ -1580,3 +1580,54 @@ fn certified_shift_work_estimate_is_not_a_minimum_proof_size() {
         checker.verify(&slab, &tight.bytes).unwrap();
     }
 }
+
+#[test]
+fn certified_sparse_xor_prefix_excludes_only_proved_selectors() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // Two incompatible pairings of the same four decoder outputs feed
+    // a long shared recurrence. The other 60 inputs remain unrestricted.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let [a, c, d, e] = [0, 1, 2, 3].map(|k| {
+        let rotated = b.unary(OP_ROTATE_RIGHT, SORT_BV, 64, hot, k);
+        b.binary(OP_BAND, SORT_BV, 64, rotated, one)
+    });
+    let ac = b.binary(OP_BXOR, SORT_BV, 64, a, c);
+    let de = b.binary(OP_BXOR, SORT_BV, 64, d, e);
+    let ad = b.binary(OP_BXOR, SORT_BV, 64, a, d);
+    let ce = b.binary(OP_BXOR, SORT_BV, 64, c, e);
+    let mut lhs = b.binary(OP_BXOR, SORT_BV, 64, ac, de);
+    let mut rhs = b.binary(OP_BXOR, SORT_BV, 64, ad, ce);
+    for side in [&mut lhs, &mut rhs] {
+        *side = b.binary(OP_BXOR, SORT_BV, 64, *side, hot);
+        for k in 1..=48 {
+            let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, *side, k);
+            *side = b.binary(OP_BXOR, SORT_BV, 64, *side, y);
+        }
+    }
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |input: &[u8], cap| {
+        solve_evbd_certified(input, 5000, true, false, false, 1, CutPlanOptions::default(), cap)
+            .unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else { panic!("missing XOR proof") };
+    assert!(art.num_steps > 4_000, "unexpected tree fallback: {}", art.num_steps);
+    let CertOutcome::Certified(tight) = solve(&slab, art.bytes.len()).cert else { panic!() };
+    assert_eq!(art.bytes, tight.bytes);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    let changed = b.binary(OP_BXOR, SORT_BV, 64, rhs, e);
+    let mutant = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+    let model = solve(&b.finish(&[mutant]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(model.solve.status, SolveStatus::Sat);
+    assert!(matches!(model.cert, CertOutcome::NotApplicable));
+}
