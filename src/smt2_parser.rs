@@ -54,9 +54,53 @@ pub struct Smt2SolveResult {
 }
 
 #[derive(Debug, Clone)]
+enum ArrayVal {
+    /// Uninterpreted base array `id` mapping `BitVec(key_w) -> Bool | BitVec(val_w)`.
+    Base {
+        id: u32,
+        key_w: usize,
+        val_is_bool: bool,
+        val_w: usize,
+    },
+    /// Persistent functional write `store(prev, idx, val)`.
+    Store {
+        prev: Box<ArrayVal>,
+        idx: Bv,
+        val: Box<TermVal>,
+    },
+    /// Conditional array mux `ite(cond, then_arr, else_arr)`.
+    Ite {
+        cond: Signal,
+        then_arr: Box<ArrayVal>,
+        else_arr: Box<ArrayVal>,
+    },
+}
+
+impl ArrayVal {
+    fn key_width(&self) -> usize {
+        match self {
+            ArrayVal::Base { key_w, .. } => *key_w,
+            ArrayVal::Store { prev, .. } => prev.key_width(),
+            ArrayVal::Ite { then_arr, .. } => then_arr.key_width(),
+        }
+    }
+
+    fn val_spec(&self) -> (bool, usize) {
+        match self {
+            ArrayVal::Base {
+                val_is_bool, val_w, ..
+            } => (*val_is_bool, *val_w),
+            ArrayVal::Store { prev, .. } => prev.val_spec(),
+            ArrayVal::Ite { then_arr, .. } => then_arr.val_spec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum TermVal {
     Bool(Signal),
     Bv(Bv),
+    Array(ArrayVal),
 }
 
 impl TermVal {
@@ -64,6 +108,7 @@ impl TermVal {
         match self {
             TermVal::Bool(s) => Ok(*s),
             TermVal::Bv(b) => Err(format!("expected Bool, got BitVec({})", b.width())),
+            TermVal::Array(_) => Err("expected Bool, got Array".to_string()),
         }
     }
 
@@ -71,15 +116,58 @@ impl TermVal {
         match self {
             TermVal::Bv(b) => Ok(b),
             TermVal::Bool(_) => Err("expected BitVec, got Bool".to_string()),
+            TermVal::Array(_) => Err("expected BitVec, got Array".to_string()),
+        }
+    }
+
+    fn as_array(&self) -> Result<&ArrayVal, String> {
+        match self {
+            TermVal::Array(a) => Ok(a),
+            TermVal::Bool(_) => Err("expected Array, got Bool".to_string()),
+            TermVal::Bv(b) => Err(format!("expected Array, got BitVec({})", b.width())),
+        }
+    }
+
+    fn is_const(&self) -> bool {
+        match self {
+            TermVal::Bool(s) => s.is_const(),
+            TermVal::Bv(bv) => bv.bits.iter().all(|s| s.is_const()),
+            TermVal::Array(_) => false,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DeclSort {
     Bool,
     BitVec(usize),
+    Array {
+        key_w: usize,
+        val_is_bool: bool,
+        val_w: usize,
+    },
 }
+
+#[derive(Debug, Clone)]
+struct UfSig {
+    id: u32,
+    arg_sorts: Vec<DeclSort>,
+    ret_sort: DeclSort,
+}
+
+/// One Ackermannized base-array read or UF call site for lazy CEGAR congruence enforcement.
+#[derive(Debug, Clone)]
+struct AckSite {
+    /// Group key: `(is_uf, symbol_id)` so all reads of base array `k` share one group and
+    /// all calls to UF `f` share one group.
+    group_key: (bool, u32),
+    /// Argument bit-vectors / Bool signals (`[idx]` for array reads, `[arg0, ...]` for UF calls).
+    args: Vec<TermVal>,
+    /// Fresh bit-vector / Bool placeholder representing the read/call output.
+    res: TermVal,
+}
+
+const MAX_ACKERMANN_SITES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 enum UnsignedCmp {
@@ -314,11 +402,20 @@ struct Smt2Ctx {
     declared: Vec<(String, TermVal)>,
     /// Global term environment (declared consts + 0-arg define-funs).
     globals: HashMap<String, TermVal>,
+    /// Declared non-nullary uninterpreted functions (name -> UfSig).
+    ufs: HashMap<String, UfSig>,
     /// Parameterized define-fun macros.
     macros: HashMap<String, MacroDef>,
     /// Lexical `let` / macro-parameter scopes.
     scopes: Vec<HashMap<String, TermVal>>,
     assertions: Vec<Signal>,
+    /// Monotonic IDs for distinct base arrays and UFs (never reused across push/pop).
+    next_array_id: u32,
+    next_uf_id: u32,
+    /// Ackermannized base-array read sites and UF call sites for lazy CEGAR congruence.
+    ack_sites: Vec<AckSite>,
+    /// Structural memoization cache for identical base-array reads / UF calls.
+    ack_memo: HashMap<((bool, u32), Vec<Vec<Signal>>), TermVal>,
     /// Exact mod-2^w commutative-ring normalizer + carry-chain tracker (width <= 256).
     ring: RingTable,
     bv_meta: HashMap<Vec<Signal>, BvMeta>,
@@ -335,9 +432,14 @@ impl Smt2Ctx {
             solver: BvSolver::new(64),
             declared: Vec::new(),
             globals: HashMap::new(),
+            ufs: HashMap::new(),
             macros: HashMap::new(),
             scopes: Vec::new(),
             assertions: Vec::new(),
+            next_array_id: 0,
+            next_uf_id: 0,
+            ack_sites: Vec::new(),
+            ack_memo: HashMap::new(),
             ring: RingTable::new(),
             bv_meta: HashMap::new(),
             var_bounds: HashMap::new(),
@@ -401,10 +503,30 @@ impl Smt2Ctx {
                 }
                 Ok(DeclSort::BitVec(w))
             }
-            Sexp::List(items) if items.first().and_then(Sexp::sym) == Some("Array") => {
-                Err(LowerError::Unsupported(UnsupportedTheory(
-                    "Array sort (QF_ABV) not supported in QF_BV engine".to_string(),
-                )))
+            Sexp::List(items) if items.len() == 3 && items[0].sym() == Some("Array") => {
+                let key_sort = self.parse_sort(&items[1])?;
+                let val_sort = self.parse_sort(&items[2])?;
+                let DeclSort::BitVec(key_w) = key_sort else {
+                    return Err(LowerError::Unsupported(UnsupportedTheory(
+                        "only BitVec-indexed arrays (Array (_ BitVec K) (_ BitVec V | Bool)) are supported"
+                            .to_string(),
+                    )));
+                };
+                match val_sort {
+                    DeclSort::Bool => Ok(DeclSort::Array {
+                        key_w,
+                        val_is_bool: true,
+                        val_w: 1,
+                    }),
+                    DeclSort::BitVec(val_w) => Ok(DeclSort::Array {
+                        key_w,
+                        val_is_bool: false,
+                        val_w,
+                    }),
+                    DeclSort::Array { .. } => Err(LowerError::Unsupported(UnsupportedTheory(
+                        "nested Array sorts are not supported in bounded QF_ABV engine".to_string(),
+                    ))),
+                }
             }
             other => Err(LowerError::Unsupported(UnsupportedTheory(format!(
                 "unsupported sort: {other:?}"
@@ -440,9 +562,272 @@ impl Smt2Ctx {
                 }
                 TermVal::Bv(bv)
             }
+            DeclSort::Array {
+                key_w,
+                val_is_bool,
+                val_w,
+            } => {
+                let id = self.next_array_id;
+                self.next_array_id += 1;
+                TermVal::Array(ArrayVal::Base {
+                    id,
+                    key_w,
+                    val_is_bool,
+                    val_w,
+                })
+            }
         };
-        self.declared.push((name.to_string(), val.clone()));
+        if !matches!(val, TermVal::Array(_)) {
+            self.declared.push((name.to_string(), val.clone()));
+        }
         self.globals.insert(name.to_string(), val)
+    }
+
+    fn declare_uf(
+        &mut self,
+        name: &str,
+        arg_sexps: &[Sexp<'_>],
+        ret_sexp: &Sexp<'_>,
+    ) -> Result<Option<UfSig>, LowerError> {
+        let mut arg_sorts = Vec::with_capacity(arg_sexps.len());
+        for s in arg_sexps {
+            let sort = self.parse_sort(s)?;
+            if matches!(sort, DeclSort::Array { .. }) {
+                return Err(LowerError::Unsupported(UnsupportedTheory(format!(
+                    "uninterpreted function '{name}' with Array argument sort not supported"
+                ))));
+            }
+            arg_sorts.push(sort);
+        }
+        let ret_sort = self.parse_sort(ret_sexp)?;
+        if matches!(ret_sort, DeclSort::Array { .. }) {
+            return Err(LowerError::Unsupported(UnsupportedTheory(format!(
+                "uninterpreted function '{name}' with Array return sort not supported"
+            ))));
+        }
+        let id = self.next_uf_id;
+        self.next_uf_id += 1;
+        Ok(self.ufs.insert(
+            name.to_string(),
+            UfSig {
+                id,
+                arg_sorts,
+                ret_sort,
+            },
+        ))
+    }
+
+    fn ack_key_for(group_key: (bool, u32), args: &[TermVal]) -> Option<((bool, u32), Vec<Vec<Signal>>)> {
+        let mut sigs = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                TermVal::Bool(s) => sigs.push(vec![*s]),
+                TermVal::Bv(bv) => sigs.push(bv.bits.clone()),
+                TermVal::Array(_) => return None,
+            }
+        }
+        Some((group_key, sigs))
+    }
+
+    fn ackermann_apply(
+        &mut self,
+        group_key: (bool, u32),
+        args: Vec<TermVal>,
+        ret_sort: DeclSort,
+    ) -> Result<TermVal, LowerError> {
+        let Some(memo_key) = Self::ack_key_for(group_key, &args) else {
+            return Err(LowerError::Unsupported(UnsupportedTheory(
+                "higher-order array argument not supported".to_string(),
+            )));
+        };
+        if let Some(existing) = self.ack_memo.get(&memo_key) {
+            return Ok(existing.clone());
+        }
+        if self.ack_sites.len() >= MAX_ACKERMANN_SITES {
+            return Err(LowerError::Unsupported(UnsupportedTheory(format!(
+                "bounded QF_AUFBV Ackermann site cap ({MAX_ACKERMANN_SITES}) exceeded"
+            ))));
+        }
+        let res = match ret_sort {
+            DeclSort::Bool => TermVal::Bool(self.solver.circuit.new_input()),
+            DeclSort::BitVec(w) => {
+                let mut bits = Vec::with_capacity(w);
+                for _ in 0..w {
+                    bits.push(self.solver.circuit.new_input());
+                }
+                let bv = Bv { bits };
+                if w <= 256 {
+                    let aid = self.ring.atom_for(&bv);
+                    self.record_meta(
+                        &bv,
+                        BvMeta {
+                            interval: Some(UInterval::full(w)),
+                            poly: Some(RingPoly::atom(w, aid)),
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+                TermVal::Bv(bv)
+            }
+            DeclSort::Array { .. } => {
+                return Err(LowerError::Unsupported(UnsupportedTheory(
+                    "array-returning UF not supported".to_string(),
+                )));
+            }
+        };
+        self.ack_sites.push(AckSite {
+            group_key,
+            args,
+            res: res.clone(),
+        });
+        self.ack_memo.insert(memo_key, res.clone());
+        Ok(res)
+    }
+
+    fn rebuild_ack_memo(&mut self) {
+        self.ack_memo.clear();
+        for site in &self.ack_sites {
+            if let Some(key) = Self::ack_key_for(site.group_key, &site.args) {
+                self.ack_memo.insert(key, site.res.clone());
+            }
+        }
+    }
+
+    fn has_congruence_pairs(&self) -> bool {
+        if self.ack_sites.len() < 2 {
+            return false;
+        }
+        let mut seen: HashSet<(bool, u32)> = HashSet::with_capacity(self.ack_sites.len());
+        for s in &self.ack_sites {
+            if !seen.insert(s.group_key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Topologically evaluate every AIG node in `self.solver.circuit` from the current
+    /// satisfying assignment in `self.solver.sat` (defaulting unlowered inputs to `false`).
+    fn eval_all_nodes_from_sat(&self) -> Vec<bool> {
+        let c = &self.solver.circuit;
+        let n = c.num_nodes();
+        let mut vals = vec![false; n];
+        for idx in 1..n {
+            vals[idx] = match c.gate(idx) {
+                Gate::ConstFalse => false,
+                Gate::Input(_) => {
+                    let sig = Signal::from_node(idx, false);
+                    if let Some(lit) = self.solver.lowerer.try_cached_lit(sig) {
+                        self.solver.sat.lit_val(lit) == 1
+                    } else {
+                        false
+                    }
+                }
+                Gate::And(a, b) => {
+                    let va = vals[a.node()] ^ a.is_inv();
+                    let vb = vals[b.node()] ^ b.is_inv();
+                    va & vb
+                }
+                Gate::Xor(a, b) => {
+                    let va = vals[a.node()] ^ a.is_inv();
+                    let vb = vals[b.node()] ^ b.is_inv();
+                    va ^ vb
+                }
+                Gate::Ite(cond, t, e) => {
+                    let vc = vals[cond.node()] ^ cond.is_inv();
+                    if vc {
+                        vals[t.node()] ^ t.is_inv()
+                    } else {
+                        vals[e.node()] ^ e.is_inv()
+                    }
+                }
+            };
+        }
+        vals
+    }
+
+    fn eval_term_from_nodes(term: &TermVal, node_vals: &[bool]) -> Vec<bool> {
+        match term {
+            TermVal::Bool(s) => vec![node_vals[s.node()] ^ s.is_inv()],
+            TermVal::Bv(bv) => bv
+                .bits
+                .iter()
+                .map(|&s| node_vals[s.node()] ^ s.is_inv())
+                .collect(),
+            TermVal::Array(_) => Vec::new(),
+        }
+    }
+
+    /// Scan all `AckSite` pairs within each `(is_uf, symbol_id)` group against the current
+    /// SAT model `node_vals`, encoding exact congruence axioms `(!all_args_eq \/ res_eq)`
+    /// ONLY for violated pairs (lazy CEGAR Ackermannization).
+    fn encode_violated_congruence_axioms(&mut self, node_vals: &[bool]) -> Vec<Signal> {
+        let n = self.ack_sites.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        let mut groups: HashMap<(bool, u32), Vec<usize>> = HashMap::new();
+        for (idx, site) in self.ack_sites.iter().enumerate() {
+            groups.entry(site.group_key).or_default().push(idx);
+        }
+        let mut violated_pairs: Vec<(usize, usize)> = Vec::new();
+        for indices in groups.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            let arg_vals: Vec<Vec<Vec<bool>>> = indices
+                .iter()
+                .map(|&i| {
+                    self.ack_sites[i]
+                        .args
+                        .iter()
+                        .map(|a| Self::eval_term_from_nodes(a, node_vals))
+                        .collect()
+                })
+                .collect();
+            let res_vals: Vec<Vec<bool>> = indices
+                .iter()
+                .map(|&i| Self::eval_term_from_nodes(&self.ack_sites[i].res, node_vals))
+                .collect();
+            for p in 0..indices.len() {
+                for q in (p + 1)..indices.len() {
+                    if arg_vals[p] == arg_vals[q] && res_vals[p] != res_vals[q] {
+                        violated_pairs.push((indices[p], indices[q]));
+                    }
+                }
+            }
+        }
+        let mut axioms = Vec::with_capacity(violated_pairs.len());
+        for (i, j) in violated_pairs {
+            let args_i = self.ack_sites[i].args.clone();
+            let args_j = self.ack_sites[j].args.clone();
+            let res_i = self.ack_sites[i].res.clone();
+            let res_j = self.ack_sites[j].res.clone();
+            let mut all_args_eq = Signal::TRUE;
+            for (ai, aj) in args_i.iter().zip(args_j.iter()) {
+                let eq = self.terms_eq_exact(ai, aj);
+                all_args_eq = self.solver.circuit.and(all_args_eq, eq);
+            }
+            let res_eq = self.terms_eq_exact(&res_i, &res_j);
+            let impl_sig = self.solver.circuit.or(all_args_eq.inv(), res_eq);
+            axioms.push(impl_sig);
+        }
+        axioms
+    }
+
+    fn terms_eq_exact(&mut self, a: &TermVal, b: &TermVal) -> Signal {
+        match (a, b) {
+            (TermVal::Bool(sa), TermVal::Bool(sb)) => self.solver.circuit.iff(*sa, *sb),
+            (TermVal::Bv(ba), TermVal::Bv(bb)) => {
+                if ba.bits == bb.bits {
+                    Signal::TRUE
+                } else {
+                    self.solver.bv_eq(ba, bb)
+                }
+            }
+            _ => Signal::FALSE,
+        }
     }
 
     fn lower_term(&mut self, sexp: &Sexp<'_>) -> Result<TermVal, LowerError> {
@@ -553,6 +938,32 @@ impl Smt2Ctx {
                     let res = self.lower_term(&body_sexp);
                     self.scopes.pop();
                     return res;
+                }
+
+                // Uninterpreted function call (`QF_UFBV` / `QF_AUFBV`)?
+                if let Some(uf) = self.ufs.get(head).cloned() {
+                    if uf.arg_sorts.len() != args.len() {
+                        return Err(LowerError::Parse(format!(
+                            "UF '{head}' expects {} args, got {}",
+                            uf.arg_sorts.len(),
+                            args.len()
+                        )));
+                    }
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for (a, expected_sort) in args.iter().zip(uf.arg_sorts.iter()) {
+                        let val = self.lower_term(a)?;
+                        match (&val, expected_sort) {
+                            (TermVal::Bool(_), DeclSort::Bool) => {}
+                            (TermVal::Bv(bv), DeclSort::BitVec(w)) if bv.width() == *w => {}
+                            _ => {
+                                return Err(LowerError::Parse(format!(
+                                    "UF '{head}' argument sort mismatch"
+                                )));
+                            }
+                        }
+                        lowered_args.push(val);
+                    }
+                    return self.ackermann_apply((true, uf.id), lowered_args, uf.ret_sort);
                 }
 
                 self.lower_op(head, args)
@@ -752,43 +1163,7 @@ impl Smt2Ctx {
                 let c = self.lower_term(&args[0])?.as_bool()?;
                 let t = self.lower_term(&args[1])?;
                 let e = self.lower_term(&args[2])?;
-                match (t, e) {
-                    (TermVal::Bool(tb), TermVal::Bool(eb)) => {
-                        Ok(TermVal::Bool(self.solver.circuit.ite(c, tb, eb)))
-                    }
-                    (TermVal::Bv(tb), TermVal::Bv(eb)) => {
-                        if tb.width() != eb.width() {
-                            return Err(LowerError::Parse("ite branch width mismatch".to_string()));
-                        }
-                        if c == Signal::TRUE {
-                            return Ok(TermVal::Bv(tb));
-                        }
-                        if c == Signal::FALSE {
-                            return Ok(TermVal::Bv(eb));
-                        }
-                        let res = self.solver.bv_ite(c, &tb, &eb);
-                        if res.width() <= 256 {
-                            let mt = self.get_meta(&tb);
-                            let me = self.get_meta(&eb);
-                            let interval = match (mt.interval, me.interval) {
-                                (Some(it), Some(ie)) => Some(UInterval::join(it, ie)),
-                                _ => None,
-                            };
-                            let aid = self.ring.atom_for(&res);
-                            self.record_meta(
-                                &res,
-                                BvMeta {
-                                    interval,
-                                    poly: Some(RingPoly::atom(res.width(), aid)),
-                                    slice_of: None,
-                                    src_id: None,
-                                },
-                            );
-                        }
-                        Ok(TermVal::Bv(res))
-                    }
-                    _ => Err(LowerError::Parse("ite branch sort mismatch".to_string())),
-                }
+                self.ite_term_val(c, &t, &e)
             }
 
             // --- Unary BV operators ---
@@ -878,6 +1253,7 @@ impl Smt2Ctx {
             "bvurem" => self.bin_bv(args, |s, a, b| s.bv_udiv_urem(a, b).1),
             "bvsdiv" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).0),
             "bvsrem" => self.bin_bv(args, |s, a, b| s.bv_sdiv_srem(a, b).1),
+            "bvsmod" => self.bin_bv(args, |s, a, b| s.bv_smod(a, b)),
             // Strict SMT-LIB2 shift semantics (`shift >= width => 0 / sign-fill`)!
             "bvshl" => {
                 if args.len() != 2 {
@@ -983,12 +1359,172 @@ impl Smt2Ctx {
             "bvsgt" => self.cmp_bv(args, |s, a, b| s.bv_sgt(a, b)),
             "bvsge" => self.cmp_bv(args, |s, a, b| s.bv_sge(a, b)),
 
-            "select" | "store" => Err(LowerError::Unsupported(UnsupportedTheory(format!(
-                "array operator '{op}' not supported in QF_BV engine"
-            )))),
+            // --- Bounded QF_ABV Array Read-over-Write + Lazy Ackermannization ---
+            "store" => self.lower_store(args),
+            "select" => self.lower_select(args),
             other => Err(LowerError::Unsupported(UnsupportedTheory(format!(
                 "unsupported SMT-LIB2 operator '{other}'"
             )))),
+        }
+    }
+
+    fn ite_term_val(&mut self, c: Signal, t: &TermVal, e: &TermVal) -> Result<TermVal, LowerError> {
+        match (t, e) {
+            (TermVal::Bool(tb), TermVal::Bool(eb)) => {
+                Ok(TermVal::Bool(self.solver.circuit.ite(c, *tb, *eb)))
+            }
+            (TermVal::Bv(tb), TermVal::Bv(eb)) => {
+                if tb.width() != eb.width() {
+                    return Err(LowerError::Parse("ite branch width mismatch".to_string()));
+                }
+                if c == Signal::TRUE || tb.bits == eb.bits {
+                    return Ok(TermVal::Bv(tb.clone()));
+                }
+                if c == Signal::FALSE {
+                    return Ok(TermVal::Bv(eb.clone()));
+                }
+                let res = self.solver.bv_ite(c, tb, eb);
+                if res.width() <= 256 {
+                    let mt = self.get_meta(tb);
+                    let me = self.get_meta(eb);
+                    let interval = match (mt.interval, me.interval) {
+                        (Some(it), Some(ie)) => Some(UInterval::join(it, ie)),
+                        _ => None,
+                    };
+                    let aid = self.ring.atom_for(&res);
+                    self.record_meta(
+                        &res,
+                        BvMeta {
+                            interval,
+                            poly: Some(RingPoly::atom(res.width(), aid)),
+                            slice_of: None,
+                            src_id: None,
+                        },
+                    );
+                }
+                Ok(TermVal::Bv(res))
+            }
+            (TermVal::Array(ta), TermVal::Array(ea)) => {
+                if ta.key_width() != ea.key_width() || ta.val_spec() != ea.val_spec() {
+                    return Err(LowerError::Parse("ite array sort mismatch".to_string()));
+                }
+                if c == Signal::TRUE {
+                    return Ok(TermVal::Array(ta.clone()));
+                }
+                if c == Signal::FALSE {
+                    return Ok(TermVal::Array(ea.clone()));
+                }
+                Ok(TermVal::Array(ArrayVal::Ite {
+                    cond: c,
+                    then_arr: Box::new(ta.clone()),
+                    else_arr: Box::new(ea.clone()),
+                }))
+            }
+            _ => Err(LowerError::Parse("ite branch sort mismatch".to_string())),
+        }
+    }
+
+    fn lower_store(&mut self, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
+        if args.len() != 3 {
+            return Err(LowerError::Parse("store expects 3 args".to_string()));
+        }
+        let arr = self.lower_term(&args[0])?.as_array()?.clone();
+        let idx = self.lower_term(&args[1])?.as_bv()?.clone();
+        let val = self.lower_term(&args[2])?;
+        if idx.width() != arr.key_width() {
+            return Err(LowerError::Parse(format!(
+                "store index width mismatch: expected {}, got {}",
+                arr.key_width(),
+                idx.width()
+            )));
+        }
+        let (val_is_bool, val_w) = arr.val_spec();
+        match (&val, val_is_bool) {
+            (TermVal::Bool(_), true) => {}
+            (TermVal::Bv(bv), false) if bv.width() == val_w => {}
+            _ => {
+                return Err(LowerError::Parse(
+                    "store value sort/width mismatch".to_string(),
+                ));
+            }
+        }
+        Ok(TermVal::Array(ArrayVal::Store {
+            prev: Box::new(arr),
+            idx,
+            val: Box::new(val),
+        }))
+    }
+
+    fn lower_select(&mut self, args: &[Sexp<'_>]) -> Result<TermVal, LowerError> {
+        if args.len() != 2 {
+            return Err(LowerError::Parse("select expects 2 args".to_string()));
+        }
+        let arr = self.lower_term(&args[0])?.as_array()?.clone();
+        let idx = self.lower_term(&args[1])?.as_bv()?.clone();
+        if idx.width() != arr.key_width() {
+            return Err(LowerError::Parse(format!(
+                "select index width mismatch: expected {}, got {}",
+                arr.key_width(),
+                idx.width()
+            )));
+        }
+        let mut steps = 0usize;
+        self.eval_select(&arr, &idx, &mut steps)
+    }
+
+    fn eval_select(
+        &mut self,
+        arr: &ArrayVal,
+        read_idx: &Bv,
+        steps: &mut usize,
+    ) -> Result<TermVal, LowerError> {
+        *steps += 1;
+        if *steps > 4096 {
+            return Err(LowerError::Unsupported(UnsupportedTheory(
+                "bounded QF_ABV select expansion depth limit exceeded".to_string(),
+            )));
+        }
+        match arr {
+            ArrayVal::Base {
+                id,
+                val_is_bool,
+                val_w,
+                ..
+            } => {
+                let ret_sort = if *val_is_bool {
+                    DeclSort::Bool
+                } else {
+                    DeclSort::BitVec(*val_w)
+                };
+                self.ackermann_apply((false, *id), vec![TermVal::Bv(read_idx.clone())], ret_sort)
+            }
+            ArrayVal::Store { prev, idx, val } => {
+                // Read-over-write with RingPoly::diff_const + interval non-aliasing shortcut!
+                let eq = self.terms_eq(&TermVal::Bv(idx.clone()), &TermVal::Bv(read_idx.clone()))?;
+                if eq == Signal::TRUE {
+                    return Ok((**val).clone());
+                }
+                if eq == Signal::FALSE {
+                    return self.eval_select(prev, read_idx, steps);
+                }
+                let else_val = self.eval_select(prev, read_idx, steps)?;
+                self.ite_term_val(eq, val, &else_val)
+            }
+            ArrayVal::Ite {
+                cond,
+                then_arr,
+                else_arr,
+            } => {
+                if *cond == Signal::TRUE {
+                    return self.eval_select(then_arr, read_idx, steps);
+                }
+                if *cond == Signal::FALSE {
+                    return self.eval_select(else_arr, read_idx, steps);
+                }
+                let t = self.eval_select(then_arr, read_idx, steps)?;
+                let e = self.eval_select(else_arr, read_idx, steps)?;
+                self.ite_term_val(*cond, &t, &e)
+            }
         }
     }
 
@@ -1024,6 +1560,17 @@ impl Smt2Ctx {
                     }
                 }
                 Ok(self.solver.bv_eq(ba, bb))
+            }
+            (TermVal::Array(aa), TermVal::Array(ab)) => {
+                if let (ArrayVal::Base { id: id1, .. }, ArrayVal::Base { id: id2, .. }) = (aa, ab) {
+                    if id1 == id2 {
+                        return Ok(Signal::TRUE);
+                    }
+                }
+                Err(LowerError::Unsupported(UnsupportedTheory(
+                    "array extensionality (= mem1 mem2) not supported in bounded QF_ABV engine"
+                        .to_string(),
+                )))
             }
             _ => Err(LowerError::Parse("equality sort mismatch".to_string())),
         }
@@ -1228,13 +1775,98 @@ impl Smt2Ctx {
                         .collect();
                     out.insert(name.clone(), ModelVal::BvHex(bits_to_hex_string(&bits)));
                 }
+                TermVal::Array(_) => {}
             }
         }
         out
     }
+
+    fn extract_model_from_sat(&self) -> BTreeMap<String, ModelVal> {
+        let mut out = BTreeMap::new();
+        let eval_sig = |sig: Signal| -> bool {
+            if let Some(b) = sig.const_bool() {
+                return b;
+            }
+            if let Some(lit) = self.solver.lowerer.try_cached_lit(sig) {
+                return self.solver.sat.lit_val(lit) == 1;
+            }
+            false
+        };
+        for (name, val) in &self.declared {
+            match val {
+                TermVal::Bool(s) => {
+                    out.insert(name.clone(), ModelVal::Bool(eval_sig(*s)));
+                }
+                TermVal::Bv(bv) => {
+                    let bits: Vec<bool> = bv.bits.iter().map(|&s| eval_sig(s)).collect();
+                    out.insert(name.clone(), ModelVal::BvHex(bits_to_hex_string(&bits)));
+                }
+                TermVal::Array(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Solve the current assertions incrementally with lazy CEGAR Ackermannization for
+    /// bounded `QF_ABV` / `QF_UFBV` / `QF_AUFBV`.
+    fn solve_with_lazy_ackermann(&mut self, deadline: Option<Instant>) -> SolveStatus {
+        for &sig in &self.assertions {
+            if sig == Signal::FALSE {
+                return SolveStatus::Unsat;
+            }
+            if sig == Signal::TRUE {
+                continue;
+            }
+            let lit = self
+                .solver
+                .lowerer
+                .lower(&self.solver.circuit, &mut self.solver.sat, sig);
+            if !self.solver.sat.add_unit(lit) {
+                return SolveStatus::Unsat;
+            }
+        }
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return SolveStatus::Unknown;
+                }
+            }
+            let status = self
+                .solver
+                .sat
+                .solve_with_assumptions_deadline(&[], None, deadline);
+            if status != SolveStatus::Sat {
+                return status;
+            }
+            if !self.has_congruence_pairs() {
+                return SolveStatus::Sat;
+            }
+            let node_vals = self.eval_all_nodes_from_sat();
+            let violated = self.encode_violated_congruence_axioms(&node_vals);
+            if violated.is_empty() {
+                return SolveStatus::Sat;
+            }
+            for ax in violated {
+                if ax == Signal::FALSE {
+                    self.solver.sat.add_clause(&[]);
+                    return SolveStatus::Unsat;
+                }
+                if ax != Signal::TRUE {
+                    let lit = self
+                        .solver
+                        .lowerer
+                        .lower(&self.solver.circuit, &mut self.solver.sat, ax);
+                    if !self.solver.sat.add_unit(lit) {
+                        return SolveStatus::Unsat;
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Parse and solve a `QF_BV` SMT-LIB2 script with optional FRAIG SAT-sweeping and wall-clock timeout.
+/// Parse and solve a `QF_BV` / bounded `QF_AUFBV` SMT-LIB2 script with optional FRAIG
+/// SAT-sweeping and wall-clock timeout.
 pub fn solve_smt2(
     smt2: &str,
     timeout_ms: u64,
@@ -1246,8 +1878,10 @@ pub fn solve_smt2(
 
 /// Extended `solve_smt2` with optional untrusted structural cut-lemma emission (`emit_cuts`).
 ///
-/// - Lazily accepts `(set-logic QF_AUFBV)` / `QF_ABV` / `QF_UFBV` / `ALL` headers and only
-///   returns `Unknown` if an actual `Array` sort, non-nullary UF, or unsupported op appears.
+/// - Supports `QF_BV`, plus bounded `QF_ABV` / `QF_UFBV` / `QF_AUFBV` via exact read-over-write
+///   elimination (`RingPoly` non-aliasing shortcuts) and lazy CEGAR Ackermannization (`<= 64` sites).
+/// - Cleanly returns `Unknown` on array extensionality `(= m1 m2)`, nested/non-BV arrays,
+///   non-BV UFs, or queries exceeding the 64-site Ackermann budget.
 /// - Slices dead `define-fun` SSA definitions (unused x86 flags, dead registers/upper lanes)
 ///   via backward AST Cone-of-Influence reachability BEFORE lowering to AIG gates.
 /// - When `emit_cuts` is true and the query is `Unsat`, emits bottom-up untrusted `(lhs, rhs)`
@@ -1351,8 +1985,6 @@ pub fn solve_smt2_full(
             continue;
         };
         match head {
-            // Lazy logic acceptance: accept QF_BV / QF_AUFBV / QF_ABV / QF_UFBV / ALL headers!
-            // Actual Array sorts, non-nullary UFs, or unsupported ops are rejected below.
             "set-logic" | "set-option" | "set-info" | "get-model" | "get-value" | "exit" => {}
             "declare-const" => {
                 if items.len() != 3 {
@@ -1381,25 +2013,24 @@ pub fn solve_smt2_full(
                 let arg_sorts = items[2]
                     .as_list()
                     .ok_or_else(|| "declare-fun arg sorts must be list".to_string())?;
-                if !arg_sorts.is_empty() {
-                    return Ok(unsupported_result(
-                        t0,
-                        &ctx,
-                        dead_defs_sliced,
-                        format!(
-                            "uninterpreted function '{name}' with arity {} not supported",
-                            arg_sorts.len()
-                        ),
-                    ));
-                }
-                match ctx.parse_sort(&items[3]) {
-                    Ok(sort) => {
-                        ctx.declare_var(name, sort);
+                if arg_sorts.is_empty() {
+                    match ctx.parse_sort(&items[3]) {
+                        Ok(sort) => {
+                            ctx.declare_var(name, sort);
+                        }
+                        Err(LowerError::Unsupported(u)) => {
+                            return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
                     }
-                    Err(LowerError::Unsupported(u)) => {
-                        return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
+                } else {
+                    match ctx.declare_uf(name, arg_sorts, &items[3]) {
+                        Ok(_) => {}
+                        Err(LowerError::Unsupported(u)) => {
+                            return Ok(unsupported_result(t0, &ctx, dead_defs_sliced, u.0));
+                        }
+                        Err(LowerError::Parse(e)) => return Err(e),
                     }
-                    Err(LowerError::Parse(e)) => return Err(e),
                 }
             }
             "define-fun" => {
@@ -1412,7 +2043,6 @@ pub fn solve_smt2_full(
                 let params_list = items[2]
                     .as_list()
                     .ok_or_else(|| "define-fun params must be list".to_string())?;
-                // Validate sort even on dead defs (catches Array return sorts cleanly).
                 let sort = match ctx.parse_sort(&items[3]) {
                     Ok(s) => s,
                     Err(LowerError::Unsupported(u)) => {
@@ -1430,16 +2060,14 @@ pub fn solve_smt2_full(
                     // evaluate once and store directly in globals!
                     match ctx.lower_term(&items[4]) {
                         Ok(val) => {
-                            if emit_cuts {
+                            if emit_cuts && !matches!(val, TermVal::Array(_)) {
                                 let is_bare_alias = items[4].sym().is_some();
-                                let is_const = match &val {
-                                    TermVal::Bool(s) => s.is_const(),
-                                    TermVal::Bv(bv) => bv.bits.iter().all(|s| s.is_const()),
-                                };
+                                let is_const = val.is_const();
                                 if !is_bare_alias && !is_const {
                                     let width = match sort {
                                         DeclSort::Bool => 0,
                                         DeclSort::BitVec(w) => w,
+                                        DeclSort::Array { .. } => 0,
                                     };
                                     let def_order = named_defs.len();
                                     named_defs.push(NamedDef {
@@ -1536,7 +2164,6 @@ pub fn solve_smt2_full(
     }
 
     let _ = saw_check_sat;
-    let aig_nodes = ctx.solver.circuit.num_nodes();
     if bounds_unsat {
         return Ok(Smt2SolveResult {
             status: SolveStatus::Unsat,
@@ -1545,13 +2172,45 @@ pub fn solve_smt2_full(
             fraig_merges: 0,
             fraig_const_merges: 0,
             fraig_sat_checks: 0,
-            aig_nodes,
+            aig_nodes: ctx.solver.circuit.num_nodes(),
             dead_defs_sliced,
             cuts: Vec::new(),
             cut_plan: Vec::new(),
             reason: None,
         });
     }
+
+    // If multiple Ackermann sites share a base array or UF symbol, solve incrementally
+    // via lazy CEGAR congruence refinement. Pure QF_BV (and read-over-write queries that
+    // collapse to <= 1 site per base array) stay on the zero-overhead FRAIG + COI fast path!
+    if ctx.has_congruence_pairs() {
+        let status = ctx.solve_with_lazy_ackermann(deadline);
+        let aig_nodes = ctx.solver.circuit.num_nodes();
+        let model = if produce_model && status == SolveStatus::Sat {
+            ctx.extract_model_from_sat()
+        } else {
+            BTreeMap::new()
+        };
+        return Ok(Smt2SolveResult {
+            status,
+            elapsed_us: t0.elapsed().as_micros(),
+            model,
+            fraig_merges: 0,
+            fraig_const_merges: 0,
+            fraig_sat_checks: 0,
+            aig_nodes,
+            dead_defs_sliced,
+            cuts: Vec::new(),
+            cut_plan: Vec::new(),
+            reason: if status == SolveStatus::Unknown {
+                Some("timeout".to_string())
+            } else {
+                None
+            },
+        });
+    }
+
+    let aig_nodes = ctx.solver.circuit.num_nodes();
     let res = coi_partition_and_solve_mt(
         &ctx.solver.circuit,
         &ctx.assertions,
@@ -1566,14 +2225,14 @@ pub fn solve_smt2_full(
         BTreeMap::new()
     };
 
-    let (cuts, cut_plan) = if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2
-    {
-        let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
-        let plan = build_cut_plan(active_cmds, &c);
-        (c, plan)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (cuts, cut_plan) =
+        if emit_cuts && res.status == SolveStatus::Unsat && named_defs.len() >= 2 && ctx.ack_sites.is_empty() {
+            let c = discover_cut_lemmas(&ctx.solver.circuit, &named_defs, &top_goal_pairs);
+            let plan = build_cut_plan(active_cmds, &c);
+            (c, plan)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
     Ok(Smt2SolveResult {
         status: res.status,
@@ -1877,6 +2536,7 @@ fn discover_cut_lemmas(
         match &d.val {
             TermVal::Bool(s) => seeds.push(*s),
             TermVal::Bv(bv) => seeds.extend_from_slice(&bv.bits),
+            TermVal::Array(_) => {}
         }
     }
     let order = circuit.reachable_topo(&seeds);
@@ -1960,6 +2620,7 @@ fn hash_term_sim(val: &TermVal, sim: &[[u64; 4]]) -> (u64, u64) {
                 mix(eval_sig_sim(sim, s));
             }
         }
+        TermVal::Array(_) => {}
     }
     (h1, h2)
 }
@@ -2418,12 +3079,16 @@ struct SessionFrame {
     saved_globals: Vec<(String, Option<TermVal>)>,
     saved_declared_len: usize,
     saved_macros: Vec<(String, Option<MacroDef>)>,
+    saved_ufs: Vec<(String, Option<UfSig>)>,
+    saved_ack_sites_len: usize,
+    saved_unsupported: Option<String>,
     trivially_unsat: bool,
 }
 
-/// Persistent incremental `QF_BV` session that parses and bit-blasts a shared base DAG
-/// once and serves hundreds/thousands of `(push)` / `(assert)` / `(check-sat)` / `(pop)`
-/// queries reusing the same AXIG, Tseitin variables, and learned CDCL conflict clauses.
+/// Persistent incremental `QF_BV` / bounded `QF_AUFBV` session that parses and bit-blasts
+/// a shared base DAG once and serves hundreds/thousands of `(push)` / `(assert)` / `(check-sat)` /
+/// `(pop)` queries reusing the same AXIG, Tseitin variables, learned CDCL conflict clauses,
+/// and learned theory congruence axioms.
 pub struct Smt2Session {
     ctx: Smt2Ctx,
     frames: Vec<SessionFrame>,
@@ -2457,6 +3122,9 @@ impl Smt2Session {
                 saved_globals: Vec::new(),
                 saved_declared_len: self.ctx.declared.len(),
                 saved_macros: Vec::new(),
+                saved_ufs: Vec::new(),
+                saved_ack_sites_len: self.ctx.ack_sites.len(),
+                saved_unsupported: self.unsupported_reason.clone(),
                 trivially_unsat: false,
             });
         }
@@ -2474,6 +3142,11 @@ impl Smt2Session {
             // Permanently disable all guarded clauses belonging to this popped frame.
             self.ctx.solver.sat.add_unit(frame.act_lit.neg());
             self.ctx.declared.truncate(frame.saved_declared_len);
+            if self.ctx.ack_sites.len() != frame.saved_ack_sites_len {
+                self.ctx.ack_sites.truncate(frame.saved_ack_sites_len);
+                self.ctx.rebuild_ack_memo();
+            }
+            self.unsupported_reason = frame.saved_unsupported;
             for (k, prev) in frame.saved_globals.into_iter().rev() {
                 match prev {
                     Some(v) => {
@@ -2491,6 +3164,16 @@ impl Smt2Session {
                     }
                     None => {
                         self.ctx.macros.remove(&k);
+                    }
+                }
+            }
+            for (k, prev) in frame.saved_ufs.into_iter().rev() {
+                match prev {
+                    Some(u) => {
+                        self.ctx.ufs.insert(k, u);
+                    }
+                    None => {
+                        self.ctx.ufs.remove(&k);
                     }
                 }
             }
@@ -2521,7 +3204,9 @@ impl Smt2Session {
                 &mut self.ctx.solver.sat,
                 sig,
             );
-            self.ctx.solver.sat.add_unit(lit);
+            if !self.ctx.solver.sat.add_unit(lit) {
+                self.base_unsat = true;
+            }
         }
     }
 
@@ -2549,13 +3234,53 @@ impl Smt2Session {
             None
         };
         let assumps: Vec<Lit> = self.frames.iter().map(|f| f.act_lit).collect();
-        let status = self
-            .ctx
-            .solver
-            .sat
-            .solve_with_assumptions_deadline(&assumps, None, deadline);
+        let status = loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    break SolveStatus::Unknown;
+                }
+            }
+            let st = self
+                .ctx
+                .solver
+                .sat
+                .solve_with_assumptions_deadline(&assumps, None, deadline);
+            if st != SolveStatus::Sat || !self.ctx.has_congruence_pairs() {
+                break st;
+            }
+            let node_vals = self.ctx.eval_all_nodes_from_sat();
+            let violated = self.ctx.encode_violated_congruence_axioms(&node_vals);
+            if violated.is_empty() {
+                break SolveStatus::Sat;
+            }
+            // Congruence axioms are valid theory tautologies for fixed base arrays/UFs,
+            // so adding them as permanent level-0 unit clauses is 100% sound and carries
+            // learned theory lemmas across all subsequent queries in the session!
+            let mut contradiction = false;
+            for ax in violated {
+                if ax == Signal::FALSE {
+                    contradiction = true;
+                    break;
+                }
+                if ax != Signal::TRUE {
+                    let lit = self.ctx.solver.lowerer.lower(
+                        &self.ctx.solver.circuit,
+                        &mut self.ctx.solver.sat,
+                        ax,
+                    );
+                    if !self.ctx.solver.sat.add_unit(lit) {
+                        self.base_unsat = true;
+                        contradiction = true;
+                        break;
+                    }
+                }
+            }
+            if contradiction {
+                break SolveStatus::Unsat;
+            }
+        };
         let model = if produce_model && status == SolveStatus::Sat {
-            self.extract_session_model()
+            self.ctx.extract_model_from_sat()
         } else {
             BTreeMap::new()
         };
@@ -2569,31 +3294,6 @@ impl Smt2Session {
                 None
             },
         }
-    }
-
-    fn extract_session_model(&self) -> BTreeMap<String, ModelVal> {
-        let mut out = BTreeMap::new();
-        let eval_sig = |sig: Signal| -> bool {
-            if let Some(b) = sig.const_bool() {
-                return b;
-            }
-            if let Some(lit) = self.ctx.solver.lowerer.try_cached_lit(sig) {
-                return self.ctx.solver.sat.lit_val(lit) == 1;
-            }
-            false
-        };
-        for (name, val) in &self.ctx.declared {
-            match val {
-                TermVal::Bool(s) => {
-                    out.insert(name.clone(), ModelVal::Bool(eval_sig(*s)));
-                }
-                TermVal::Bv(bv) => {
-                    let bits: Vec<bool> = bv.bits.iter().map(|&s| eval_sig(s)).collect();
-                    out.insert(name.clone(), ModelVal::BvHex(bits_to_hex_string(&bits)));
-                }
-            }
-        }
-        out
     }
 
     /// Execute an SMT-LIB2 snippet against this live session, returning one result per `(check-sat)`.
@@ -2671,24 +3371,31 @@ impl Smt2Session {
                     let arg_sorts = items[2]
                         .as_list()
                         .ok_or_else(|| "declare-fun arg sorts must be list".to_string())?;
-                    if !arg_sorts.is_empty() {
-                        self.unsupported_reason = Some(format!(
-                            "uninterpreted function '{name}' with arity {} not supported",
-                            arg_sorts.len()
-                        ));
-                        continue;
-                    }
-                    match self.ctx.parse_sort(&items[3]) {
-                        Ok(sort) => {
-                            let prev = self.ctx.declare_var(name, sort);
-                            if let Some(f) = self.frames.last_mut() {
-                                f.saved_globals.push((name.to_string(), prev));
+                    if arg_sorts.is_empty() {
+                        match self.ctx.parse_sort(&items[3]) {
+                            Ok(sort) => {
+                                let prev = self.ctx.declare_var(name, sort);
+                                if let Some(f) = self.frames.last_mut() {
+                                    f.saved_globals.push((name.to_string(), prev));
+                                }
                             }
+                            Err(LowerError::Unsupported(u)) => {
+                                self.unsupported_reason = Some(u.0);
+                            }
+                            Err(LowerError::Parse(e)) => return Err(e),
                         }
-                        Err(LowerError::Unsupported(u)) => {
-                            self.unsupported_reason = Some(u.0);
+                    } else {
+                        match self.ctx.declare_uf(name, arg_sorts, &items[3]) {
+                            Ok(prev) => {
+                                if let Some(f) = self.frames.last_mut() {
+                                    f.saved_ufs.push((name.to_string(), prev));
+                                }
+                            }
+                            Err(LowerError::Unsupported(u)) => {
+                                self.unsupported_reason = Some(u.0);
+                            }
+                            Err(LowerError::Parse(e)) => return Err(e),
                         }
-                        Err(LowerError::Parse(e)) => return Err(e),
                     }
                 }
                 "define-fun" => {
@@ -2784,9 +3491,10 @@ impl Smt2Session {
         Ok(results)
     }
 
-    /// Fast batch path for high-query-count loops (e.g. `walker compact` 2,048 queries on one DAG):
+    /// Fast batch path for high-query-count loops (e.g. `walker compact` / `pare_opt_hints`
+    /// testing 20–2,048 candidate assumptions on one shared `QF_AUFBV` base contract):
     /// pushes a temporary frame, asserts each query expression, solves incrementally reusing
-    /// learned CDCL clauses, and pops cleanly.
+    /// learned CDCL clauses + congruence lemmas, and pops cleanly.
     pub fn check_batch(
         &mut self,
         queries: &[String],
@@ -2838,10 +3546,432 @@ impl Smt2Session {
         }
         Ok(out)
     }
+
+    fn eval_bv_u64_from_sat(&self, bv: &Bv) -> u64 {
+        let mut acc = 0u64;
+        for (i, &sig) in bv.bits.iter().enumerate().take(64) {
+            let bit = if let Some(b) = sig.const_bool() {
+                b
+            } else if let Some(lit) = self.ctx.solver.lowerer.try_cached_lit(sig) {
+                self.ctx.solver.sat.lit_val(lit) == 1
+            } else {
+                false
+            };
+            if bit {
+                acc |= 1u64 << i;
+            }
+        }
+        acc
+    }
 }
 
 impl Default for Smt2Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Entry-Precondition / Guard Abduction (`abduce_guard`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AbduceGuardResult {
+    /// `"always"` (already UNSAT without any guard), `"proved"` (exact tightest guard found),
+    /// `"proved_partial"` (sound guard found before timeout), `"unsatisfiable"` (no guard in
+    /// the requested family works), or `"unknown"`.
+    pub status: &'static str,
+    pub guard_smt2: Option<String>,
+    pub bound: Option<u64>,
+    pub bound_hex: Option<String>,
+    pub exact: bool,
+    pub sat_queries: usize,
+    pub elapsed_us: u128,
+    pub reason: Option<String>,
+}
+
+fn format_bv_smt2_const(val: u64, width: usize) -> String {
+    if width % 4 == 0 {
+        let digits = width / 4;
+        format!("#x{:0width$x}", val, width = digits)
+    } else {
+        format!("(_ bv{val} {width})")
+    }
+}
+
+/// Synthesize the weakest (most permissive) sound unsigned guard on `target_var` (`BitVec(1..=64)`)
+/// such that `base_smt2 /\ bad_cond /\ guard` is `UNSAT`, using one persistent `Smt2Session`
+/// with binary search + counterexample jumping (`mode`: `"ule"`, `"uge"`, or `"nonzero"`).
+pub fn abduce_interval_guard(
+    base_smt2: &str,
+    bad_cond: &str,
+    target_var: &str,
+    mode: &str,
+    timeout_ms: u64,
+) -> Result<AbduceGuardResult, String> {
+    let t0 = Instant::now();
+    let deadline = if timeout_ms > 0 {
+        Some(t0 + Duration::from_millis(timeout_ms))
+    } else {
+        None
+    };
+    let rem_ms = |dl: Option<Instant>| -> u64 {
+        match dl {
+            None => 0,
+            Some(d) => d.saturating_duration_since(Instant::now()).as_millis().max(1) as u64,
+        }
+    };
+
+    let mut sess = Smt2Session::new();
+    sess.exec_smt2(base_smt2, rem_ms(deadline), false)?;
+    if let Some(reason) = sess.unsupported_reason.clone() {
+        return Ok(AbduceGuardResult {
+            status: "unknown",
+            guard_smt2: None,
+            bound: None,
+            bound_hex: None,
+            exact: false,
+            sat_queries: 0,
+            elapsed_us: t0.elapsed().as_micros(),
+            reason: Some(reason),
+        });
+    }
+
+    // Parse and assert `bad_cond` (accepts either a raw Bool term or `(assert ...)`).
+    let bad_cmds = parse_commands(bad_cond)?;
+    for node in &bad_cmds {
+        let is_cmd = node
+            .as_list()
+            .and_then(|l| l.first())
+            .and_then(Sexp::sym)
+            .is_some_and(|h| matches!(h, "assert" | "define-fun" | "declare-const" | "declare-fun"));
+        if is_cmd {
+            sess.exec_commands(std::slice::from_ref(node), rem_ms(deadline), false)?;
+        } else {
+            match sess.ctx.lower_term(node) {
+                Ok(val) => {
+                    let sig = val.as_bool()?;
+                    sess.assert_signal(sig);
+                }
+                Err(LowerError::Unsupported(u)) => {
+                    return Ok(AbduceGuardResult {
+                        status: "unknown",
+                        guard_smt2: None,
+                        bound: None,
+                        bound_hex: None,
+                        exact: false,
+                        sat_queries: 0,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: Some(u.0),
+                    });
+                }
+                Err(LowerError::Parse(e)) => return Err(e),
+            }
+        }
+    }
+    if let Some(reason) = sess.unsupported_reason.clone() {
+        return Ok(AbduceGuardResult {
+            status: "unknown",
+            guard_smt2: None,
+            bound: None,
+            bound_hex: None,
+            exact: false,
+            sat_queries: 0,
+            elapsed_us: t0.elapsed().as_micros(),
+            reason: Some(reason),
+        });
+    }
+
+    let var_bv = match sess.ctx.lookup(target_var) {
+        Some(TermVal::Bv(bv)) => bv,
+        Some(_) => return Err(format!("abduce_guard target '{target_var}' is not a BitVec")),
+        None => return Err(format!("abduce_guard target '{target_var}' not declared")),
+    };
+    let width = var_bv.width();
+    if width == 0 || width > 64 {
+        return Ok(AbduceGuardResult {
+            status: "unknown",
+            guard_smt2: None,
+            bound: None,
+            bound_hex: None,
+            exact: false,
+            sat_queries: 0,
+            elapsed_us: t0.elapsed().as_micros(),
+            reason: Some(format!(
+                "abduce_guard supports BitVec width 1..=64, got {width}"
+            )),
+        });
+    }
+    let max_val: u64 = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let var_smt = owned_sexp_to_smt2(&sym_to_owned_sexp(target_var));
+
+    // Step 1: Check unconstrained `base /\ bad`.
+    let mut sat_queries = 1usize;
+    let init = sess.check_sat(rem_ms(deadline), false);
+    match init.status {
+        SolveStatus::Unsat => {
+            return Ok(AbduceGuardResult {
+                status: "always",
+                guard_smt2: Some("true".to_string()),
+                bound: Some(max_val),
+                bound_hex: Some(format_bv_smt2_const(max_val, width)),
+                exact: true,
+                sat_queries,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: None,
+            });
+        }
+        SolveStatus::Unknown => {
+            return Ok(AbduceGuardResult {
+                status: "unknown",
+                guard_smt2: None,
+                bound: None,
+                bound_hex: None,
+                exact: false,
+                sat_queries,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: init.reason,
+            });
+        }
+        SolveStatus::Sat => {}
+    }
+    let first_cex = sess.eval_bv_u64_from_sat(&var_bv);
+
+    match mode {
+        "nonzero" => {
+            sess.push(1);
+            let zero_bv = Bv::constant(0, width);
+            let nz_sig = sess.ctx.solver.bv_eq(&var_bv, &zero_bv).inv();
+            sess.assert_signal(nz_sig);
+            sat_queries += 1;
+            let r = sess.check_sat(rem_ms(deadline), false);
+            sess.pop(1)?;
+            let status = match r.status {
+                SolveStatus::Unsat => "proved",
+                SolveStatus::Sat => "unsatisfiable",
+                SolveStatus::Unknown => "unknown",
+            };
+            let z_str = format_bv_smt2_const(0, width);
+            Ok(AbduceGuardResult {
+                status,
+                guard_smt2: if r.status == SolveStatus::Unsat {
+                    Some(format!("(distinct {var_smt} {z_str})"))
+                } else {
+                    None
+                },
+                bound: if r.status == SolveStatus::Unsat { Some(1) } else { None },
+                bound_hex: if r.status == SolveStatus::Unsat {
+                    Some(format_bv_smt2_const(1, width))
+                } else {
+                    None
+                },
+                exact: r.status != SolveStatus::Unknown,
+                sat_queries,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: r.reason,
+            })
+        }
+        "ule" => {
+            if first_cex == 0 {
+                return Ok(AbduceGuardResult {
+                    status: "unsatisfiable",
+                    guard_smt2: None,
+                    bound: None,
+                    bound_hex: None,
+                    exact: true,
+                    sat_queries,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: None,
+                });
+            }
+            let mut search_hi = first_cex - 1;
+
+            // Verify `var == 0` is UNSAT so `lo_unsat = 0` is a proven sound invariant!
+            sess.push(1);
+            let zero_bv = Bv::constant(0, width);
+            let eq0 = sess.ctx.solver.bv_eq(&var_bv, &zero_bv);
+            sess.assert_signal(eq0);
+            sat_queries += 1;
+            let r0 = sess.check_sat(rem_ms(deadline), false);
+            sess.pop(1)?;
+            match r0.status {
+                SolveStatus::Sat => {
+                    return Ok(AbduceGuardResult {
+                        status: "unsatisfiable",
+                        guard_smt2: None,
+                        bound: None,
+                        bound_hex: None,
+                        exact: true,
+                        sat_queries,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: None,
+                    });
+                }
+                SolveStatus::Unknown => {
+                    return Ok(AbduceGuardResult {
+                        status: "unknown",
+                        guard_smt2: None,
+                        bound: None,
+                        bound_hex: None,
+                        exact: false,
+                        sat_queries,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: r0.reason,
+                    });
+                }
+                SolveStatus::Unsat => {}
+            }
+
+            let mut lo_unsat: u64 = 0;
+            let mut exact = true;
+            while lo_unsat < search_hi {
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        exact = false;
+                        break;
+                    }
+                }
+                let diff = search_hi - lo_unsat;
+                let mid = lo_unsat + (diff / 2) + (diff & 1);
+                sess.push(1);
+                let mid_bv = Bv::constant(mid, width);
+                let guard_sig = sess.ctx.solver.bv_ule(&var_bv, &mid_bv);
+                sess.assert_signal(guard_sig);
+                sat_queries += 1;
+                let r = sess.check_sat(rem_ms(deadline), false);
+                match r.status {
+                    SolveStatus::Unsat => {
+                        lo_unsat = mid;
+                    }
+                    SolveStatus::Sat => {
+                        // Counterexample jump: any hi >= cex is guaranteed SAT!
+                        let cex = sess.eval_bv_u64_from_sat(&var_bv);
+                        search_hi = cex.saturating_sub(1).min(mid - 1);
+                    }
+                    SolveStatus::Unknown => {
+                        sess.pop(1)?;
+                        exact = false;
+                        break;
+                    }
+                }
+                sess.pop(1)?;
+            }
+
+            let hex = format_bv_smt2_const(lo_unsat, width);
+            Ok(AbduceGuardResult {
+                status: if exact { "proved" } else { "proved_partial" },
+                guard_smt2: Some(format!("(bvule {var_smt} {hex})")),
+                bound: Some(lo_unsat),
+                bound_hex: Some(hex),
+                exact,
+                sat_queries,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: if exact { None } else { Some("timeout".to_string()) },
+            })
+        }
+        "uge" => {
+            if first_cex == max_val {
+                return Ok(AbduceGuardResult {
+                    status: "unsatisfiable",
+                    guard_smt2: None,
+                    bound: None,
+                    bound_hex: None,
+                    exact: true,
+                    sat_queries,
+                    elapsed_us: t0.elapsed().as_micros(),
+                    reason: None,
+                });
+            }
+            let mut search_lo = first_cex + 1;
+
+            // Verify `var == max_val` is UNSAT so `hi_unsat = max_val` is a proven sound invariant!
+            sess.push(1);
+            let max_bv = Bv::constant(max_val, width);
+            let eq_max = sess.ctx.solver.bv_eq(&var_bv, &max_bv);
+            sess.assert_signal(eq_max);
+            sat_queries += 1;
+            let rm = sess.check_sat(rem_ms(deadline), false);
+            sess.pop(1)?;
+            match rm.status {
+                SolveStatus::Sat => {
+                    return Ok(AbduceGuardResult {
+                        status: "unsatisfiable",
+                        guard_smt2: None,
+                        bound: None,
+                        bound_hex: None,
+                        exact: true,
+                        sat_queries,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: None,
+                    });
+                }
+                SolveStatus::Unknown => {
+                    return Ok(AbduceGuardResult {
+                        status: "unknown",
+                        guard_smt2: None,
+                        bound: None,
+                        bound_hex: None,
+                        exact: false,
+                        sat_queries,
+                        elapsed_us: t0.elapsed().as_micros(),
+                        reason: rm.reason,
+                    });
+                }
+                SolveStatus::Unsat => {}
+            }
+
+            let mut hi_unsat: u64 = max_val;
+            let mut exact = true;
+            while search_lo < hi_unsat {
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        exact = false;
+                        break;
+                    }
+                }
+                let mid = search_lo + (hi_unsat - search_lo) / 2;
+                sess.push(1);
+                let mid_bv = Bv::constant(mid, width);
+                let guard_sig = sess.ctx.solver.bv_uge(&var_bv, &mid_bv);
+                sess.assert_signal(guard_sig);
+                sat_queries += 1;
+                let r = sess.check_sat(rem_ms(deadline), false);
+                match r.status {
+                    SolveStatus::Unsat => {
+                        hi_unsat = mid;
+                    }
+                    SolveStatus::Sat => {
+                        // Counterexample jump: any lo <= cex is guaranteed SAT!
+                        let cex = sess.eval_bv_u64_from_sat(&var_bv);
+                        search_lo = cex.saturating_add(1).max(mid + 1);
+                    }
+                    SolveStatus::Unknown => {
+                        sess.pop(1)?;
+                        exact = false;
+                        break;
+                    }
+                }
+                sess.pop(1)?;
+            }
+
+            let hex = format_bv_smt2_const(hi_unsat, width);
+            Ok(AbduceGuardResult {
+                status: if exact { "proved" } else { "proved_partial" },
+                guard_smt2: Some(format!("(bvuge {var_smt} {hex})")),
+                bound: Some(hi_unsat),
+                bound_hex: Some(hex),
+                exact,
+                sat_queries,
+                elapsed_us: t0.elapsed().as_micros(),
+                reason: if exact { None } else { Some("timeout".to_string()) },
+            })
+        }
+        other => Err(format!(
+            "unsupported abduce_guard mode '{other}' (expected 'ule', 'uge', or 'nonzero')"
+        )),
     }
 }

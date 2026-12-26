@@ -848,6 +848,34 @@ impl BvSolver {
         (sq, sr)
     }
 
+    /// Exact SMT-LIB2 two's complement signed modulo (`bvsmod`, sign follows divisor `b`).
+    pub fn bv_smod(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        let sign_a = a.bits[w - 1];
+        let sign_b = b.bits[w - 1];
+        let neg_a = self.bv_neg(a);
+        let neg_b = self.bv_neg(b);
+        let abs_a = self.bv_ite(sign_a, &neg_a, a);
+        let abs_b = self.bv_ite(sign_b, &neg_b, b);
+        let (_, u) = self.bv_udiv_urem(&abs_a, &abs_b);
+
+        let zero = Bv::zero(w);
+        let u_is_zero = self.bv_eq(&u, &zero);
+        let neg_u = self.bv_neg(&u);
+
+        // 4 sign combinations per SMT-LIB2 FixedSizeBitVectors spec:
+        // (0, 0) => u
+        // (1, 0) => -u + b
+        // (0, 1) => u + b
+        // (1, 1) => -u
+        let c10 = self.bv_add_carry(&neg_u, b, Signal::FALSE).0;
+        let c01 = self.bv_add_carry(&u, b, Signal::FALSE).0;
+        let b_pos = self.bv_ite(sign_a, &c10, &u);
+        let b_neg = self.bv_ite(sign_a, &neg_u, &c01);
+        let raw = self.bv_ite(sign_b, &b_neg, &b_pos);
+        self.bv_ite(u_is_zero, &zero, &raw)
+    }
+
     fn bv_shl_const_raw(&self, a: &Bv, s: usize) -> Bv {
         let w = a.width();
         let mut bits = Vec::with_capacity(w);

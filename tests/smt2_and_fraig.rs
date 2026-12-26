@@ -79,6 +79,26 @@ fn smt2_exhaustive_4bit_sdiv_srem_and_shifts() {
             } else {
                 ((sa % sb).rem_euclid(16)) as u8
             };
+            let exp_smod: u8 = if b == 0 {
+                a
+            } else {
+                // Exact SMT-LIB2 bvsmod: remainder with sign following divisor sb.
+                let abs_a = (sa as i16).abs();
+                let abs_b = (sb as i16).abs();
+                let u = abs_a % abs_b;
+                let res_i16 = if u == 0 {
+                    0
+                } else if sa >= 0 && sb >= 0 {
+                    u
+                } else if sa < 0 && sb >= 0 {
+                    -u + (sb as i16)
+                } else if sa >= 0 && sb < 0 {
+                    u + (sb as i16)
+                } else {
+                    -u
+                };
+                res_i16.rem_euclid(16) as u8
+            };
             let exp_shl: u8 = if b >= 4 { 0 } else { (a << b) & 15 };
             let exp_lshr: u8 = if b >= 4 { 0 } else { a >> b };
             let exp_ashr: u8 = if b >= 4 {
@@ -96,6 +116,7 @@ fn smt2_exhaustive_4bit_sdiv_srem_and_shifts() {
                  (assert (or
                    (distinct (bvsdiv a b) (_ bv{exp_sdiv} 4))
                    (distinct (bvsrem a b) (_ bv{exp_srem} 4))
+                   (distinct (bvsmod a b) (_ bv{exp_smod} 4))
                    (distinct (bvshl a b) (_ bv{exp_shl} 4))
                    (distinct (bvlshr a b) (_ bv{exp_lshr} 4))
                    (distinct (bvashr a b) (_ bv{exp_ashr} 4))))
@@ -286,6 +307,7 @@ fn smt2_handles_let_bindings_and_gracefully_rejects_arrays() {
 "#;
     assert_eq!(solve_smt2(q_let, 5000, false, true).unwrap().status, SolveStatus::Unsat);
 
+    // Bounded flat BV array read is now supported directly!
     let q_arr = r#"
 (set-logic QF_ABV)
 (declare-fun |mem| () (Array (_ BitVec 64) (_ BitVec 8)))
@@ -293,8 +315,27 @@ fn smt2_handles_let_bindings_and_gracefully_rejects_arrays() {
 (check-sat)
 "#;
     let res = solve_smt2(q_arr, 5000, false, true).unwrap();
-    assert_eq!(res.status, SolveStatus::Unknown);
-    assert!(res.reason.is_some());
+    assert_eq!(res.status, SolveStatus::Sat);
+
+    // Array extensionality `(= mem1 mem2)` and nested arrays must fail closed with Unknown!
+    let q_ext = r#"
+(set-logic QF_ABV)
+(declare-fun |m1| () (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-fun |m2| () (Array (_ BitVec 64) (_ BitVec 8)))
+(assert (= |m1| |m2|))
+(check-sat)
+"#;
+    let res_ext = solve_smt2(q_ext, 5000, false, true).unwrap();
+    assert_eq!(res_ext.status, SolveStatus::Unknown);
+    assert!(res_ext.reason.as_deref().unwrap_or("").contains("extensionality"));
+
+    let q_nested = r#"
+(set-logic QF_ABV)
+(declare-const m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
+(check-sat)
+"#;
+    let res_nested = solve_smt2(q_nested, 5000, false, true).unwrap();
+    assert_eq!(res_nested.status, SolveStatus::Unknown);
 }
 
 #[test]
@@ -646,7 +687,7 @@ fn smt2_lazy_qf_aufbv_logic_accepts_pure_bv_and_rejects_real_uf_or_array() {
         assert_eq!(res.status, SolveStatus::Unsat, "failed on lazy logic {logic}");
     }
 
-    // Actual non-nullary UF still cleanly returns Unknown!
+    // Bounded BV uninterpreted function is now supported directly via lazy CEGAR Ackermannization!
     let q_uf = r#"
 (set-logic QF_AUFBV)
 (declare-fun |f| ((_ BitVec 64)) (_ BitVec 64))
@@ -655,8 +696,27 @@ fn smt2_lazy_qf_aufbv_logic_accepts_pure_bv_and_rejects_real_uf_or_array() {
 (check-sat)
 "#;
     let res_uf = solve_smt2(q_uf, 5000, false, true).unwrap();
-    assert_eq!(res_uf.status, SolveStatus::Unknown);
-    assert!(res_uf.reason.as_deref().unwrap_or("").contains("uninterpreted function"));
+    assert_eq!(res_uf.status, SolveStatus::Sat);
+
+    // Non-BV UF sort (Int) and >64 Ackermann sites must still fail closed cleanly with Unknown!
+    let q_int_uf = r#"
+(set-logic QF_AUFLIA)
+(declare-fun f (Int) Int)
+(declare-const x Int)
+(assert (= (f x) x))
+(check-sat)
+"#;
+    let res_int = solve_smt2(q_int_uf, 5000, false, true).unwrap();
+    assert_eq!(res_int.status, SolveStatus::Unknown);
+
+    let mut q_overcap = String::from("(set-logic QF_UFBV)\n(declare-fun f ((_ BitVec 8)) (_ BitVec 8))\n");
+    for i in 0..70u8 {
+        q_overcap.push_str(&format!("(assert (= (f (_ bv{i} 8)) (_ bv{i} 8)))\n"));
+    }
+    q_overcap.push_str("(check-sat)\n");
+    let res_cap = solve_smt2(&q_overcap, 5000, false, true).unwrap();
+    assert_eq!(res_cap.status, SolveStatus::Unknown);
+    assert!(res_cap.reason.as_deref().unwrap_or("").contains("cap"));
 }
 
 #[test]
@@ -990,6 +1050,241 @@ fn smt2_family5_pointer_bounds_no_wrap_and_sat_model_sound() {
         "SAT model violated Family-5 precondition bounds: base={vb}, len={vl}"
     );
 }
+
+#[test]
+fn smt2_qf_abv_read_over_write_and_lazy_cegar_ackermann() {
+    // 1. Read-over-write exact hit -> UNSAT (0 congruence pairs, 0 muxes).
+    let q_hit = r#"
+(set-logic QF_ABV)
+(declare-fun |mem| () (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-fun |addr| () (_ BitVec 64))
+(declare-fun |val| () (_ BitVec 8))
+(define-fun m1 () (Array (_ BitVec 64) (_ BitVec 8)) (store |mem| |addr| |val|))
+(assert (distinct (select m1 |addr|) |val|))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_hit, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+
+    // 2. Read-over-write non-aliasing via RingPoly::diff_const (`base+4 != base+8` mod 2^64)!
+    //    `select(store(mem, base+4, v), base+8) == select(mem, base+8)` -> UNSAT with 0 mux gates!
+    let q_noalias = r#"
+(set-logic QF_ABV)
+(declare-fun |mem| () (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-fun |base| () (_ BitVec 64))
+(declare-fun |v| () (_ BitVec 8))
+(define-fun a4 () (_ BitVec 64) (bvadd |base| (_ bv4 64)))
+(define-fun a8 () (_ BitVec 64) (bvadd |base| (_ bv8 64)))
+(define-fun m1 () (Array (_ BitVec 64) (_ BitVec 8)) (store |mem| a4 |v|))
+(assert (distinct (select m1 a8) (select |mem| a8)))
+(check-sat)
+"#;
+    let r_na = solve_smt2(q_noalias, 5000, false, true).unwrap();
+    assert_eq!(r_na.status, SolveStatus::Unsat);
+
+    // 3. Symbolic aliasing across two stores + conditional `ite` array!
+    let q_alias = r#"
+(set-logic QF_ABV)
+(declare-fun |m| () (Array (_ BitVec 32) (_ BitVec 8)))
+(declare-fun |a| () (_ BitVec 32))
+(declare-fun |b| () (_ BitVec 32))
+(declare-fun |c| () (_ BitVec 32))
+(declare-fun |v1| () (_ BitVec 8))
+(declare-fun |v2| () (_ BitVec 8))
+(declare-fun |cond| () Bool)
+(define-fun m1 () (Array (_ BitVec 32) (_ BitVec 8)) (store |m| |a| |v1|))
+(define-fun m2 () (Array (_ BitVec 32) (_ BitVec 8)) (ite |cond| (store m1 |b| |v2|) m1))
+(assert |cond|)
+(assert (distinct |c| |b|))
+(assert (= |c| |a|))
+(assert (distinct (select m2 |c|) |v1|))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_alias, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+
+    // 4. Multi-read lazy CEGAR congruence UNSAT: `i == j /\ select(m, i) != select(m, j)`.
+    let q_cong_unsat = r#"
+(set-logic QF_ABV)
+(declare-fun |m| () (Array (_ BitVec 64) (_ BitVec 8)))
+(declare-fun |i| () (_ BitVec 64))
+(declare-fun |j| () (_ BitVec 64))
+(assert (= |i| |j|))
+(assert (distinct (select |m| |i|) (select |m| |j|)))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_cong_unsat, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+
+    // 5. Multi-read lazy CEGAR congruence SAT: `select(m, i) != select(m, j)` MUST force `i != j`!
+    let q_cong_sat = r#"
+(set-logic QF_ABV)
+(declare-fun |m| () (Array (_ BitVec 16) (_ BitVec 8)))
+(declare-fun |i| () (_ BitVec 16))
+(declare-fun |j| () (_ BitVec 16))
+(assert (distinct (select |m| |i|) (select |m| |j|)))
+(check-sat)
+"#;
+    let r_cs = solve_smt2(q_cong_sat, 5000, true, true).unwrap();
+    assert_eq!(r_cs.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hi) = r_cs.model["i"] else { panic!("missing i") };
+    let ModelVal::BvHex(ref hj) = r_cs.model["j"] else { panic!("missing j") };
+    assert_ne!(hi, hj, "congruence violated in SAT model: i={hi}, j={hj}");
+
+    // 6. Bool-valued array `(Array (_ BitVec 16) Bool)`.
+    let q_bool_arr = r#"
+(set-logic QF_ABV)
+(declare-const bm (Array (_ BitVec 16) Bool))
+(declare-const p (_ BitVec 16))
+(declare-const q (_ BitVec 16))
+(define-fun bm1 () (Array (_ BitVec 16) Bool) (store bm p true))
+(assert (= p q))
+(assert (not (select bm1 q)))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_bool_arr, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+}
+
+#[test]
+fn smt2_qf_ufbv_check_assumptions_and_abduce_guard() {
+    use pare_bv_sat::json_cli::{handle_request_json, parse_json};
+    use pare_bv_sat::smt2_parser::abduce_interval_guard;
+
+    // 1. Transitive UF congruence UNSAT: `f(a)=b /\ f(b)=c /\ a=b /\ b!=c`.
+    let q_uf_trans = r#"
+(set-logic QF_UFBV)
+(declare-fun f ((_ BitVec 32)) (_ BitVec 32))
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(declare-const c (_ BitVec 32))
+(assert (= (f a) b))
+(assert (= (f b) c))
+(assert (= a b))
+(assert (distinct b c))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_uf_trans, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+
+    // 2. UF congruence SAT: `f(x, z) != f(y, z)` MUST yield `x != y`!
+    let q_uf_sat = r#"
+(set-logic QF_UFBV)
+(declare-fun f ((_ BitVec 16) (_ BitVec 16)) (_ BitVec 16))
+(declare-const x (_ BitVec 16))
+(declare-const y (_ BitVec 16))
+(declare-const z (_ BitVec 16))
+(assert (distinct (f x z) (f y z)))
+(check-sat)
+"#;
+    let r_ufs = solve_smt2(q_uf_sat, 5000, true, true).unwrap();
+    assert_eq!(r_ufs.status, SolveStatus::Sat);
+    let ModelVal::BvHex(ref hx) = r_ufs.model["x"] else { panic!("missing x") };
+    let ModelVal::BvHex(ref hy) = r_ufs.model["y"] else { panic!("missing y") };
+    assert_ne!(hx, hy, "UF congruence violated in SAT model: x={hx}, y={hy}");
+
+    // 3. Combined QF_AUFBV + bvsmod!
+    let q_aufbv = r#"
+(set-logic QF_AUFBV)
+(declare-fun mem () (Array (_ BitVec 32) (_ BitVec 8)))
+(declare-fun h ((_ BitVec 8)) (_ BitVec 8))
+(declare-const ptr (_ BitVec 32))
+(declare-const x (_ BitVec 8))
+(define-fun r () (_ BitVec 8) (bvsmod x (_ bv5 8)))
+(define-fun m1 () (Array (_ BitVec 32) (_ BitVec 8)) (store mem ptr r))
+(assert (distinct (h (select m1 ptr)) (h (bvsmod x (_ bv5 8)))))
+(check-sat)
+"#;
+    assert_eq!(solve_smt2(q_aufbv, 5000, false, true).unwrap().status, SolveStatus::Unsat);
+
+    // 4. JSON `check_assumptions` on one shared QF_AUFBV base contract (with frame isolation!).
+    let req = r##"{
+        "cmd": "check_assumptions",
+        "smt2": "(set-logic QF_AUFBV)(declare-fun mem () (Array (_ BitVec 32) (_ BitVec 8)))(declare-fun m2 () (Array (_ BitVec 32) (_ BitVec 8)))(declare-fun f ((_ BitVec 8)) (_ BitVec 8))(declare-const a (_ BitVec 32))(declare-const b (_ BitVec 32))(assert (bvule a (_ bv16 32)))",
+        "queries": [
+            "(and (= a b) (distinct (f (select mem a)) (f (select mem b))))",
+            "(distinct (f (select mem a)) (f (select mem b)))",
+            "(= mem m2)",
+            "(bvugt a (_ bv16 32))"
+        ],
+        "timeout_ms": 5000,
+        "produce_model": true
+    }"##;
+    let resp = parse_json(&handle_request_json(req, None)).unwrap();
+    let obj = resp.as_obj().unwrap();
+    assert!(obj["ok"].as_bool().unwrap());
+    let results = obj["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].as_obj().unwrap()["status"].as_str().unwrap(), "unsat");
+    assert_eq!(results[1].as_obj().unwrap()["status"].as_str().unwrap(), "sat");
+    // Query 2 hits unsupported extensionality -> Unknown, and MUST NOT taint query 3!
+    assert_eq!(results[2].as_obj().unwrap()["status"].as_str().unwrap(), "unknown");
+    assert_eq!(results[3].as_obj().unwrap()["status"].as_str().unwrap(), "unsat");
+
+    // 5. `abduce_guard`: exact 64-bit pointer no-wrap upper bound synthesis!
+    //    Given `base <= 0x00007ffffffff000`, synthesize weakest `len <= hi` avoiding wrap `base + len < base`!
+    //    Exact answer: `hi = 0xffff_ffff_ffff_ffff - 0x0000_7fff_ffff_f000 = 0xffff_8000_0000_0fff`!
+    let base_ptr = r#"
+(set-logic QF_BV)
+(declare-const base (_ BitVec 64))
+(declare-const len (_ BitVec 64))
+(assert (bvule base #x00007ffffffff000))
+"#;
+    let ab = abduce_interval_guard(
+        base_ptr,
+        "(bvult (bvadd base len) base)",
+        "len",
+        "ule",
+        5000,
+    )
+    .unwrap();
+    assert_eq!(ab.status, "proved");
+    assert!(ab.exact);
+    assert_eq!(ab.bound, Some(0xffff_8000_0000_0fff));
+    assert_eq!(
+        ab.guard_smt2.as_deref(),
+        Some("(bvule len #xffff800000000fff)")
+    );
+
+    // 6. `abduce_guard` JSON CLI with `"uge"` and `"nonzero"` modes!
+    let ab_uge_req = r##"{
+        "cmd": "abduce_guard",
+        "smt2": "(set-logic QF_BV)(declare-const n (_ BitVec 16))",
+        "bad": "(bvult n (_ bv100 16))",
+        "var": "n",
+        "mode": "uge",
+        "timeout_ms": 5000
+    }"##;
+    let ab_uge = parse_json(&handle_request_json(ab_uge_req, None)).unwrap();
+    let uobj = ab_uge.as_obj().unwrap();
+    assert!(uobj["ok"].as_bool().unwrap());
+    assert_eq!(uobj["status"].as_str().unwrap(), "proved");
+    assert_eq!(uobj["bound"].as_u64().unwrap(), 100);
+    assert_eq!(uobj["guard_smt2"].as_str().unwrap(), "(bvuge n #x0064)");
+
+    // SMT-LIB2 `(x/d)*d + (x%d) == x` holds even at d == 0 -> status must be "always"!
+    let ab_always_req = r##"{
+        "cmd": "abduce_guard",
+        "smt2": "(set-logic QF_BV)(declare-const x (_ BitVec 8))(declare-const d (_ BitVec 8))",
+        "bad": "(distinct (bvadd (bvmul (bvudiv x d) d) (bvurem x d)) x)",
+        "var": "d",
+        "mode": "nonzero",
+        "timeout_ms": 5000
+    }"##;
+    let ab_alw = parse_json(&handle_request_json(ab_always_req, None)).unwrap();
+    assert_eq!(ab_alw.as_obj().unwrap()["status"].as_str().unwrap(), "always");
+
+    // Whereas `bvurem(x, d) < d` fails ONLY at d == 0 -> must abduce `(distinct d #x00)`!
+    let ab_nz_req = r##"{
+        "cmd": "abduce_guard",
+        "smt2": "(set-logic QF_BV)(declare-const x (_ BitVec 8))(declare-const d (_ BitVec 8))",
+        "bad": "(bvuge (bvurem x d) d)",
+        "var": "d",
+        "mode": "nonzero",
+        "timeout_ms": 5000
+    }"##;
+    let ab_nz = parse_json(&handle_request_json(ab_nz_req, None)).unwrap();
+    let nobj = ab_nz.as_obj().unwrap();
+    assert!(nobj["ok"].as_bool().unwrap());
+    assert_eq!(nobj["status"].as_str().unwrap(), "proved");
+    assert_eq!(nobj["guard_smt2"].as_str().unwrap(), "(distinct d #x00)");
+}
+
 
 
 

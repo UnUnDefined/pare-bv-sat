@@ -12,11 +12,12 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 - **Exact 256-bit SMT-LIB2 Ring Normalizer + Multi-Limb Carry-Chain Coalescing + Family-5 Bounds (`src/smt2_ring.rs`)**:
   - Exact mod-$2^w$ polynomial normalization up to 256 bits (`bvadd`/`bvsub`/`bvneg`/`bvmul`/`bvshl`), collapsing `L2_bvmul` and 128/256-bit x86 `MULX`/`ADCX`/`ADOX` multi-limb carry chains via exact `concat`/`extract` carry recombination before SAT starts.
   - Exact unsigned interval & overflow-free monomial dominance pre-pass discharging x86-64 Family-5 64-bit pointer/page-safety no-wrap guards (`base + len <= page_end`, `bvult(base + len, base)`) in sub-millisecond time while preserving all bound constraints on SAT models.
-- **Arbitrary-width `QF_BV` engine (`src/bv.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`, and strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`).
-- **Zero-dependency `QF_BV` SMT-LIB2 reader & Incremental Sessions (`src/smt2_parser.rs`)**:
-  - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models), **lazy `(set-logic QF_AUFBV)` / `QF_ABV` / `QF_UFBV` acceptance**, and **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
+- **Arbitrary-width `QF_BV` & Bounded `QF_AUFBV` engine (`src/bv.rs`, `src/smt2_parser.rs`)**: `1..=4096+` bit widths, arbitrary-precision decimal/hex/binary constants (`(_ bvN W)`, `#x...`, `#b...`), commutative Wallace/CSA multipliers with **exact mod-$2^w$ Baugh–Wooley sign-extension compression** (2×–4× fewer gates on x86 `PMADDWD`, `PMADDUBSW`, and `IMUL`), zero-gate `extract`/`concat`/`zero_extend`/`sign_extend`/`repeat`/`rotate_left`/`rotate_right`, exact `bvudiv`/`bvurem`/`bvsdiv`/`bvsrem`/`bvsmod`, strict SMT-LIB2 shift semantics (`bvshl`/`bvlshr`/`bvashr`), and **bounded `QF_ABV`/`QF_UFBV`/`QF_AUFBV`** via read-over-write elimination (`RingPoly::diff_const` non-aliasing shortcut + conditional `ArrayVal::Ite`) and **lazy CEGAR Ackermannization** (`<= 64` sites; cleanly fails closed to `Unknown` on `> 64` sites, array extensionality `(= m1 m2)`, or non-BV/nested sorts).
+- **Zero-dependency SMT-LIB2 reader, Incremental Sessions, & Guard Abduction (`src/smt2_parser.rs`)**:
+  - Iterative (stack-safe) parser tailored for `pare_x86_core/solver.py`'s flat SSA format (`|quoted|` symbols, `let`, n-ary ops, `"0x..."` arbitrary-width hex models) with **AST-level backward dead-flag / dead-SSA slicing before bit-blasting**.
   - **Pruned, symbol-substituted cut plans (`emit_cuts: true` → `cut_plan`)**: emits minimal self-contained SMT-LIB2 sub-queries (`[lemma_0, ..., reduced_goal]`) so a second independent solver (Bitwuzla / Yices2) can prove hard SIMD miters **33×–47× faster** with zero TCB weakening.
-  - **Persistent incremental `push`/`pop` & `session_batch` (`Smt2Session`)**: parses and bit-blasts a shared base DAG once and runs thousands of assumption-guarded queries (e.g. `walker compact`) reusing the AIG, Tseitin variables, and learned CDCL clauses.
+  - **Persistent incremental `push`/`pop`, `session_batch`, & `check_assumptions` (`Smt2Session`)**: parses and bit-blasts a shared `QF_BV`/`QF_AUFBV` base contract once and tests dozens–thousands of candidate assumptions reusing the AXIG, Tseitin variables, learned CDCL clauses, and learned theory congruence lemmas.
+  - **Incremental guard abduction (`abduce_guard`)**: synthesizes the weakest sound unsigned entry precondition (`ule`, `uge`, or `nonzero`) over a `BitVec(1..=64)` variable using incremental binary search + counterexample jumping inside one `Smt2Session` (e.g., exact 64-bit pointer no-wrap guard in `8.1 ms`).
 - **Exact mod-$2^w$ Loop-IR ring normalizer (`src/ring.rs`)** + **independent RUP/DRAT proof verifier (`src/drat.rs`)** + **raw SMT-LIB2 exporter & SHA-256 pinning (`src/smt2.rs`)** + **smart non-linearity router & Bitwuzla dual-solver consensus harness (`src/consensus.rs`)**.
 - **Zero-dependency JSON / NDJSON CLI (`src/json_cli.rs`) + Python bridge (`python/pare_bv_sat.py`)** with `--threads N` / per-request `max_threads` control.
 
@@ -43,11 +44,12 @@ A **zero-dependency, pure-Rust incremental `QF_BV` bit-blaster + FRAIG SAT-sweep
 | `256b_ymm_8x32_sat_miter` | 3,150.22 ms | 33.26 ms | 17 | **94.83 ms** | **33.2×** |
 | `256b_2stage_sat_blend` | 1,059.02 ms | 27.62 ms | 17 | **22.35 ms** | **47.4×** |
 
-### Incremental Sessions (`walker compact`) & Pare Loop IR v2 Suites
+### Incremental Sessions (`walker compact`), Layer-1 Hints, & Pare Loop IR v2 Suites
 
 | Suite | Z3 `4.16.0` | Bitwuzla `0.11.1` | `pare-bv-sat` | Notes |
 |---|---:|---:|---:|---|
 | `session_batch` (2,048 queries on 1 shared DAG) | — | — | **1,134.52 ms** | **554 µs / query** |
+| `abduce_guard` (64-bit pointer no-wrap synthesis) | — | — | **8.14 ms** | 65 incremental queries (exact, Z3/BZ verified) |
 | Superoptimizer (7 cases) | 6,901.97 ms | 2,496.95 ms | **203.16 ms** | **34× vs Z3 / 12× vs BZ** |
 | Fold Discovery (7 cases) | 5,409.52 ms | 13,777.56 ms *(1 timeout)* | **654.56 ms** | **8.3× vs Z3 / 21× vs BZ** |
 | Parallel Dual-UNSAT Admission (18 winning theorems) | — | — | **149.39 ms** (`pare-bv-sat` + Bitwuzla) | 18/18 dual-UNSAT |
@@ -65,15 +67,15 @@ cargo test --release
 ./target/release/pare-bv-sat --serve --threads 1
 ```
 
-## Persistent NDJSON Server (`--serve`), `cut_plan`, & Incremental Sessions
+## Persistent NDJSON Server (`--serve`), `cut_plan`, & Layer-1 Hints
 
 ```python
 from python.pare_bv_sat import PareBvSatClient
 
 with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
-    # 1. One-shot SMT-LIB2 with pruned symbol-substituted cut plan for Bitwuzla/Yices2
+    # 1. One-shot SMT-LIB2 (QF_BV + bounded QF_ABV/QF_UFBV/QF_AUFBV) with pruned cut_plan
     res = client.solve_smt2(
-        smt2_text,          # flat SSA SMT-LIB2 (QF_BV or pure QF_AUFBV)
+        smt2_text,          # flat SSA SMT-LIB2 (QF_BV or bounded QF_AUFBV)
         timeout_ms=15000,   # real wall-clock deadline inside CDCL + FRAIG
         produce_model=True, # returns "0x..." hex strings for arbitrary-width BVs
         fraig=True,         # AXIG FRAIG SAT-sweeping + COI lane decomposition
@@ -81,7 +83,13 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
         max_threads=1,      # optional per-request thread cap (0 = auto up to 8)
     )
 
-    # 2. Persistent incremental session (parse base DAG once, run 2,048 queries in one batch!)
+    # 2. Layer-1 hint batch: test N candidate assumptions against one shared QF_AUFBV contract
+    hints = client.check_assumptions(base_contract_smt2, [hint1, hint2, hint3], timeout_ms=5000)
+
+    # 3. Synthesize the weakest sound entry precondition guard on a 1..=64-bit variable
+    guard = client.abduce_guard(base_contract_smt2, "(bvult (bvadd base len) base)", "len", mode="ule")
+
+    # 4. Persistent incremental session (parse base DAG once, run 2,048 queries in one batch!)
     sid = client.session_open(base_smt2)
     batch = client.session_batch(sid, ["(= s (_ bv0 32))", "(= s (_ bv1 32))"], timeout_ms=5000)
     client.session_close(sid)
@@ -89,6 +97,8 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
 
 ### Supported JSON Commands (`--json` / `--serve`)
 - `{"cmd": "solve_smt2", "smt2": "...", "timeout_ms": 15000, "produce_model": true, "fraig": true, "emit_cuts": false, "max_threads": 0}`
+- `{"cmd": "check_assumptions", "smt2": "<shared QF_BV/QF_AUFBV base>", "queries": ["<cond_1>", ...], "timeout_ms": 5000, "produce_model": false}`
+- `{"cmd": "abduce_guard", "smt2": "<base>", "bad": "<bad_cond>", "var": "<target_var>", "mode": "ule"|"uge"|"nonzero", "timeout_ms": 5000}`
 - `{"cmd": "session_open", "smt2": "<base decls/defs/asserts>"}`
 - `{"cmd": "session_exec", "session_id": 1, "smt2": "(push 1)(assert ...)(check-sat)(pop 1)", "timeout_ms": 5000, "produce_model": false}`
 - `{"cmd": "session_batch", "session_id": 1, "queries": ["...", ...], "timeout_ms": 5000, "produce_model": false}`

@@ -1063,6 +1063,84 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("closed".to_string(), Json::Bool(removed));
             Ok(Json::Object(m))
         }
+        "check_assumptions" => {
+            let t0 = std::time::Instant::now();
+            let base_smt2 = obj.get("smt2").ok_or("missing 'smt2'")?.as_str()?;
+            let q_arr = obj.get("queries").ok_or("missing 'queries'")?.as_array()?;
+            let mut queries = Vec::with_capacity(q_arr.len());
+            for item in q_arr {
+                queries.push(item.as_str()?.to_string());
+            }
+            let timeout_ms = obj
+                .get("timeout_ms")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .unwrap_or(5_000);
+            let produce_model = obj
+                .get("produce_model")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let mut sess = crate::smt2_parser::Smt2Session::new();
+            if !base_smt2.is_empty() {
+                sess.exec_smt2(base_smt2, timeout_ms, false)?;
+            }
+            let results = sess.check_batch(&queries, timeout_ms, produce_model)?;
+            let aig_nodes = sess.aig_nodes();
+            let res_json: Vec<Json> = results
+                .into_iter()
+                .map(|r| session_check_to_json(r, produce_model))
+                .collect();
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("results".to_string(), Json::Array(res_json));
+            m.insert("aig_nodes".to_string(), Json::Int(aig_nodes as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(t0.elapsed().as_micros() as f64 / 1000.0),
+            );
+            Ok(Json::Object(m))
+        }
+        "abduce_guard" => {
+            let base_smt2 = obj.get("smt2").ok_or("missing 'smt2'")?.as_str()?;
+            let bad = obj.get("bad").ok_or("missing 'bad'")?.as_str()?;
+            let var = obj.get("var").ok_or("missing 'var'")?.as_str()?;
+            let mode = obj
+                .get("mode")
+                .map(|v| v.as_str())
+                .transpose()?
+                .unwrap_or("ule");
+            let timeout_ms = obj
+                .get("timeout_ms")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .unwrap_or(5_000);
+            let res = crate::smt2_parser::abduce_interval_guard(
+                base_smt2, bad, var, mode, timeout_ms,
+            )?;
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Json::Bool(true));
+            m.insert("status".to_string(), Json::Str(res.status.to_string()));
+            if let Some(g) = res.guard_smt2 {
+                m.insert("guard_smt2".to_string(), Json::Str(g));
+            }
+            if let Some(b) = res.bound {
+                m.insert("bound".to_string(), Json::Int(b as i128));
+            }
+            if let Some(bh) = res.bound_hex {
+                m.insert("bound_hex".to_string(), Json::Str(bh));
+            }
+            m.insert("exact".to_string(), Json::Bool(res.exact));
+            m.insert("sat_queries".to_string(), Json::Int(res.sat_queries as i128));
+            m.insert(
+                "elapsed_ms".to_string(),
+                Json::Float(res.elapsed_us as f64 / 1000.0),
+            );
+            if let Some(reason) = res.reason {
+                m.insert("reason".to_string(), Json::Str(reason));
+            }
+            Ok(Json::Object(m))
+        }
         other => Err(format!("unknown command '{other}'")),
     }
 }

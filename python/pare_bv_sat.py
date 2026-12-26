@@ -222,3 +222,43 @@ class PareBvSatClient:
     def session_close(self, session_id: int) -> None:
         self.call({"cmd": "session_close", "session_id": session_id})
 
+    def check_assumptions(
+        self,
+        smt2: str,
+        queries: list[str],
+        *,
+        timeout_ms: int = 5_000,
+        produce_model: bool = False,
+    ) -> dict[str, Any]:
+        """Parse one shared QF_BV/QF_AUFBV base contract and check a batch of candidate assumptions."""
+        return self.call(
+            {
+                "cmd": "check_assumptions",
+                "smt2": smt2,
+                "queries": queries,
+                "timeout_ms": timeout_ms,
+                "produce_model": produce_model,
+            }
+        )
+
+    def abduce_guard(
+        self,
+        smt2: str,
+        bad: str,
+        var: str,
+        *,
+        mode: str = "ule",
+        timeout_ms: int = 5_000,
+    ) -> dict[str, Any]:
+        """Synthesize the weakest sound unsigned guard on `var` making `smt2 /\\ bad /\\ guard` UNSAT."""
+        return self.call(
+            {
+                "cmd": "abduce_guard",
+                "smt2": smt2,
+                "bad": bad,
+                "var": var,
+                "mode": mode,
+                "timeout_ms": timeout_ms,
+            }
+        )
+
