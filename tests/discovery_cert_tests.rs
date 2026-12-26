@@ -1635,3 +1635,65 @@ fn certified_sparse_xor_prefix_excludes_only_proved_selectors() {
     assert_eq!(model.solve.status, SolveStatus::Sat);
     assert!(matches!(model.cert, CertOutcome::NotApplicable));
 }
+
+#[test]
+fn dense_decoder_parity_cuts_preserve_cancellation_and_the_last_selector() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 256);
+    let one = b.bv_u64(1, 256);
+    let hot = b.binary(OP_BSHL, SORT_BV, 256, one, s);
+    let taps: Vec<_> = (0..249)
+        .map(|i| b.unary(OP_EXTRACT, SORT_BV, 8, hot, ((i + 7) << 16) | i))
+        .collect();
+    let mut sum = |order: &[usize]| {
+        order
+            .iter()
+            .map(|&i| taps[i])
+            .reduce(|x, y| b.binary(OP_BXOR, SORT_BV, 8, x, y))
+            .unwrap()
+    };
+    let lhs = sum(&(0..249).collect::<Vec<_>>());
+    let mut order: Vec<_> = (0..249).map(|i| (17 * i) % 249).collect();
+    order.extend([17, 91, 17, 91]);
+    let rhs = sum(&order);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |slab: &[u8], cap| {
+        solve_evbd_certified(
+            slab,
+            5000,
+            true,
+            false,
+            false,
+            1,
+            CutPlanOptions::default(),
+            cap,
+        )
+        .unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else {
+        panic!("missing parity proof")
+    };
+    assert!(art.num_steps > 264);
+    assert_eq!((art.num_steps - 264) % 16, 0);
+    let CertOutcome::Certified(tight) = solve(&slab, art.bytes.len()).cert else {
+        panic!()
+    };
+    assert_eq!(art.bytes, tight.bytes);
+    if let Some(mut chk) = ExternalChecker::try_spawn() {
+        chk.verify(&slab, &art.bytes).unwrap();
+    }
+    let last = b.unary(OP_EXTRACT, SORT_BV, 1, hot, (255 << 16) | 255);
+    let delta = b.unary(OP_ZERO_EXT, SORT_BV, 8, last, 7);
+    let changed = b.binary(OP_BXOR, SORT_BV, 8, rhs, delta);
+    let bug = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+    let sat = solve(&b.finish(&[bug]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
+}

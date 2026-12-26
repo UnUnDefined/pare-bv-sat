@@ -5,6 +5,7 @@
 //! reconstruct base CNF clauses `1..=N_orig` directly from the original `EVBD` v1 slab and
 //! check the binary `LRAT` refutation in linear time.
 
+mod affine;
 mod input_tree;
 mod parity;
 

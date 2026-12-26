@@ -178,6 +178,15 @@ fn run(
     let mut cuts = vec![Vec::new(); 2 * leaves];
     let mut inline = vec![0; 2 * leaves];
 
+    let tables = if inputs.len() == 8
+        && fixed.len() == 1
+        && matches!(cnf.gates[fixed[0].0.var() + 1], GateDef::And(..))
+    {
+        super::affine::plan(cnf, proof, deadline)?
+    } else {
+        Vec::new()
+    };
+
     // Heap indices 1..2*leaves, with bit zero reserved for the absent parent.
     let nodes = (u64::MAX >> (64 - 2 * leaves)) & !1;
     for base in (0..cases).step_by(leaves) {
@@ -254,6 +263,15 @@ fn run(
             let mask = lift(v - 1, needed[v - 1], &false_at, &mut cuts);
             let cid = cnf.first_cid[v];
             if let GateDef::Xor(x, y) = gate {
+                if let Some(table) = tables.get(v)
+                    && table.first != 0
+                {
+                    for u in table.inputs {
+                        needed[u] |= mask;
+                    }
+                    table.scatter(&mut hints, mask, &false_at);
+                    continue;
+                }
                 let a = x as usize - 1;
                 let b = y as usize - 1;
                 needed[a] |= mask;
