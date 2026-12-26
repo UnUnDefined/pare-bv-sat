@@ -3972,6 +3972,7 @@ impl SatSolver {
     /// Trace the implication graph *before* backtracking. At the first
     /// failed assumption all decisions are assumptions. Empty levels from
     /// already-true literals do not contribute a decision.
+    #[cold]
     fn failed_assumptions(&mut self, failed: Lit, core: &mut Vec<usize>) {
         core.push(self.decision_level() as usize);
         let stamp = self.next_seen_stamp();
@@ -3989,7 +3990,8 @@ impl SatSolver {
             } else {
                 let clause = &self.clauses[reason as usize];
                 let start = clause.start as usize;
-                stack.extend(self.lit_pool[start..start + clause.len as usize].iter().map(|l| l.var()));
+                let lits = &self.lit_pool[start..start + clause.len as usize];
+                stack.extend(lits.iter().map(|l| l.var()));
             }
         }
         core.sort_unstable();

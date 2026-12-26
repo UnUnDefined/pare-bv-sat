@@ -334,10 +334,14 @@ fn subsets(
                     .claims
                     .push((role, format!("(and {goal} {})", combine("or", bad))));
             } else if report.claims.is_empty() {
-                // No correction (inconsistent hard part) or a zero result cap.
-                report
-                    .claims
-                    .push((role, format!("(and {goal} {})", combine("and", predicates))));
+                // With a positive cap and no correction the hard part
+                // itself is inconsistent. With a zero cap prove all softs.
+                let claim = if limit == 0 {
+                    format!("(and {goal} {})", combine("and", predicates))
+                } else {
+                    goal
+                };
+                report.claims.push((role, claim));
             }
         }
         report.corrections = Some(sets.iter().map(names).collect());

@@ -273,7 +273,32 @@ fn serialize(
     symbols: &HashMap<usize, String>,
     ctx: &Smt2Ctx,
 ) -> Proof<String> {
+    let order = c.reachable_topo(&[root]);
+    let mut uses = vec![0usize; c.num_nodes()];
+    let mut flatten = vec![false; c.num_nodes()];
+    for &node in &order {
+        let mut mark = |s: Signal| {
+            uses[s.node()] += 1;
+            flatten[s.node()] = !s.is_inv()
+                && matches!(c.gate(node), Gate::And(..))
+                && matches!(c.gate(s.node()), Gate::And(..));
+        };
+        match c.gate(node) {
+            Gate::And(a, b) | Gate::Xor(a, b) => {
+                mark(a);
+                mark(b);
+            }
+            Gate::Ite(a, b, d) => {
+                mark(a);
+                mark(b);
+                mark(d);
+            }
+            _ => {}
+        }
+    }
+    let inline_and = |v: usize| flatten[v] && uses[v] == 1;
     let mut exprs = vec![String::new(); c.num_nodes()];
+    let mut inline_depth = vec![0usize; c.num_nodes()];
     let mut depth = vec![0usize; c.num_nodes()];
     let mut layers: Vec<Vec<String>> = vec![vec![]];
     let read = |s: Signal, exprs: &[String]| {
@@ -284,35 +309,67 @@ fn serialize(
             text.clone()
         }
     };
-    for node in c.reachable_topo(&[root]) {
+    for node in order {
+        if inline_and(node) {
+            continue;
+        }
         let (op, args) = match c.gate(node) {
             Gate::Input(v) => {
-                exprs[node] = symbols
+                let text = symbols
                     .get(&(v as usize))
-                    .ok_or_else(|| unknown("non-shared interpolant input"))?
-                    .clone();
-                continue;
+                    .ok_or_else(|| unknown("non-shared interpolant input"))?;
+                if uses[node] < 2 || text.len() <= 16 {
+                    exprs[node] = text.clone();
+                    continue;
+                }
+                (text.as_str(), vec![])
             }
             Gate::ConstFalse => {
                 exprs[node] = "false".into();
                 continue;
             }
-            Gate::And(a, b) => ("and", vec![a, b]),
+            Gate::And(a, b) => {
+                // Flatten chains before parsing the generated term again.
+                // Each absorbed gate has exactly one consumer.
+                let mut stack = vec![b, a];
+                let mut args = vec![];
+                while let Some(s) = stack.pop() {
+                    if inline_and(s.node())
+                        && let Gate::And(l, r) = c.gate(s.node())
+                    {
+                        stack.extend([r, l]);
+                    } else {
+                        args.push(s);
+                    }
+                }
+                ("and", args)
+            }
             Gate::Xor(a, b) => ("xor", vec![a, b]),
             Gate::Ite(a, b, d) => ("ite", vec![a, b, d]),
         };
-        let layer = 1 + args.iter().map(|s| depth[s.node()]).max().unwrap();
-        depth[node] = layer;
+        let layer = 1 + args.iter().map(|s| depth[s.node()]).max().unwrap_or(0);
+        let nested = 1 + args
+            .iter()
+            .map(|s| inline_depth[s.node()])
+            .max()
+            .unwrap_or(0);
         let args = args
             .into_iter()
             .map(|s| read(s, &exprs))
             .collect::<Vec<_>>()
             .join(" ");
-        let rhs = format!("({op} {args})");
-        if node == root.node() {
+        let rhs = if args.is_empty() {
+            op.to_owned()
+        } else {
+            format!("({op} {args})")
+        };
+        if node == root.node() || (uses[node] == 1 && nested < 6) {
             exprs[node] = rhs;
+            depth[node] = layer - 1;
+            inline_depth[node] = nested;
             continue;
         }
+        depth[node] = layer;
         let mut name = format!("k1!{node}");
         while ctx.lookup(&name).is_some() || ctx.macros.contains_key(&name) {
             name.push('!');
