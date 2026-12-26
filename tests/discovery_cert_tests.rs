@@ -1452,3 +1452,44 @@ fn certified_shift_guard_needs_both_the_overflow_and_in_range_proofs() {
         assert!(matches!(model.cert, CertOutcome::NotApplicable));
     }
 }
+
+#[test]
+fn certified_reassociated_xor_chains_share_parity_proofs() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let a = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, a, 7);
+    let z = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, a, 19);
+    let ay = b.binary(OP_BXOR, SORT_BV, 64, a, y);
+    let yz = b.binary(OP_BXOR, SORT_BV, 64, y, z);
+    let mut lhs = b.binary(OP_BXOR, SORT_BV, 64, ay, z);
+    let mut rhs = b.binary(OP_BXOR, SORT_BV, 64, a, yz);
+    for _ in 0..40 {
+        for side in [&mut lhs, &mut rhs] {
+            let rotated = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, *side, 1);
+            *side = b.binary(OP_BXOR, SORT_BV, 64, *side, rotated);
+        }
+    }
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |s: &[u8], cap| {
+        solve_evbd_certified(s, 15000, true, false, false, 1, CutPlanOptions::default(), cap).unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else { panic!("expected parity proof") };
+    assert!(art.num_steps > 4_000 && art.bytes.len() < 400_000);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    assert!(matches!(solve(&slab, CERT_HEADER_SIZE).cert, CertOutcome::BudgetExceeded(_)));
+    let flipped = b.binary(OP_BXOR, SORT_BV, 64, rhs, a);
+    let mutant = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, flipped);
+    let sat = solve(&b.finish(&[mutant]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
+}
