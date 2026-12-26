@@ -301,6 +301,18 @@ These local measurements compare against `3e6b650`. Each time is the median of e
 
 Carry-save proofs can be larger even when generation is faster. The three-input matcher skips the two-input distributive multiplication and single-input division benchmarks.
 
+### Certified multiplication with a constant offset
+
+For two-input checks of `a*(b+k) == a*b + a*m` at widths 7 through 10, the certified solver can reuse a single incremental session across cases. It fixes the common multiplicand and the low bits of the other input, leaving four high bits free. This uses at most 16 assumption bits, even when more worker threads are available. The pattern only selects the search order. A counterexample or timeout stops the search. A global proof requires a final solve without assumptions and uses the same EVIS-CERT-v1 rules.
+
+The following local measurements use `cegis_synth` to find `k` for `m = 3` over `--serve-bin` with one thread pinned to one core. Times include binary transfer and exclude independent replay. Each time is the median of three release runs except the previous 10-bit result. That build timed out at 10 seconds, so the table uses one completed diagnostic run with a 35-second limit. All three new 10-bit runs finished within 3.85 seconds.
+
+| Width | Time at `061ca8c` | New time | Previous bytes | New bytes |
+|---|---:|---:|---:|---:|
+| 8 | 867 ms | 273 ms | 3,986,150 | 1,635,032 |
+| 9 | 3,263 ms | 796 ms | 15,302,394 | 5,205,957 |
+| 10 | 15,078 ms | 3,095 ms | 47,336,743 | 17,627,701 |
+
 ## License
 
 Apache-2.0

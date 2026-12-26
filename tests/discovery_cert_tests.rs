@@ -1653,3 +1653,58 @@ fn certified_three_operand_adders_and_carry_save() {
         assert_eq!(res.solve.model.len(), 3);
     }
 }
+
+#[test]
+fn certified_constant_offset_multiplication_replays_and_rejects_mutants() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    for (w, k) in [(7, 5), (8, 3)] {
+        let mut b = EvbdBuilder::new();
+        // Reverse declarations so the solver cannot assume the first word is a.
+        let y = b.sym_bv("y", w);
+        let x = b.sym_bv("x", w);
+        let c = b.bv_u64(k, w);
+        let offset = b.binary(OP_BADD, SORT_BV, w, c, y);
+        let lhs = b.binary(OP_BMUL, SORT_BV, w, x, offset);
+        let xy = b.binary(OP_BMUL, SORT_BV, w, x, y);
+        for m in [k, k + 1] {
+            let d = b.bv_u64(m, w);
+            let xd = b.binary(OP_BMUL, SORT_BV, w, x, d);
+            let rhs = b.binary(OP_BADD, SORT_BV, w, xd, xy);
+            let eq = b.binary(OP_EQ, SORT_BOOL, 1, rhs, lhs);
+            let bad = b.unary(OP_NOT, SORT_BOOL, 1, eq, 0);
+            let slab = b.finish(&[bad]);
+            let result = solve_evbd_certified(
+                &slab,
+                10_000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                DEFAULT_CERT_MAX_BYTES,
+            )
+            .unwrap();
+            if m == k {
+                assert_eq!(result.solve.status, SolveStatus::Unsat);
+                let CertOutcome::Certified(art) = result.cert else {
+                    panic!("missing multiplication proof")
+                };
+                if let Some(ref mut ck) = checker {
+                    ck.verify(&slab, &art.bytes).unwrap();
+                }
+            } else {
+                assert_eq!(result.solve.status, SolveStatus::Sat);
+                assert!(matches!(result.cert, CertOutcome::NotApplicable));
+                let ModelVal::BvHex(x) = &result.solve.model["x"] else {
+                    panic!("missing multiplicand")
+                };
+                assert!(x.chars().any(|c| matches!(c,'1'..='9'|'a'..='f'|'A'..='F')));
+            }
+        }
+    }
+}

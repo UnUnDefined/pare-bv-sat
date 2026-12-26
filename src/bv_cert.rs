@@ -8,6 +8,7 @@
 mod adders;
 mod input_tree;
 mod parity;
+mod products;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
@@ -1904,7 +1905,9 @@ pub fn solve_evbd_certified(
                         } else if !sat.vivify_lrat(512, true, deadline) {
                             SolveStatus::Unsat
                         } else {
-                            solve_cdcl_portfolio_in_place(&mut sat, max_threads_fallback, deadline)
+                            products::schedule(&mut sat, &dag, &cnf, deadline).unwrap_or_else(|| {
+                                solve_cdcl_portfolio_in_place(&mut sat, max_threads_fallback, deadline)
+                            })
                         }
                     }
                 }
