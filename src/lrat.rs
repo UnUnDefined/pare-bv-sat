@@ -100,7 +100,62 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    // Multi-megabyte LRAT certificates are hashed in full before the reply.
+    // Use the processor's SHA-256 rounds for complete blocks where available,
+    // falling back to the interleaved portable rounds otherwise.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,ssse3")]
+    fn compress_blocks(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        use std::arch::x86_64::*;
+
+        // SHA256RNDS2 takes the state in ABEF and CDGH order, high lane first.
+        let [a, b, c, d, e, f, g, hh] = h.map(|x| x as i32);
+        let mut abef = _mm_set_epi32(a, b, e, f);
+        let mut cdgh = _mm_set_epi32(c, d, g, hh);
+        let swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for block in blocks {
+            let (old_abef, old_cdgh) = (abef, cdgh);
+            let mut w: [__m128i; 4] = std::array::from_fn(|i| {
+                let bytes = &block.as_chunks::<16>().0[i];
+                // SAFETY: the array contains exactly 16 readable bytes.
+                let raw = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+                _mm_shuffle_epi8(raw, swap)
+            });
+            for (i, k) in K.as_chunks::<4>().0.iter().enumerate() {
+                let j = i & 3;
+                if i >= 4 {
+                    let lo = _mm_sha256msg1_epu32(w[j], w[(j + 1) & 3]);
+                    let prev = w[(j + 3) & 3];
+                    let mid = _mm_alignr_epi8::<4>(prev, w[(j + 2) & 3]);
+                    w[j] = _mm_sha256msg2_epu32(_mm_add_epi32(lo, mid), prev);
+                }
+                // SAFETY: each group of four round constants occupies 16 bytes.
+                let round = unsafe { _mm_loadu_si128(k.as_ptr().cast()) };
+                let wk = _mm_add_epi32(w[j], round);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(wk));
+            }
+            abef = _mm_add_epi32(abef, old_abef);
+            cdgh = _mm_add_epi32(cdgh, old_cdgh);
+        }
+        // SAFETY: both types occupy 16 bytes and accept every bit pattern.
+        let [[f, e, b, a], [hh, g, d, c]] =
+            [abef, cdgh].map(|v| unsafe { std::mem::transmute::<__m128i, [u32; 4]>(v) });
+        *h = [a, b, c, d, e, f, g, hh];
+    }
+
     let (blocks, rem) = data.as_chunks::<64>();
+    #[cfg(target_arch = "x86_64")]
+    let blocks = if !blocks.is_empty()
+        && is_x86_feature_detected!("sha")
+        && is_x86_feature_detected!("ssse3")
+    {
+        // SAFETY: both features required by compress_blocks were detected.
+        unsafe { compress_blocks(&mut h, blocks) };
+        &[][..]
+    } else {
+        blocks
+    };
     for chunk in blocks {
         compress(&mut h, chunk);
     }
