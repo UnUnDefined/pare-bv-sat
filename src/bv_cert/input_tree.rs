@@ -62,6 +62,7 @@ fn blocking_lit(v: usize, row: usize, bit: usize) -> Lit {
 pub(super) fn prove(
     sat: &mut SatSolver,
     cnf: &CanonicalCnf,
+    clauses: &super::Clauses,
     inputs: &[usize],
     deadline: Option<Instant>,
 ) -> Option<LratState> {
@@ -127,8 +128,8 @@ pub(super) fn prove(
         // The output is the newest variable. Record one reason per node when
         // every other literal is false and the output is still unassigned.
         let mut open = nodes & (u64::MAX << leaves);
-        for idx in 0..cnf.num_clauses() as usize {
-            let cl = cnf.clause(idx);
+        for idx in 0..cnf.num_clauses as usize {
+            let cl = clauses.clause(idx);
             if let &[root] = cl {
                 let mask = open & false_at[root.0 as usize];
                 needed[root.var()] |= mask;
@@ -168,7 +169,7 @@ pub(super) fn prove(
             let mask = needed[v] & r.nodes;
             if mask != 0 {
                 push_hint(&mut hints, mask, r.clause as u64 + 1);
-                for &lit in cnf.clause(r.clause) {
+                for &lit in clauses.clause(r.clause) {
                     if lit != r.output {
                         needed[lit.var()] |= mask;
                     }

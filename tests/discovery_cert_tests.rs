@@ -1368,3 +1368,42 @@ fn certified_input_tree_checks_all_leaves_and_falls_back_on_sat_or_budget() {
     assert_eq!(capped.solve.status, SolveStatus::Unsat);
     assert!(matches!(capped.cert, CertOutcome::BudgetExceeded(_)));
 }
+
+#[test]
+fn certified_root_and_conflict_traces_only_needed_original_clauses() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let x = b.sym_bool("x");
+    let y = b.sym_bool("y");
+    let z = b.sym_bool("z");
+    let xy = b.binary(OP_AND, SORT_BOOL, 1, x, y);
+    let no_xy = b.unary(OP_NOT, SORT_BOOL, 1, xy, 0);
+    let xz = b.binary(OP_AND, SORT_BOOL, 1, x, z);
+    let no_x = b.unary(OP_NOT, SORT_BOOL, 1, x, 0);
+    let solve = |slab: &[u8]| {
+        solve_evbd_certified(
+            slab, 5000, true, false, false, 1, CutPlanOptions::default(), DEFAULT_CERT_MAX_BYTES,
+        )
+        .unwrap()
+    };
+    let mut checker = ExternalChecker::try_spawn();
+    for roots in [vec![no_xy, xz, xz, y], vec![no_x, xz]] {
+        let slab = b.finish(&roots);
+        let result = solve(&slab);
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = result.cert else { panic!("expected a root proof") };
+        assert_eq!(art.num_steps, 1);
+        // All IDs fit in one byte. The redundant z and repeated xz are unnecessary.
+        assert_eq!(art.bytes.len(), CERT_HEADER_SIZE + 4 + if roots.len() == 4 { 5 } else { 3 });
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+        }
+    }
+    let model = solve(&b.finish(&[no_xy, xz]));
+    assert_eq!(model.solve.status, SolveStatus::Sat);
+    assert!(matches!(model.cert, CertOutcome::NotApplicable));
+}
