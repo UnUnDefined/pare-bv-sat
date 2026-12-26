@@ -1580,3 +1580,76 @@ fn certified_shift_work_estimate_is_not_a_minimum_proof_size() {
         checker.verify(&slab, &tight.bytes).unwrap();
     }
 }
+
+#[test]
+fn certified_three_operand_adders_and_carry_save() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    for width in [8, 32, 64] {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let y = b.sym_bv("y", width);
+        let z = b.sym_bv("z", width);
+        let sum = b.binary(OP_BADD, SORT_BV, width, x, y);
+        let lhs = b.binary(OP_BADD, SORT_BV, width, sum, z);
+        let yz = b.binary(OP_BADD, SORT_BV, width, y, z);
+        let rhs = b.binary(OP_BADD, SORT_BV, width, x, yz);
+
+        let parity = b.binary(OP_BXOR, SORT_BV, width, x, y);
+        let low = b.binary(OP_BXOR, SORT_BV, width, parity, z);
+        let generate = b.binary(OP_BAND, SORT_BV, width, x, y);
+        let propagate = b.binary(OP_BAND, SORT_BV, width, parity, z);
+        let majority = b.binary(OP_BOR, SORT_BV, width, generate, propagate);
+        let one = b.bv_u64(1, width);
+        let high = b.binary(OP_BSHL, SORT_BV, width, majority, one);
+        let saved = b.binary(OP_BADD, SORT_BV, width, low, high);
+        let parity2 = b.binary(OP_BXOR, SORT_BV, width, z, y);
+        let generate2 = b.binary(OP_BAND, SORT_BV, width, z, y);
+        let propagate2 = b.binary(OP_BAND, SORT_BV, width, parity2, x);
+        let majority2 = b.binary(OP_BOR, SORT_BV, width, generate2, propagate2);
+
+        let solve = |slab: &[u8], cap| {
+            solve_evbd_certified(
+                slab,
+                5000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                cap,
+            )
+            .unwrap()
+        };
+        for (left, right) in [(lhs, rhs), (lhs, saved), (majority, majority2)] {
+            let diff = b.binary(OP_DISTINCT, SORT_BOOL, 1, left, right);
+            let slab = b.finish(&[diff]);
+            let res = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+            assert_eq!(res.solve.status, SolveStatus::Unsat);
+            let CertOutcome::Certified(art) = res.cert else {
+                panic!("missing adder proof")
+            };
+            if let Some(ref mut checker) = checker {
+                checker.verify(&slab, &art.bytes).unwrap();
+            }
+            if width == 8 {
+                assert!(matches!(
+                    solve(&slab, CERT_HEADER_SIZE).cert,
+                    CertOutcome::BudgetExceeded(_)
+                ));
+            }
+        }
+        // A one-sided polarity change preserves the shape of the circuits.
+        // It must fall back to model-producing search.
+        let wrong = b.binary(OP_BXOR, SORT_BV, width, rhs, one);
+        let diff = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, wrong);
+        let res = solve(&b.finish(&[diff]), DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(res.solve.status, SolveStatus::Sat);
+        assert!(matches!(res.cert, CertOutcome::NotApplicable));
+        assert_eq!(res.solve.model.len(), 3);
+    }
+}

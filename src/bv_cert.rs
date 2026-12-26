@@ -5,6 +5,7 @@
 //! reconstruct base CNF clauses `1..=N_orig` directly from the original `EVBD` v1 slab and
 //! check the binary `LRAT` refutation in linear time.
 
+mod adders;
 mod input_tree;
 mod parity;
 
@@ -1700,6 +1701,7 @@ pub fn solve_evbd_certified(
         Some(lrat)
     } else {
         parity::prove(&cnf, cert_max_bytes, deadline)
+            .or_else(|| adders::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {

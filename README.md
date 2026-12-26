@@ -283,6 +283,24 @@ All `EVBD` queries (`solve_bindag`, Mode A `B ...`, Mode B `--sock-fd`) and disc
 | `abduce_invariant_u32` (3 obligations) | — | **9.63 ms / 25.2 KB** (629 steps) | — | 6 raw blobs (26.0 KB total) |
 | `mul8_distrib` (`a*(b+3) == a*b + 3*a`) | — | **1,046.3 ms / 3,892 KB** (29,887 steps) | 1,182.2 ms / 3,892 KB | −417 KB / −2,649 steps vs. Issue #6 |
 
+### Certified three-operand addition
+
+With `emit_cert: true`, the solver can prove that regrouping three operands preserves their sum, that permuting a full adder preserves its carry, or that a carry-save rewrite preserves the result. For example, it can check `(x + y) + z == x + (y + z)` modulo the word width.
+
+The two additions on each side may produce different individual carries. The prover checks that the **number of carries** entering the next bit agrees. It derives that fact and the equality of the current sum bits from the original gate clauses. A local proof uses at most three data bits and four carry bits. If a column fails, the solver discards the partial proof and falls back to its usual certified path within the remaining deadline. The checker and wire format are unchanged.
+
+These local measurements compare against `3e6b650`. Each time is the median of eight alternating, single-threaded release runs pinned to one CPU core. Times cover the full `cegis_synth` request over `--serve-bin`, excluding independent verification. Sizes are median certificate bytes. The test cases use three independent input words and the identities in `certified_three_operand_adders_and_carry_save`.
+
+| Identity | Width | Previous time | New time | Previous bytes | New bytes |
+|---|---:|---:|---:|---:|---:|
+| Reordered addition | 32 | 98.65 ms | 4.29 ms | 228,303 | 92,558 |
+| Reordered addition | 64 | 198.08 ms | 8.98 ms | 544,222 | 194,151 |
+| Reordered addition | 128 | 518.35 ms | 14.44 ms | 1,370,355 | 408,310 |
+| Carry-save rewrite | 64 | 15.95 ms | 4.04 ms | 91,824 | 116,073 |
+| Full-adder carry permutation | 64 | 5.05 ms | 0.75 ms | 11,244 | 10,271 |
+
+Carry-save proofs can be larger even when generation is faster. The three-input matcher skips the two-input distributive multiplication and single-input division benchmarks.
+
 ## License
 
 Apache-2.0
