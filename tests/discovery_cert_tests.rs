@@ -1530,10 +1530,53 @@ fn certified_mux_xor_lifting_handles_swapped_operands_and_rejects_mutants() {
     let result = solve(&slab);
     assert_eq!(result.solve.fraig_sat_checks, 0);
     let CertOutcome::Certified(art) = result.cert else { panic!("expected mux proof") };
+    let capped = solve_evbd_certified(
+        &slab, 5000, true, false, false, 1, CutPlanOptions::default(), art.bytes.len(),
+    ).unwrap();
+    let CertOutcome::Certified(tight) = capped.cert else { panic!("overcounted mux lemmas") };
+    assert_eq!(tight.bytes, art.bytes);
     if let Some(mut checker) = ExternalChecker::try_spawn() {
         checker.verify(&slab, &art.bytes).unwrap();
     }
     let hit = b.binary(OP_DISTINCT, SORT_BOOL, 1, x, z);
     let mutant = b.binary(OP_OR, SORT_BOOL, 1, bad, hit);
     assert_eq!(solve(&b.finish(&[mutant])).solve.status, SolveStatus::Sat);
+}
+
+#[test]
+fn certified_shift_work_estimate_is_not_a_minimum_proof_size() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // The wide intermediate stays in the canonical clause numbering, but
+    // its gates drop out of the proof when the result is masked to zero.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let wide = b.binary(OP_BMUL, SORT_BV, 64, hot, s);
+    let zero = b.bv_u64(0, 64);
+    let dead = b.binary(OP_BAND, SORT_BV, 64, wide, zero);
+    let x = b.binary(OP_BOR, SORT_BV, 64, hot, dead);
+    let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, hot, 7);
+    let either = b.binary(OP_BXOR, SORT_BV, 64, x, y);
+    let both = b.binary(OP_BAND, SORT_BV, 64, x, y);
+    let carry = b.binary(OP_BSHL, SORT_BV, 64, both, one);
+    let lhs = b.binary(OP_BADD, SORT_BV, 64, either, carry);
+    let rhs = b.binary(OP_BADD, SORT_BV, 64, x, y);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |cap| {
+        solve_evbd_certified(&slab, 5000, false, false, false, 1, CutPlanOptions::default(), cap)
+            .unwrap()
+    };
+    let CertOutcome::Certified(full) = solve(DEFAULT_CERT_MAX_BYTES).cert else { panic!() };
+    let cap = full.num_vars as usize * 32;
+    assert!(full.bytes.len() <= cap);
+    let CertOutcome::Certified(tight) = solve(cap).cert else { panic!() };
+    assert_eq!(tight.bytes, full.bytes);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &tight.bytes).unwrap();
+    }
 }

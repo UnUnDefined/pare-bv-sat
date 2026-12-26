@@ -344,6 +344,7 @@ pub(super) fn lift_muxes(
             }
         }
     }
+    let active = super::compute_active_gate_coi(cnf, None, Some(sat));
     let mut facts = vec![None; n];
     let mut used = vec![false; n];
     let mut targets = vec![];
@@ -356,16 +357,18 @@ pub(super) fn lift_muxes(
             continue;
         }
         let GateDef::Ite(c, t, e) = g else { continue };
-        if e < 0 {
+        if e < 0 || !active[v] {
             continue;
         }
         let (Some(hi), Some(mut lo)) = (facts[t as usize], facts[e as usize]) else {
             continue;
         };
-        if sat
-            .lrat_state()
-            .is_none_or(|p| p.budget_exceeded || p.body.len().saturating_add(256) > p.max_bytes)
-        {
+        // Inner relations can disappear completely during trimming. Allow
+        // three budgets of speculative recording, leaving the fourth
+        // for CDCL. finish_cert still enforces the exact wire limit.
+        if sat.lrat_state().is_none_or(|p| {
+            p.budget_exceeded || p.body.len().saturating_add(256) > p.max_bytes.saturating_mul(3)
+        }) {
             break;
         }
         // Both orientations matter because mk_xor sorts its two inputs.
