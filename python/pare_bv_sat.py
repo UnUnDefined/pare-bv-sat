@@ -305,5 +305,3 @@ class PareBvSatClient:
         if max_threads is not None:
             req["max_threads"] = max_threads
         return self.call(req)
-
-

@@ -16,7 +16,7 @@ use crate::bv::{Bv, BvSolver, bits_to_hex_string};
 use crate::sat::{Lit, SolveStatus};
 use crate::smt2_ring::{BvMeta, RingPoly, RingTable, U256, UInterval};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVal {
     Bool(bool),
     BvHex(String),
@@ -5307,6 +5307,28 @@ pub fn cegis_synth(req: &CegisSynthRequest) -> Result<CegisSynthResult, String> 
         let (d, e) = split_optional_defs_and_expr(&sketch_cmds, "sketch_smt2")?;
         (d, Some(e))
     };
+
+    // The synthesizer and verifier bind symbols in different orders. Never
+    // allow a parameter, input or definition to shadow one of the others.
+    let mut names = HashSet::new();
+    for v in req.params.iter().chain(&req.inputs) {
+        if v.name.is_empty() || !names.insert(v.name.as_str()) {
+            return Err(format!("empty or duplicate synthesis variable '{}'", v.name));
+        }
+    }
+    for cmd in helper_refs.iter().chain(&spec_defs).chain(&sketch_defs) {
+        let items = cmd.as_list().ok_or("expected a helper definition")?;
+        match items.first().and_then(Sexp::sym) {
+            Some("set-logic" | "set-option" | "set-info") => {}
+            Some("define-fun") if items.len() == 5 => {
+                let name = items[1].sym().ok_or("expected a helper name")?;
+                if !names.insert(name) {
+                    return Err(format!("duplicate synthesis symbol '{name}'"));
+                }
+            }
+            _ => return Err("expected define-fun in synthesis helpers".into()),
+        }
+    }
 
     // --- 1. Initialize persistent incremental synthesizer session (`synth_sess`) ---
     let mut synth_sess = Smt2Session::new();

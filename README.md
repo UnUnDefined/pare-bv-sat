@@ -128,6 +128,52 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
 - `{"cmd": "classify", "orig": ..., "cand": ..., "width": 32}`
 - `{"cmd": "ping"}`
 
+## Track D • Parameter synthesis
+
+`cegis_synth` finds one assignment to the parameters that works for every input satisfying the precondition. For example, find a mask that adds one to any even byte using OR.
+
+```json
+{"cmd":"cegis_synth","params":[["m",8]],"inputs":[["x",8]],"spec_smt2":"(bvadd x #x01)","sketch_smt2":"(bvor x m)","precond_smt2":"(= (bvand x #x01) #x00)","param_constraints_smt2":"(distinct m #x00)"}
+```
+
+```python
+from pare_bv_sat import PareBvSatClient
+
+with PareBvSatClient() as client:
+    result = client.cegis_synth(
+        [("m", 8)], [("x", 8)], "(bvadd x #x01)", "(bvor x m)",
+        precond_smt2="(= (bvand x #x01) #x00)",
+        param_constraints_smt2="(distinct m #x00)",
+    )
+    assert result["status"] == "sat" and result["params"]["m"] == "0x01"
+```
+
+- Use unique names in `[name, width]` pairs or `{"name":"x","width":8}` objects. Width zero denotes Bool. Supply shared `define-fun` forms in `helpers_smt2`.
+- With a sketch, the two terms must agree. Omit the sketch to require a Boolean `spec_smt2` directly. An empty input domain makes the implication trivially true.
+- `seed_inputs` accepts complete assignments such as `[{"x":0},{"x":254}]`. Without seeds the engine tries edge patterns. Optional controls include `max_rounds` (64), `timeout_ms` (15000) and `max_threads`.
+- `sat` includes verified `params`. `unsat` means even the sampled constraints are inconsistent. A round limit, timeout or unsupported theory gives `unknown`. Inspect `rounds`, `cex_count` (including accepted seeds), `elapsed_ms` and optional `reason`.
+
+### Synthesis benchmarks
+
+Median server time over five release runs per case, excluding transport and independent checks. Z3 4.16.0 and Bitwuzla 0.11.1 both found no violating input after substitution for every returned assignment. For the impossible affine map both found the constraints for inputs 0 through 3 already inconsistent. These checks run separately from the Rust service.
+
+| Template and target | Result | Rounds | ms |
+|---|---|---:|---:|
+| VPTERNLOGD majority | 0xe8 | 2 | 0.109 |
+| VPTERNLOGD select | 0xca | 2 | 0.083 |
+| GFNI bit reversal XOR 0x5a | SAT | 6 | 2.164 |
+| GFNI CRC-8 (0x07) | SAT | 6 | 2.266 |
+| GFNI extended Hamming (8,4) | SAT | 3 | 1.312 |
+| GFNI x AND (x >> 1) | UNSAT | 4 | 1.232 |
+| VPSHUFB hex digits | SAT | 21 | 2.555 |
+| VPSHUFB JSON whitespace | SAT | 7 | 0.737 |
+| VPSHUFB HTTP tchar | SAT | 60 | 12.349 |
+| Carry-less multiply, low 64 bits | 0x25 | 1 | 1.570 |
+| Unsigned 16-bit division by 10, shift 19 | 52429 | 3 | 7.008 |
+| Even-byte OR mask | 0x01 | 1 | 0.068 |
+
+The division case used seeds 10, 65535, 9 and 65530. The charset predicates classify all 256 byte values. GFNI results use logical bit rows with row zero in the low byte, so check byte order when encoding a hardware operand.
+
 ## License
 
 Apache-2.0

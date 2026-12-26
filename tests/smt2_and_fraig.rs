@@ -1944,8 +1944,18 @@ fn cegis_synth_x86_vpternlog_gfni_vpshufb_pclmul_magicdiv_and_unsat() {
     assert_eq!(u32::from_str_radix(&m_hex[2..], 16).unwrap(), 52429);
 }
 
-
-
-
-
-
+#[test]
+fn cegis_synth_rejects_ambiguous_bindings_and_ignored_assertions() {
+    use pare_bv_sat::json_cli::{handle_request_json, parse_json};
+    for extra in [
+        r#""inputs":[["m",8]]"#,
+        r#""helpers_smt2":"(assert false)""#,
+        r#""helpers_smt2":"(define-fun m () Bool true)""#,
+    ] {
+        let req = format!(
+            r#"{{"cmd":"cegis_synth","params":[["m",8]],"spec_smt2":"true",{extra}}}"#
+        );
+        let res = parse_json(&handle_request_json(&req, None)).unwrap();
+        assert!(!res.as_obj().unwrap()["ok"].as_bool().unwrap());
+    }
+}
