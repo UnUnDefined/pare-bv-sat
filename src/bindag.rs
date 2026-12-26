@@ -105,6 +105,8 @@ pub const MAX_OPCODE: u8 = OP_EXT_ROTATE_RIGHT;
 pub const REQ_FLAG_PRODUCE_MODEL: u32 = 0x01;
 pub const REQ_FLAG_FRAIG: u32 = 0x02;
 pub const REQ_FLAG_EMIT_CUTS: u32 = 0x04;
+pub const REQ_FLAG_EMIT_CERT: u32 = 0x08;
+pub const EVBD_FLAG_EMIT_CERT: u32 = REQ_FLAG_EMIT_CERT;
 
 /// Maximum accepted inline/memfd EVBD slab size (512 MiB) to guard against bogus framing headers.
 pub const MAX_SLAB_BYTES: usize = 512 * 1024 * 1024;
@@ -1811,6 +1813,35 @@ fn build_evbd_cut_plan(
 // Zero-Dependency Base64 / Hex Decoders (for `--serve` `"cmd": "solve_bindag"`)
 // ---------------------------------------------------------------------------
 
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = [0u8; 4];
@@ -2248,11 +2279,35 @@ fn solve_slab_to_json_line(
     req_flags: u32,
     cut_opts: CutPlanOptions,
     req_id: Option<u64>,
+    cert_max_bytes: usize,
 ) -> String {
     let produce_model = (req_flags & REQ_FLAG_PRODUCE_MODEL) != 0;
     let enable_fraig = (req_flags & REQ_FLAG_FRAIG) != 0;
     let emit_cuts = (req_flags & REQ_FLAG_EMIT_CUTS) != 0;
+    let emit_cert = (req_flags & REQ_FLAG_EMIT_CERT) != 0;
     let max_threads = crate::json_cli::default_threads();
+
+    if emit_cert {
+        return match crate::bv_cert::solve_evbd_certified(
+            slab,
+            timeout_ms,
+            produce_model,
+            enable_fraig,
+            emit_cuts,
+            max_threads,
+            cut_opts,
+            cert_max_bytes,
+        ) {
+            Ok(res) => crate::json_cli::format_certified_solve_result_json(
+                res,
+                produce_model,
+                emit_cuts,
+                req_id,
+            )
+            .to_json_string(),
+            Err(msg) => error_json_line(&msg, req_id),
+        };
+    }
 
     match solve_evbd_with_options(
         slab,
@@ -2277,9 +2332,10 @@ fn parse_flags_hex(tok: &str) -> Result<u32, String> {
     u32::from_str_radix(s, 16).map_err(|_| format!("invalid flags_hex '{tok}'"))
 }
 
-fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), String> {
+fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>, usize), String> {
     let mut cut_opts = CutPlanOptions::default();
     let mut req_id = None;
+    let mut cert_max_bytes = crate::lrat::DEFAULT_CERT_MAX_BYTES;
     if let Some(&s) = parts.first() {
         cut_opts.coalesce_lane_group = s
             .parse::<usize>()
@@ -2296,7 +2352,15 @@ fn parse_optional_tail(parts: &[&str]) -> Result<(CutPlanOptions, Option<u64>), 
                 .map_err(|_| format!("invalid req_id '{s}'"))?,
         );
     }
-    Ok((cut_opts, req_id))
+    if let Some(&s) = parts.get(3) {
+        let v = s
+            .parse::<usize>()
+            .map_err(|_| format!("invalid cert_max_bytes '{s}'"))?;
+        if v > 0 {
+            cert_max_bytes = v;
+        }
+    }
+    Ok((cut_opts, req_id, cert_max_bytes))
 }
 
 /// Read and process one request from `reader` (Mode A `B ...`, path `M ...`, or NDJSON `{...}`).
@@ -2359,8 +2423,8 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                 parse_flags_hex(parts[2]),
                 parse_optional_tail(&parts[3..]),
             ) {
-                (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id))) => {
-                    solve_slab_to_json_line(&slab, timeout_ms, flags, cut_opts, req_id)
+                (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id, cert_max_bytes))) => {
+                    solve_slab_to_json_line(&slab, timeout_ms, flags, cut_opts, req_id, cert_max_bytes)
                 }
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => error_json_line(&e, None),
             }
@@ -2380,7 +2444,7 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                     parse_flags_hex(parts[2]),
                     parse_optional_tail(&parts[3..]),
                 ) {
-                    (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id))) => {
+                    (Ok(timeout_ms), Ok(flags), Ok((cut_opts, req_id, cert_max_bytes))) => {
                         match load_slab_from_path(path) {
                             Ok(slab) => solve_slab_to_json_line(
                                 slab.as_slice(),
@@ -2388,6 +2452,7 @@ fn handle_one_stdin_request<R: BufRead, W: Write>(
                                 flags,
                                 cut_opts,
                                 req_id,
+                                cert_max_bytes,
                             ),
                             Err(e) => error_json_line(&e, req_id),
                         }
@@ -2501,6 +2566,7 @@ pub fn run_serve_bin(
                                         hdr.req_flags,
                                         CutPlanOptions::default(),
                                         req_id,
+                                        crate::lrat::DEFAULT_CERT_MAX_BYTES,
                                     ),
                                     Err(e) => error_json_line(&e, req_id),
                                 };

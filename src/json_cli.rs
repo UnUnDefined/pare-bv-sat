@@ -614,6 +614,71 @@ pub(crate) fn format_solve_result_json(
     Json::Object(m)
 }
 
+pub(crate) fn format_certified_solve_result_json(
+    res: crate::bv_cert::CertifiedEvbdResult,
+    produce_model: bool,
+    emit_cuts: bool,
+    req_id: Option<u64>,
+) -> Json {
+    let mut json = format_solve_result_json(res.solve, produce_model, emit_cuts, req_id);
+    if let Json::Object(ref mut m) = json {
+        match res.cert {
+            crate::bv_cert::CertOutcome::Certified(art) => {
+                m.insert("cert_status".to_string(), Json::Str("certified".to_string()));
+                m.insert(
+                    "cert_format".to_string(),
+                    Json::Str("EVIS-CERT-v1".to_string()),
+                );
+                m.insert(
+                    "cert_bytes".to_string(),
+                    Json::Int(art.bytes.len() as i128),
+                );
+                m.insert("cert_sha256".to_string(), Json::Str(art.sha256_hex));
+                m.insert(
+                    "cert_num_vars".to_string(),
+                    Json::Int(art.num_vars as i128),
+                );
+                m.insert(
+                    "cert_num_orig_clauses".to_string(),
+                    Json::Int(art.num_orig_clauses as i128),
+                );
+                m.insert(
+                    "cert_num_steps".to_string(),
+                    Json::Int(art.num_steps as i128),
+                );
+                m.insert(
+                    "cert_b64".to_string(),
+                    Json::Str(crate::bindag::encode_base64(&art.bytes)),
+                );
+            }
+            crate::bv_cert::CertOutcome::Unsupported(reason) => {
+                m.insert(
+                    "cert_status".to_string(),
+                    Json::Str("unsupported".to_string()),
+                );
+                m.insert("cert_reason".to_string(), Json::Str(reason));
+            }
+            crate::bv_cert::CertOutcome::BudgetExceeded(reason) => {
+                m.insert(
+                    "cert_status".to_string(),
+                    Json::Str("budget_exceeded".to_string()),
+                );
+                m.insert("cert_reason".to_string(), Json::Str(reason));
+            }
+            crate::bv_cert::CertOutcome::NotApplicable => {
+                m.insert(
+                    "cert_status".to_string(),
+                    Json::Str("not_applicable".to_string()),
+                );
+            }
+            crate::bv_cert::CertOutcome::Timeout => {
+                m.insert("cert_status".to_string(), Json::Str("timeout".to_string()));
+            }
+        }
+    }
+    json
+}
+
 pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
     match handle_request_inner(input, bitwuzla) {
         Ok(val) => val.to_json_string(),
@@ -637,6 +702,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
             m.insert("evbd_v1".to_string(), Json::Bool(true));
+            m.insert("lrat_cert_v1".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
                 "default_threads".to_string(),
@@ -1039,6 +1105,23 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 .map(|v| v.as_bool())
                 .transpose()?
                 .unwrap_or(false);
+            let emit_cert = obj
+                .get("emit_cert")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let cert_max_bytes = obj
+                .get("cert_max_bytes")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .map(|n| {
+                    if n == 0 {
+                        crate::lrat::DEFAULT_CERT_MAX_BYTES
+                    } else {
+                        n as usize
+                    }
+                })
+                .unwrap_or(crate::lrat::DEFAULT_CERT_MAX_BYTES);
             let max_threads = obj
                 .get("max_threads")
                 .map(|v| v.as_u64())
@@ -1053,6 +1136,25 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 cut_opts.coalesce_max_steps = v.as_u64()? as usize;
             }
             let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
+
+            if emit_cert {
+                let res = crate::bv_cert::solve_evbd_certified(
+                    slab.as_slice(),
+                    timeout_ms,
+                    produce_model,
+                    enable_fraig,
+                    emit_cuts,
+                    max_threads,
+                    cut_opts,
+                    cert_max_bytes,
+                )?;
+                return Ok(format_certified_solve_result_json(
+                    res,
+                    produce_model,
+                    emit_cuts,
+                    req_id,
+                ));
+            }
 
             let res = crate::bindag::solve_evbd_with_options(
                 slab.as_slice(),

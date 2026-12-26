@@ -1,11 +1,13 @@
 pub mod aig;
 pub mod bindag;
 pub mod bv;
+pub mod bv_cert;
 pub mod consensus;
 pub mod drat;
 pub mod fold_search;
 pub mod ir;
 pub mod json_cli;
+pub mod lrat;
 pub mod ring;
 pub mod sat;
 pub mod smt2;
