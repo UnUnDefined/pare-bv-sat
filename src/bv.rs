@@ -47,6 +47,22 @@ impl Bv {
         Self::constant(val as u64, width)
     }
 
+    /// Construct an arbitrary-width constant `Bv` directly from minimal little-endian unsigned bytes
+    /// (zero-extended and masked to `width` bits).
+    pub fn from_le_bytes(bytes: &[u8], width: usize) -> Self {
+        let mut bits = Vec::with_capacity(width);
+        for i in 0..width {
+            let byte_idx = i >> 3;
+            let bit = if byte_idx < bytes.len() {
+                ((bytes[byte_idx] >> (i & 7)) & 1) != 0
+            } else {
+                false
+            };
+            bits.push(Signal::from_bool(bit));
+        }
+        Self { bits }
+    }
+
     /// Parse arbitrary-precision unsigned decimal `(_ bvN W)` into a `width`-bit constant `Bv`.
     pub fn from_decimal_str(dec: &str, width: usize) -> Result<Self, String> {
         if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
@@ -1122,6 +1138,88 @@ impl BvSolver {
             bits: vec![a.bits[w - 1]; w],
         };
         self.bv_ite(ovf, &sign_fill, &cur)
+    }
+
+    /// 1-bit bitwise OR reduction (`bvredor`).
+    pub fn bv_redor(&mut self, a: &Bv) -> Bv {
+        Bv {
+            bits: vec![self.circuit.or_many(&a.bits)],
+        }
+    }
+
+    /// 1-bit bitwise AND reduction (`bvredand`).
+    pub fn bv_redand(&mut self, a: &Bv) -> Bv {
+        Bv {
+            bits: vec![self.circuit.and_many(&a.bits)],
+        }
+    }
+
+    /// Dynamic rotate left (`ext_rotate_left(a, b)`): rotates `a` left by `b mod width`.
+    pub fn bv_ext_rotate_left(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        debug_assert_eq!(w, b.width());
+        if w <= 1 {
+            return a.clone();
+        }
+        if let Some(cb_bits) = b.as_const_bits() {
+            let mut rem = 0usize;
+            for &bit in cb_bits.iter().rev() {
+                rem = (rem * 2 + usize::from(bit)) % w;
+            }
+            return a.rotate_left(rem);
+        }
+        let rot_amt = if w.is_power_of_two() {
+            b.clone()
+        } else {
+            let w_bv = Bv::from_usize(w, w);
+            self.bv_udiv_urem(b, &w_bv).1
+        };
+        let stages = ceil_log2(w).min(w);
+        let mut cur = a.clone();
+        for stage in 0..stages {
+            let amt = 1usize << stage;
+            let sel = rot_amt.bits[stage];
+            if sel == Signal::FALSE {
+                continue;
+            }
+            let rotated = cur.rotate_left(amt);
+            cur = self.bv_ite(sel, &rotated, &cur);
+        }
+        cur
+    }
+
+    /// Dynamic rotate right (`ext_rotate_right(a, b)`): rotates `a` right by `b mod width`.
+    pub fn bv_ext_rotate_right(&mut self, a: &Bv, b: &Bv) -> Bv {
+        let w = a.width();
+        debug_assert_eq!(w, b.width());
+        if w <= 1 {
+            return a.clone();
+        }
+        if let Some(cb_bits) = b.as_const_bits() {
+            let mut rem = 0usize;
+            for &bit in cb_bits.iter().rev() {
+                rem = (rem * 2 + usize::from(bit)) % w;
+            }
+            return a.rotate_right(rem);
+        }
+        let rot_amt = if w.is_power_of_two() {
+            b.clone()
+        } else {
+            let w_bv = Bv::from_usize(w, w);
+            self.bv_udiv_urem(b, &w_bv).1
+        };
+        let stages = ceil_log2(w).min(w);
+        let mut cur = a.clone();
+        for stage in 0..stages {
+            let amt = 1usize << stage;
+            let sel = rot_amt.bits[stage];
+            if sel == Signal::FALSE {
+                continue;
+            }
+            let rotated = cur.rotate_right(amt);
+            cur = self.bv_ite(sel, &rotated, &cur);
+        }
+        cur
     }
 
     pub fn lower_guard(&mut self, guard: &Guard) -> Signal {

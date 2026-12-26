@@ -1,4 +1,5 @@
 pub mod aig;
+pub mod bindag;
 pub mod bv;
 pub mod consensus;
 pub mod drat;

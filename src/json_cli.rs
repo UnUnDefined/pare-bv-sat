@@ -535,6 +535,85 @@ pub fn set_default_threads(threads: usize) {
     DEFAULT_MAX_THREADS.store(threads, Ordering::Relaxed);
 }
 
+/// Get the process-wide default COI thread cap.
+pub fn default_threads() -> usize {
+    DEFAULT_MAX_THREADS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn format_solve_result_json(
+    res: crate::smt2_parser::Smt2SolveResult,
+    produce_model: bool,
+    emit_cuts: bool,
+    req_id: Option<u64>,
+) -> Json {
+    let status_str = status_to_str(res.status);
+    let mut m = BTreeMap::new();
+    m.insert("ok".to_string(), Json::Bool(true));
+    if let Some(id) = req_id {
+        m.insert("req_id".to_string(), Json::Int(id as i128));
+    }
+    m.insert("status".to_string(), Json::Str(status_str.to_string()));
+    m.insert(
+        "elapsed_ms".to_string(),
+        Json::Float(res.elapsed_us as f64 / 1000.0),
+    );
+    m.insert("aig_nodes".to_string(), Json::Int(res.aig_nodes as i128));
+    m.insert(
+        "dead_defs_sliced".to_string(),
+        Json::Int(res.dead_defs_sliced as i128),
+    );
+    m.insert(
+        "fraig_merges".to_string(),
+        Json::Int(res.fraig_merges as i128),
+    );
+    m.insert(
+        "fraig_const_merges".to_string(),
+        Json::Int(res.fraig_const_merges as i128),
+    );
+    m.insert(
+        "fraig_sat_checks".to_string(),
+        Json::Int(res.fraig_sat_checks as i128),
+    );
+    if let Some(reason) = res.reason {
+        m.insert("reason".to_string(), Json::Str(reason));
+    }
+    if emit_cuts {
+        let cuts_json: Vec<Json> = res
+            .cuts
+            .into_iter()
+            .map(|c| {
+                let mut cm = BTreeMap::new();
+                cm.insert("lhs".to_string(), Json::Str(c.lhs));
+                cm.insert("rhs".to_string(), Json::Str(c.rhs));
+                cm.insert("width".to_string(), Json::Int(c.width as i128));
+                cm.insert(
+                    "structural_match".to_string(),
+                    Json::Bool(c.structural_match),
+                );
+                Json::Object(cm)
+            })
+            .collect();
+        m.insert("cuts".to_string(), Json::Array(cuts_json));
+        let plan_json: Vec<Json> = res.cut_plan.into_iter().map(Json::Str).collect();
+        m.insert("cut_plan".to_string(), Json::Array(plan_json));
+    }
+    if produce_model && res.status == crate::sat::SolveStatus::Sat {
+        let mut model_map = BTreeMap::new();
+        for (k, v) in res.model {
+            match v {
+                crate::smt2_parser::ModelVal::Bool(b) => {
+                    model_map.insert(k, Json::Bool(b));
+                }
+                crate::smt2_parser::ModelVal::BvHex(hex) => {
+                    model_map.insert(k, Json::Str(hex));
+                }
+            }
+        }
+        m.insert("model".to_string(), Json::Object(model_map));
+    }
+    Json::Object(m)
+}
+
 pub fn handle_request_json(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> String {
     match handle_request_inner(input, bitwuzla) {
         Ok(val) => val.to_json_string(),
@@ -557,6 +636,7 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Json::Bool(true));
             m.insert("solver".to_string(), Json::Str("pare-bv-sat".to_string()));
+            m.insert("evbd_v1".to_string(), Json::Bool(true));
             m.insert("bitwuzla_connected".to_string(), Json::Bool(bitwuzla.is_some()));
             m.insert(
                 "default_threads".to_string(),
@@ -908,64 +988,82 @@ fn handle_request_inner(input: &str, bitwuzla: Option<&BitwuzlaWorker>) -> Resul
                 max_threads,
                 cut_opts,
             )?;
-            let status_str = match res.status {
-                crate::sat::SolveStatus::Unsat => "unsat",
-                crate::sat::SolveStatus::Sat => "sat",
-                crate::sat::SolveStatus::Unknown => "unknown",
+            let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
+            Ok(format_solve_result_json(res, produce_model, emit_cuts, req_id))
+        }
+        "solve_bindag" => {
+            let slab = if let Some(p) = obj
+                .get("path")
+                .or_else(|| obj.get("memfd_path"))
+                .map(|v| v.as_str())
+                .transpose()?
+            {
+                crate::bindag::load_slab_from_path(p)?
+            } else if let Some(fd) = obj.get("fd").map(|v| v.as_u64()).transpose()? {
+                let exact_len = obj
+                    .get("slab_bytes")
+                    .map(|v| v.as_u64())
+                    .transpose()?
+                    .map(|n| n as usize);
+                crate::bindag::load_slab_from_fd(fd as i32, exact_len)?
+            } else if let Some(b64) = obj
+                .get("evbd_b64")
+                .or_else(|| obj.get("slab_b64"))
+                .map(|v| v.as_str())
+                .transpose()?
+            {
+                crate::bindag::SlabBuf::Owned(crate::bindag::decode_base64(b64)?)
+            } else if let Some(hex) = obj
+                .get("evbd_hex")
+                .or_else(|| obj.get("slab_hex"))
+                .map(|v| v.as_str())
+                .transpose()?
+            {
+                crate::bindag::SlabBuf::Owned(crate::bindag::decode_hex(hex)?)
+            } else {
+                return Err(
+                    "solve_bindag requires one of 'path', 'memfd_path', 'fd', 'evbd_b64', or 'evbd_hex'"
+                        .to_string(),
+                );
             };
-            let mut m = BTreeMap::new();
-            m.insert("ok".to_string(), Json::Bool(true));
-            m.insert("status".to_string(), Json::Str(status_str.to_string()));
-            m.insert("elapsed_ms".to_string(), Json::Float(res.elapsed_us as f64 / 1000.0));
-            m.insert("aig_nodes".to_string(), Json::Int(res.aig_nodes as i128));
-            m.insert(
-                "dead_defs_sliced".to_string(),
-                Json::Int(res.dead_defs_sliced as i128),
-            );
-            m.insert("fraig_merges".to_string(), Json::Int(res.fraig_merges as i128));
-            m.insert(
-                "fraig_const_merges".to_string(),
-                Json::Int(res.fraig_const_merges as i128),
-            );
-            m.insert("fraig_sat_checks".to_string(), Json::Int(res.fraig_sat_checks as i128));
-            if let Some(reason) = res.reason {
-                m.insert("reason".to_string(), Json::Str(reason));
+
+            let timeout_ms = obj.get("timeout_ms").map(|v| v.as_u64()).transpose()?.unwrap_or(15_000);
+            let produce_model = obj
+                .get("produce_model")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(true);
+            let enable_fraig = obj.get("fraig").map(|v| v.as_bool()).transpose()?.unwrap_or(true);
+            let emit_cuts = obj
+                .get("emit_cuts")
+                .map(|v| v.as_bool())
+                .transpose()?
+                .unwrap_or(false);
+            let max_threads = obj
+                .get("max_threads")
+                .map(|v| v.as_u64())
+                .transpose()?
+                .map(|n| n as usize)
+                .unwrap_or_else(|| DEFAULT_MAX_THREADS.load(Ordering::Relaxed));
+            let mut cut_opts = crate::smt2_parser::CutPlanOptions::default();
+            if let Some(v) = obj.get("coalesce_lane_group") {
+                cut_opts.coalesce_lane_group = v.as_u64()? as usize;
             }
-            if emit_cuts {
-                let cuts_json: Vec<Json> = res
-                    .cuts
-                    .into_iter()
-                    .map(|c| {
-                        let mut cm = BTreeMap::new();
-                        cm.insert("lhs".to_string(), Json::Str(c.lhs));
-                        cm.insert("rhs".to_string(), Json::Str(c.rhs));
-                        cm.insert("width".to_string(), Json::Int(c.width as i128));
-                        cm.insert(
-                            "structural_match".to_string(),
-                            Json::Bool(c.structural_match),
-                        );
-                        Json::Object(cm)
-                    })
-                    .collect();
-                m.insert("cuts".to_string(), Json::Array(cuts_json));
-                let plan_json: Vec<Json> = res.cut_plan.into_iter().map(Json::Str).collect();
-                m.insert("cut_plan".to_string(), Json::Array(plan_json));
+            if let Some(v) = obj.get("coalesce_max_steps") {
+                cut_opts.coalesce_max_steps = v.as_u64()? as usize;
             }
-            if produce_model && res.status == crate::sat::SolveStatus::Sat {
-                let mut model_map = BTreeMap::new();
-                for (k, v) in res.model {
-                    match v {
-                        crate::smt2_parser::ModelVal::Bool(b) => {
-                            model_map.insert(k, Json::Bool(b));
-                        }
-                        crate::smt2_parser::ModelVal::BvHex(hex) => {
-                            model_map.insert(k, Json::Str(hex));
-                        }
-                    }
-                }
-                m.insert("model".to_string(), Json::Object(model_map));
-            }
-            Ok(Json::Object(m))
+            let req_id = obj.get("req_id").map(|v| v.as_u64()).transpose()?;
+
+            let res = crate::bindag::solve_evbd_with_options(
+                slab.as_slice(),
+                timeout_ms,
+                produce_model,
+                enable_fraig,
+                emit_cuts,
+                max_threads,
+                cut_opts,
+            )?;
+            Ok(format_solve_result_json(res, produce_model, emit_cuts, req_id))
         }
         "session_open" => {
             let t0 = std::time::Instant::now();
