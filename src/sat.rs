@@ -231,12 +231,14 @@ pub struct SatSolver {
     // Trail
     trail: Vec<Lit>,
     trail_lim: Vec<usize>,
+    bin_qhead: usize,
     qhead: usize,
     best_trail_len: usize,
 
     // Clause database
     lit_pool: Vec<Lit>,
     clauses: Vec<Clause>,
+    bin_watches: Vec<Vec<Watch>>,
     watches: Vec<Vec<Watch>>,
     num_learnts_active: usize,
     max_learnts: f64,
@@ -302,10 +304,12 @@ impl SatSolver {
             },
             trail: Vec::with_capacity(num_vars_hint),
             trail_lim: Vec::with_capacity(64),
+            bin_qhead: 0,
             qhead: 0,
             best_trail_len: 0,
             lit_pool: Vec::with_capacity(num_clauses_hint * 3),
             clauses: Vec::with_capacity(num_clauses_hint),
+            bin_watches: Vec::with_capacity(num_vars_hint * 2),
             watches: Vec::with_capacity(num_vars_hint * 2),
             num_learnts_active: 0,
             max_learnts: 2000.0,
@@ -430,6 +434,7 @@ impl SatSolver {
         self.seen.resize(self.num_vars, 0);
         self.level_mark.resize(self.num_vars.max(self.level_mark.len()), 0);
         self.watches.resize_with(self.num_vars * 2, Vec::new);
+        self.bin_watches.resize_with(self.num_vars * 2, Vec::new);
         self.heap.pos.resize(self.num_vars, NOT_IN_HEAP);
         for v in start..self.num_vars {
             let idx = self.heap.heap.len();
@@ -680,6 +685,8 @@ impl SatSolver {
         self.level_mark.push(0);
         self.watches.push(Vec::new());
         self.watches.push(Vec::new());
+        self.bin_watches.push(Vec::new());
+        self.bin_watches.push(Vec::new());
         self.heap.insert(v, &self.activity);
         if let Some(ref mut lrat) = self.lrat {
             lrat.on_new_var();
@@ -816,6 +823,7 @@ impl SatSolver {
         }
         self.trail.truncate(target_len);
         self.trail_lim.truncate(target_level as usize);
+        self.bin_qhead = self.trail.len();
         self.qhead = self.trail.len();
     }
 
@@ -892,11 +900,11 @@ impl SatSolver {
                 2 => {
                     let a = buf[0];
                     let b = buf[1];
-                    self.watches[a.0 as usize].push(Watch {
+                    self.bin_watches[a.0 as usize].push(Watch {
                         blocker: b,
                         cref: BINARY_CREF,
                     });
-                    self.watches[b.0 as usize].push(Watch {
+                    self.bin_watches[b.0 as usize].push(Watch {
                         blocker: a,
                         cref: BINARY_CREF,
                     });
@@ -952,11 +960,11 @@ impl SatSolver {
             2 => {
                 let a = clean[0];
                 let b = clean[1];
-                self.watches[a.0 as usize].push(Watch {
+                self.bin_watches[a.0 as usize].push(Watch {
                     blocker: b,
                     cref: BINARY_CREF,
                 });
-                self.watches[b.0 as usize].push(Watch {
+                self.bin_watches[b.0 as usize].push(Watch {
                     blocker: a,
                     cref: BINARY_CREF,
                 });
@@ -999,13 +1007,14 @@ impl SatSolver {
         });
         let a = lits[0];
         let b = lits[1];
-        let wcref = if lits.len() == 2 {
-            cref | WATCH_BINARY_BIT
+        if lits.len() == 2 {
+            let wcref = cref | WATCH_BINARY_BIT;
+            self.bin_watches[a.0 as usize].push(Watch { blocker: b, cref: wcref });
+            self.bin_watches[b.0 as usize].push(Watch { blocker: a, cref: wcref });
         } else {
-            cref
-        };
-        self.watches[a.0 as usize].push(Watch { blocker: b, cref: wcref });
-        self.watches[b.0 as usize].push(Watch { blocker: a, cref: wcref });
+            self.watches[a.0 as usize].push(Watch { blocker: b, cref });
+            self.watches[b.0 as usize].push(Watch { blocker: a, cref });
+        }
         if learned {
             self.num_learnts_active += 1;
         }
@@ -1056,15 +1065,58 @@ impl SatSolver {
 
     fn propagate(&mut self) -> Option<Conflict> {
         let mut conflict = None;
-        while self.qhead < self.trail.len() {
+        while self.bin_qhead < self.trail.len() || self.qhead < self.trail.len() {
+            // Binary-first BCP (Kissat/CaDiCaL): exhaust all zero-RAM-fetch binary implications
+            // and binary conflicts before touching any long clause in `self.clauses` / `lit_pool`.
+            while self.bin_qhead < self.trail.len() {
+                let p = self.trail[self.bin_qhead];
+                self.bin_qhead += 1;
+                self.stats.propagations += 1;
+
+                let false_lit = p.neg();
+                let widx = false_lit.0 as usize;
+                let blen = self.bin_watches[widx].len();
+                for bi in 0..blen {
+                    let w = self.bin_watches[widx][bi];
+                    let val = self.lit_val(w.blocker);
+                    if val == 1 {
+                        continue;
+                    }
+                    if w.cref == BINARY_CREF {
+                        if val == -1 {
+                            self.bin_qhead = self.trail.len();
+                            self.qhead = self.trail.len();
+                            return Some(Conflict::Binary(false_lit, w.blocker));
+                        }
+                        self.enqueue(w.blocker, REASON_BINARY_BIT | false_lit.0);
+                    } else {
+                        let real_cref = w.cref & !WATCH_BINARY_BIT;
+                        if val == -1 {
+                            if self.lrat.is_some() && self.decision_level() == 0 {
+                                self.lrat_log_l0_conflict(real_cref);
+                            }
+                            self.bin_qhead = self.trail.len();
+                            self.qhead = self.trail.len();
+                            return Some(Conflict::Clause(real_cref));
+                        }
+                        self.enqueue(w.blocker, real_cref);
+                    }
+                }
+            }
+
+            if self.qhead >= self.trail.len() {
+                break;
+            }
             let p = self.trail[self.qhead];
             self.qhead += 1;
-            self.stats.propagations += 1;
 
             let false_lit = p.neg();
             let widx = false_lit.0 as usize;
+            if self.watches[widx].is_empty() {
+                continue;
+            }
 
-            // Take watch list temporarily to avoid borrow conflicts while mutating other watch lists.
+            // Take long-clause watch list temporarily to avoid borrow conflicts while moving watches.
             let mut ws = std::mem::take(&mut self.watches[widx]);
             let mut i = 0usize;
             let mut j = 0usize;
@@ -1078,33 +1130,6 @@ impl SatSolver {
                 if self.lit_val(w.blocker) == 1 {
                     ws[j] = w;
                     j += 1;
-                    continue;
-                }
-
-                if (w.cref & WATCH_BINARY_BIT) != 0 {
-                    ws[j] = w;
-                    j += 1;
-                    let val = self.lit_val(w.blocker);
-                    if w.cref == BINARY_CREF {
-                        if val == -1 {
-                            conflict = Some(Conflict::Binary(false_lit, w.blocker));
-                            break;
-                        } else if val == 0 {
-                            let reason = REASON_BINARY_BIT | false_lit.0;
-                            self.enqueue(w.blocker, reason);
-                        }
-                    } else {
-                        let real_cref = w.cref & !WATCH_BINARY_BIT;
-                        if val == -1 {
-                            if self.lrat.is_some() && self.decision_level() == 0 {
-                                self.lrat_log_l0_conflict(real_cref);
-                            }
-                            conflict = Some(Conflict::Clause(real_cref));
-                            break;
-                        } else if val == 0 {
-                            self.enqueue(w.blocker, real_cref);
-                        }
-                    }
                     continue;
                 }
 
@@ -1182,6 +1207,7 @@ impl SatSolver {
             self.watches[widx] = ws;
 
             if conflict.is_some() {
+                self.bin_qhead = self.trail.len();
                 self.qhead = self.trail.len();
                 break;
             }
@@ -2152,8 +2178,8 @@ impl SatSolver {
             let a = self.lit_pool[start];
             let b = self.lit_pool[start + 1];
             let bin_wcref = cref | WATCH_BINARY_BIT;
-            self.watches[a.0 as usize].retain(|w| w.cref != bin_wcref);
-            self.watches[b.0 as usize].retain(|w| w.cref != bin_wcref);
+            self.bin_watches[a.0 as usize].retain(|w| w.cref != bin_wcref);
+            self.bin_watches[b.0 as usize].retain(|w| w.cref != bin_wcref);
         }
         if let Some(ref mut lrat) = self.lrat {
             let cid = lrat.clause_ids[idx];
@@ -2166,7 +2192,7 @@ impl SatSolver {
 
     fn scrub_deleted_watches(&mut self) {
         let clauses = &self.clauses;
-        for ws in &mut self.watches {
+        for ws in &mut self.bin_watches {
             ws.retain(|w| {
                 if w.cref == BINARY_CREF {
                     true
@@ -2175,6 +2201,9 @@ impl SatSolver {
                     !clauses[real].deleted
                 }
             });
+        }
+        for ws in &mut self.watches {
+            ws.retain(|w| !clauses[w.cref as usize].deleted);
         }
     }
 
@@ -2243,13 +2272,54 @@ impl SatSolver {
     fn propagate_ignoring(&mut self, skip_cref: u32) -> Option<Conflict> {
         let skip_bin = skip_cref | WATCH_BINARY_BIT;
         let mut conflict = None;
-        while self.qhead < self.trail.len() {
+        while self.bin_qhead < self.trail.len() || self.qhead < self.trail.len() {
+            while self.bin_qhead < self.trail.len() {
+                let p = self.trail[self.bin_qhead];
+                self.bin_qhead += 1;
+                self.stats.propagations += 1;
+
+                let false_lit = p.neg();
+                let widx = false_lit.0 as usize;
+                let blen = self.bin_watches[widx].len();
+                for bi in 0..blen {
+                    let w = self.bin_watches[widx][bi];
+                    if w.cref == skip_bin {
+                        continue;
+                    }
+                    let val = self.lit_val(w.blocker);
+                    if val == 1 {
+                        continue;
+                    }
+                    if w.cref == BINARY_CREF {
+                        if val == -1 {
+                            self.bin_qhead = self.trail.len();
+                            self.qhead = self.trail.len();
+                            return Some(Conflict::Binary(false_lit, w.blocker));
+                        }
+                        self.enqueue(w.blocker, REASON_BINARY_BIT | false_lit.0);
+                    } else {
+                        let real_cref = w.cref & !WATCH_BINARY_BIT;
+                        if val == -1 {
+                            self.bin_qhead = self.trail.len();
+                            self.qhead = self.trail.len();
+                            return Some(Conflict::Clause(real_cref));
+                        }
+                        self.enqueue(w.blocker, real_cref);
+                    }
+                }
+            }
+
+            if self.qhead >= self.trail.len() {
+                break;
+            }
             let p = self.trail[self.qhead];
             self.qhead += 1;
-            self.stats.propagations += 1;
 
             let false_lit = p.neg();
             let widx = false_lit.0 as usize;
+            if self.watches[widx].is_empty() {
+                continue;
+            }
             let mut ws = std::mem::take(&mut self.watches[widx]);
             let mut i = 0usize;
             let mut j = 0usize;
@@ -2259,7 +2329,7 @@ impl SatSolver {
                 let w = ws[i];
                 i += 1;
 
-                if w.cref == skip_cref || w.cref == skip_bin {
+                if w.cref == skip_cref {
                     ws[j] = w;
                     j += 1;
                     continue;
@@ -2267,19 +2337,6 @@ impl SatSolver {
                 if self.lit_val(w.blocker) == 1 {
                     ws[j] = w;
                     j += 1;
-                    continue;
-                }
-                if (w.cref & WATCH_BINARY_BIT) != 0 {
-                    ws[j] = w;
-                    j += 1;
-                    let val = self.lit_val(w.blocker);
-                    let real_cref = w.cref & !WATCH_BINARY_BIT;
-                    if val == -1 {
-                        conflict = Some(Conflict::Clause(real_cref));
-                        break;
-                    } else if val == 0 {
-                        self.enqueue(w.blocker, real_cref);
-                    }
                     continue;
                 }
 
@@ -2337,6 +2394,7 @@ impl SatSolver {
             ws.truncate(j);
             self.watches[widx] = ws;
             if conflict.is_some() {
+                self.bin_qhead = self.trail.len();
                 self.qhead = self.trail.len();
                 return conflict;
             }
@@ -3732,6 +3790,577 @@ impl SatSolver {
         true
     }
 
+    /// Delete clause `cref` in non-certified mode (`lrat.is_none()`).
+    fn delete_clause_fast(&mut self, cref: u32) {
+        let idx = cref as usize;
+        if self.clauses[idx].deleted {
+            return;
+        }
+        let is_learned = self.clauses[idx].learned;
+        let len = self.clauses[idx].len as usize;
+        let start = self.clauses[idx].start as usize;
+        self.clauses[idx].deleted = true;
+        if is_learned {
+            self.num_learnts_active = self.num_learnts_active.saturating_sub(1);
+        }
+        if len == 2 {
+            let a = self.lit_pool[start];
+            let b = self.lit_pool[start + 1];
+            let bin_wcref = cref | WATCH_BINARY_BIT;
+            self.bin_watches[a.0 as usize].retain(|w| w.cref != bin_wcref);
+            self.bin_watches[b.0 as usize].retain(|w| w.cref != bin_wcref);
+        }
+    }
+
+    /// Attach a derived clause at level 0 in non-certified mode (`lrat.is_none() && proof.is_none()`).
+    /// Returns `Ok(Some(cref))` for len >= 3, `Ok(None)` for unit or inline binary, `Err(())` on UNSAT.
+    fn add_derived_fast(&mut self, lits: &[Lit], learned: bool, lbd: u32) -> Result<Option<u32>, ()> {
+        debug_assert_eq!(self.decision_level(), 0);
+        match lits.len() {
+            0 => {
+                self.ok = false;
+                Err(())
+            }
+            1 => {
+                let u = lits[0];
+                match self.lit_val(u) {
+                    -1 => {
+                        self.ok = false;
+                        Err(())
+                    }
+                    1 => Ok(None),
+                    _ => {
+                        self.enqueue(u, REASON_DECISION);
+                        if self.propagate().is_some() {
+                            self.ok = false;
+                            return Err(());
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+            2 => {
+                let a = lits[0];
+                let b = lits[1];
+                if !self.bin_watches[a.0 as usize].iter().any(|w| w.blocker == b) {
+                    self.bin_watches[a.0 as usize].push(Watch {
+                        blocker: b,
+                        cref: BINARY_CREF,
+                    });
+                    self.bin_watches[b.0 as usize].push(Watch {
+                        blocker: a,
+                        cref: BINARY_CREF,
+                    });
+                }
+                Ok(None)
+            }
+            _ => {
+                let eff_lbd = if learned { lbd.min(lits.len() as u32) } else { lbd };
+                Ok(Some(self.attach_clause(lits, learned, eff_lbd)))
+            }
+        }
+    }
+
+    /// Equivalence-preserving level-0 subsumption and self-subsuming resolution (SSR)
+    /// for non-certified mode (`lrat.is_none() && proof.is_none()`).
+    pub fn subsume_and_strengthen_fast(
+        &mut self,
+        max_checks: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        debug_assert!(self.lrat.is_none() && self.proof.is_none());
+        self.cancel_until(0);
+        if !self.ok {
+            return false;
+        }
+
+        let mut clean_buf: Vec<Lit> = Vec::with_capacity(16);
+        let init_len = self.clauses.len();
+        for cref in 0..init_len {
+            if self.clauses[cref].deleted {
+                continue;
+            }
+            let start = self.clauses[cref].start as usize;
+            let end = start + self.clauses[cref].len as usize;
+            let learned = self.clauses[cref].learned;
+            let lbd = self.clauses[cref].lbd;
+            let mut sat_l0 = false;
+            let mut has_false_l0 = false;
+            for idx in start..end {
+                let v = self.lit_val(self.lit_pool[idx]);
+                if v == 1 {
+                    sat_l0 = true;
+                    break;
+                }
+                if v == -1 {
+                    has_false_l0 = true;
+                }
+            }
+            if sat_l0 {
+                self.delete_clause_fast(cref as u32);
+                continue;
+            }
+            if has_false_l0 {
+                clean_buf.clear();
+                for idx in start..end {
+                    let lit = self.lit_pool[idx];
+                    if self.lit_val(lit) != -1 {
+                        clean_buf.push(lit);
+                    }
+                }
+                self.delete_clause_fast(cref as u32);
+                if self.add_derived_fast(&clean_buf, learned, lbd).is_err() {
+                    return false;
+                }
+            }
+        }
+
+        let n_clauses = self.clauses.len();
+        let mut occ: Vec<Vec<u32>> = vec![Vec::new(); self.num_vars * 2];
+        let mut sigs: Vec<u64> = vec![0; n_clauses];
+        let mut short_cands: Vec<u32> = Vec::new();
+        for cref in 0..n_clauses {
+            let cl = &self.clauses[cref];
+            if cl.deleted || cl.len < 2 || cl.len > 16 {
+                continue;
+            }
+            let start = cl.start as usize;
+            let end = start + cl.len as usize;
+            sigs[cref] = Self::clause_sig(&self.lit_pool[start..end]);
+            for idx in start..end {
+                occ[self.lit_pool[idx].0 as usize].push(cref as u32);
+            }
+            if cl.len <= 8 {
+                short_cands.push(cref as u32);
+            }
+        }
+        short_cands.sort_unstable_by_key(|&c| self.clauses[c as usize].len);
+
+        let mut checks = 0usize;
+        let mut a_lits: Vec<Lit> = Vec::with_capacity(8);
+        let mut new_b_lits: Vec<Lit> = Vec::with_capacity(16);
+
+        for &a_cref in &short_cands {
+            if checks >= max_checks {
+                break;
+            }
+            if (checks & 255) == 0 {
+                if self
+                    .stop_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+            }
+            let a_idx = a_cref as usize;
+            if self.clauses[a_idx].deleted {
+                continue;
+            }
+            let a_start = self.clauses[a_idx].start as usize;
+            let a_len = self.clauses[a_idx].len as usize;
+            a_lits.clear();
+            let mut a_valid = true;
+            for idx in a_start..(a_start + a_len) {
+                let l = self.lit_pool[idx];
+                if self.lit_val(l) != 0 {
+                    a_valid = false;
+                    break;
+                }
+                a_lits.push(l);
+            }
+            if !a_valid {
+                continue;
+            }
+            let a_sig = sigs[a_idx];
+
+            // Forward subsumption
+            let min_lit = *a_lits
+                .iter()
+                .min_by_key(|&&l| occ[l.0 as usize].len())
+                .unwrap();
+            let cand_list_len = occ[min_lit.0 as usize].len().min(64);
+            for k in 0..cand_list_len {
+                let b_cref = occ[min_lit.0 as usize][k];
+                if b_cref == a_cref {
+                    continue;
+                }
+                let b_idx = b_cref as usize;
+                if self.clauses[b_idx].deleted || (self.clauses[b_idx].len as usize) < a_len {
+                    continue;
+                }
+                if (a_sig & !sigs[b_idx]) != 0 {
+                    continue;
+                }
+                checks += 1;
+                let b_start = self.clauses[b_idx].start as usize;
+                let b_end = b_start + self.clauses[b_idx].len as usize;
+                let b_slice = &self.lit_pool[b_start..b_end];
+                if a_lits.iter().all(|l| b_slice.contains(l)) {
+                    if !self.clauses[b_idx].learned && self.clauses[a_idx].learned {
+                        self.clauses[a_idx].learned = false;
+                        self.num_learnts_active = self.num_learnts_active.saturating_sub(1);
+                    }
+                    self.delete_clause_fast(b_cref);
+                }
+            }
+
+            // Self-subsuming resolution (SSR)
+            if a_len <= 4 {
+                for pi in 0..a_lits.len() {
+                    let p = a_lits[pi];
+                    let neg_p = p.neg();
+                    let neg_list_len = occ[neg_p.0 as usize].len().min(64);
+                    let mut r_sig = 0u64;
+                    for (qi, &q) in a_lits.iter().enumerate() {
+                        if qi != pi {
+                            r_sig |= 1u64 << (q.var() & 63);
+                        }
+                    }
+                    for k in 0..neg_list_len {
+                        let b_cref = occ[neg_p.0 as usize][k];
+                        let b_idx = b_cref as usize;
+                        if b_cref == a_cref
+                            || self.clauses[b_idx].deleted
+                            || (self.clauses[b_idx].len as usize) < a_len
+                        {
+                            continue;
+                        }
+                        if (r_sig & !sigs[b_idx]) != 0 {
+                            continue;
+                        }
+                        checks += 1;
+                        let b_start = self.clauses[b_idx].start as usize;
+                        let b_end = b_start + self.clauses[b_idx].len as usize;
+                        let b_slice = &self.lit_pool[b_start..b_end];
+                        let mut matches = true;
+                        for (qi, &q) in a_lits.iter().enumerate() {
+                            if qi != pi && !b_slice.contains(&q) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if !matches {
+                            continue;
+                        }
+                        let b_learned = self.clauses[b_idx].learned;
+                        let b_lbd = self.clauses[b_idx].lbd;
+                        new_b_lits.clear();
+                        let mut sat_l0 = false;
+                        for idx in b_start..b_end {
+                            let bl = self.lit_pool[idx];
+                            if bl == neg_p {
+                                continue;
+                            }
+                            let lv = self.lit_val(bl);
+                            if lv == 1 {
+                                sat_l0 = true;
+                                break;
+                            }
+                            if lv == 0 {
+                                new_b_lits.push(bl);
+                            }
+                        }
+                        if sat_l0 {
+                            self.delete_clause_fast(b_cref);
+                            continue;
+                        }
+                        self.delete_clause_fast(b_cref);
+                        match self.add_derived_fast(&new_b_lits, b_learned, b_lbd) {
+                            Err(()) => return false,
+                            Ok(Some(new_cref)) => {
+                                let nsig = Self::clause_sig(&new_b_lits);
+                                if sigs.len() <= new_cref as usize {
+                                    sigs.resize(new_cref as usize + 1, 0);
+                                }
+                                sigs[new_cref as usize] = nsig;
+                                for &nl in &new_b_lits {
+                                    occ[nl.0 as usize].push(new_cref);
+                                }
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                    if self.clauses[a_idx].deleted {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.scrub_deleted_watches();
+        true
+    }
+
+    /// Collect the subset of active decision literals (level >= 1) responsible for either
+    /// a propagation conflict or a non-decision propagated variable `prop_var`.
+    fn vivify_collect_decisions(
+        &mut self,
+        seed: Result<Conflict, usize>,
+        out_decs: &mut Vec<Lit>,
+    ) {
+        out_decs.clear();
+        self.analyze_stack.clear();
+        let stamp = self.next_seen_stamp();
+
+        let push_var = |v: usize, seen: &mut [u32], level: &[u32], stack: &mut Vec<usize>| {
+            if level[v] >= 1 && seen[v] != stamp {
+                seen[v] = stamp;
+                stack.push(v);
+            }
+        };
+
+        match seed {
+            Ok(Conflict::Binary(a, b)) => {
+                push_var(a.var(), &mut self.seen, &self.level, &mut self.analyze_stack);
+                push_var(b.var(), &mut self.seen, &self.level, &mut self.analyze_stack);
+            }
+            Ok(Conflict::Clause(ccref)) => {
+                let s = self.clauses[ccref as usize].start as usize;
+                let e = s + self.clauses[ccref as usize].len as usize;
+                for idx in s..e {
+                    push_var(
+                        self.lit_pool[idx].var(),
+                        &mut self.seen,
+                        &self.level,
+                        &mut self.analyze_stack,
+                    );
+                }
+            }
+            Err(prop_var) => {
+                self.seen[prop_var] = stamp;
+                let r = self.reason[prop_var];
+                debug_assert_ne!(r, REASON_DECISION);
+                if (r & REASON_BINARY_BIT) != 0 {
+                    let q = Lit(r & !REASON_BINARY_BIT);
+                    push_var(q.var(), &mut self.seen, &self.level, &mut self.analyze_stack);
+                } else {
+                    let s = self.clauses[r as usize].start as usize;
+                    let e = s + self.clauses[r as usize].len as usize;
+                    for idx in s..e {
+                        push_var(
+                            self.lit_pool[idx].var(),
+                            &mut self.seen,
+                            &self.level,
+                            &mut self.analyze_stack,
+                        );
+                    }
+                }
+            }
+        }
+
+        while let Some(v) = self.analyze_stack.pop() {
+            let r = self.reason[v];
+            if r == REASON_DECISION {
+                let dec = if self.assigns[v] > 0 {
+                    Lit::pos(v)
+                } else {
+                    Lit::neg_var(v)
+                };
+                out_decs.push(dec);
+            } else if (r & REASON_BINARY_BIT) != 0 {
+                let q = Lit(r & !REASON_BINARY_BIT);
+                push_var(q.var(), &mut self.seen, &self.level, &mut self.analyze_stack);
+            } else {
+                let s = self.clauses[r as usize].start as usize;
+                let e = s + self.clauses[r as usize].len as usize;
+                for idx in s..e {
+                    push_var(
+                        self.lit_pool[idx].var(),
+                        &mut self.seen,
+                        &self.level,
+                        &mut self.analyze_stack,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fast equivalence-preserving clause vivification for non-certified CDCL mode
+    /// (`lrat.is_none() && proof.is_none()`). Returns `false` if level-0 UNSAT is proved.
+    pub fn vivify_fast(
+        &mut self,
+        max_clauses: usize,
+        include_irred: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        debug_assert!(self.lrat.is_none() && self.proof.is_none());
+        self.cancel_until(0);
+        if !self.ok {
+            return false;
+        }
+
+        let mut cands: Vec<u32> = Vec::new();
+        for (idx, cl) in self.clauses.iter().enumerate() {
+            if cl.deleted || cl.len < 3 || cl.len > 24 {
+                continue;
+            }
+            if cl.learned {
+                if cl.lbd <= 8 {
+                    cands.push(idx as u32);
+                }
+            } else if include_irred {
+                cands.push(idx as u32);
+            }
+        }
+        cands.sort_unstable_by(|&a, &b| {
+            let ca = &self.clauses[a as usize];
+            let cb = &self.clauses[b as usize];
+            ca.learned
+                .cmp(&cb.learned)
+                .reverse()
+                .then_with(|| ca.lbd.cmp(&cb.lbd))
+                .then_with(|| ca.len.cmp(&cb.len))
+        });
+        if cands.len() > max_clauses {
+            cands.truncate(max_clauses);
+        }
+
+        let mut work: Vec<Lit> = Vec::with_capacity(24);
+        let mut used_decs: Vec<Lit> = Vec::with_capacity(24);
+        let mut new_clause: Vec<Lit> = Vec::with_capacity(24);
+
+        for (ci, &cref) in cands.iter().enumerate() {
+            if (ci & 31) == 0 {
+                if self
+                    .stop_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        break;
+                    }
+                }
+            }
+            let cidx = cref as usize;
+            if self.clauses[cidx].deleted {
+                continue;
+            }
+            let learned = self.clauses[cidx].learned;
+            let lbd = self.clauses[cidx].lbd;
+            let start = self.clauses[cidx].start as usize;
+            let end = start + self.clauses[cidx].len as usize;
+
+            work.clear();
+            let mut sat_l0 = false;
+            let mut had_l0_false = false;
+            for idx in start..end {
+                let l = self.lit_pool[idx];
+                match self.lit_val(l) {
+                    1 => {
+                        sat_l0 = true;
+                        break;
+                    }
+                    -1 => had_l0_false = true,
+                    _ => work.push(l),
+                }
+            }
+            if sat_l0 {
+                self.delete_clause_fast(cref);
+                continue;
+            }
+            if work.len() < 2 {
+                self.delete_clause_fast(cref);
+                if self.add_derived_fast(&work, learned, lbd).is_err() {
+                    return false;
+                }
+                continue;
+            }
+
+            let act = &self.activity;
+            work.sort_unstable_by(|a, b| act[b.var()].total_cmp(&act[a.var()]));
+
+            let mut modified = false;
+            for i in 0..work.len() {
+                let lit = work[i];
+                let lv = self.lit_val(lit);
+                if lv == 1 {
+                    if i + 1 < work.len()
+                        && self.level[lit.var()] >= 1
+                        && self.reason[lit.var()] != REASON_DECISION
+                    {
+                        self.vivify_collect_decisions(Err(lit.var()), &mut used_decs);
+                        new_clause.clear();
+                        new_clause.push(lit);
+                        for &d in &used_decs {
+                            let nd = d.neg();
+                            if !new_clause.contains(&nd) {
+                                new_clause.push(nd);
+                            }
+                        }
+                        self.cancel_until(0);
+                        let new_lbd = lbd.min(new_clause.len() as u32);
+                        self.delete_clause_fast(cref);
+                        if self.add_derived_fast(&new_clause, learned, new_lbd).is_err() {
+                            return false;
+                        }
+                        modified = true;
+                    }
+                    break;
+                } else if lv == -1 {
+                    if self.level[lit.var()] >= 1 && self.reason[lit.var()] != REASON_DECISION {
+                        new_clause.clear();
+                        for (j, &wl) in work.iter().enumerate() {
+                            if j != i {
+                                new_clause.push(wl);
+                            }
+                        }
+                        self.cancel_until(0);
+                        let new_lbd = lbd.min(new_clause.len() as u32);
+                        self.delete_clause_fast(cref);
+                        if self.add_derived_fast(&new_clause, learned, new_lbd).is_err() {
+                            return false;
+                        }
+                        modified = true;
+                    }
+                    break;
+                } else {
+                    self.new_decision_level();
+                    self.enqueue(lit.neg(), REASON_DECISION);
+                    if let Some(conf) = self.propagate_ignoring(cref) {
+                        self.vivify_collect_decisions(Ok(conf), &mut used_decs);
+                        new_clause.clear();
+                        for &d in &used_decs {
+                            let nd = d.neg();
+                            if !new_clause.contains(&nd) {
+                                new_clause.push(nd);
+                            }
+                        }
+                        self.cancel_until(0);
+                        if new_clause.len() < work.len() || had_l0_false {
+                            let new_lbd = lbd.min(new_clause.len() as u32);
+                            self.delete_clause_fast(cref);
+                            if self.add_derived_fast(&new_clause, learned, new_lbd).is_err() {
+                                return false;
+                            }
+                        }
+                        modified = true;
+                        break;
+                    }
+                }
+            }
+            if !modified {
+                self.cancel_until(0);
+                if had_l0_false {
+                    let new_lbd = lbd.min(work.len() as u32);
+                    self.delete_clause_fast(cref);
+                    if self.add_derived_fast(&work, learned, new_lbd).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn pick_branch_lit(&mut self) -> Option<Lit> {
         while let Some(v) = self.heap.pop(&self.activity) {
             if self.assigns[v] == 0 && !self.is_eliminated(v) {
@@ -4030,11 +4659,11 @@ impl SatSolver {
                     2 if self.lrat.is_none() => {
                         let a = self.learnt_buf[0];
                         let b = self.learnt_buf[1];
-                        self.watches[a.0 as usize].push(Watch {
+                        self.bin_watches[a.0 as usize].push(Watch {
                             blocker: b,
                             cref: BINARY_CREF,
                         });
-                        self.watches[b.0 as usize].push(Watch {
+                        self.bin_watches[b.0 as usize].push(Watch {
                             blocker: a,
                             cref: BINARY_CREF,
                         });
@@ -4146,6 +4775,27 @@ impl SatSolver {
                                 return SolveStatus::Unsat;
                             }
                         }
+                    } else if self.lrat.is_none()
+                        && self.proof.is_none()
+                        && assumptions.is_empty()
+                    {
+                        if self.stats.conflicts >= next_inproc {
+                            next_inproc = self.stats.conflicts + inproc_span;
+                            inproc_span = (inproc_span.saturating_mul(3) / 2).min(12_000);
+                            if !self.subsume_and_strengthen_fast(20_000, deadline) {
+                                return SolveStatus::Unsat;
+                            }
+                            if !self.vivify_fast(200, false, deadline) {
+                                return SolveStatus::Unsat;
+                            }
+                            next_vivify = self.stats.conflicts + vivify_span;
+                        } else if self.stats.conflicts >= next_vivify {
+                            next_vivify = self.stats.conflicts + vivify_span;
+                            vivify_span = (vivify_span.saturating_mul(3) / 2).min(vivify_max);
+                            if !self.vivify_fast(200, false, deadline) {
+                                return SolveStatus::Unsat;
+                            }
+                        }
                     }
 
                     // Periodic DRAT-sound failed-literal probing at level 0 (only on hard >4k-conflict proofs).
@@ -4232,8 +4882,8 @@ impl SatSolver {
                 }
             }
         }
-        // Also check all inline binary clauses via watch lists.
-        for (lit_raw, ws) in self.watches.iter().enumerate() {
+        // Also check all inline binary clauses via binary watch lists.
+        for (lit_raw, ws) in self.bin_watches.iter().enumerate() {
             let a = Lit(lit_raw as u32);
             for w in ws {
                 if w.cref == BINARY_CREF {

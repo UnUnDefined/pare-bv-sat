@@ -858,6 +858,11 @@ impl BvSolver {
                 }
                 return (q, Bv { bits: r_bits });
             }
+            if w <= 64 {
+                if let Some(d_u64) = b.as_const() {
+                    return self.bv_udiv_urem_const_u64(a, d_u64);
+                }
+            }
         }
 
         let mut rem = Bv::zero(w + 1);
@@ -881,6 +886,93 @@ impl BvSolver {
         let b_is_zero = self.bv_eq(b, &zero);
         let q = self.bv_ite(b_is_zero, &all_ones, &q_raw);
         let r = self.bv_ite(b_is_zero, a, &r_raw);
+        (q, r)
+    }
+
+    /// Exact unsigned division and remainder `(q, r)` by a non-zero, non-power-of-two constant
+    /// `d` at widths `2 <= w <= 64`, using an MSB single-comparator fast path (`d > 2^(w-1)`)
+    /// and exact Granlund-Montgomery magic multiplication matching LLVM/GCC/rustc codegen
+    /// (direct `w`-bit magic when `m < 2^w`, pre-shifting even divisors only when `m >= 2^w`).
+    /// Avoids emitting an `O(w^2)` restoring divider circuit for constant divisors.
+    fn bv_udiv_urem_const_u64(&mut self, a: &Bv, d: u64) -> (Bv, Bv) {
+        let w = a.width();
+        debug_assert!((2..=64).contains(&w));
+        debug_assert!(d >= 3 && !d.is_power_of_two());
+
+        let d128 = d as u128;
+        if d128 > (1u128 << (w - 1)) {
+            // `2 * d > 2^w`, so quotient is strictly 0 or 1.
+            let d_bv = Bv::constant(d, w);
+            let (diff, ge) = self.bv_sub_borrow(a, &d_bv);
+            let q = self.bool_to_bv(ge, w);
+            let r = self.bv_ite(ge, &diff, a);
+            return (q, r);
+        }
+
+        // Exact Granlund-Montgomery search helper for `3 <= div < 2^(width - 1)`:
+        // Find smallest `p` in `width .. 2*width` such that `e * nc < 2^p`
+        // where `e = div - (2^p mod div)` and `nc = 2^width - 1 - (2^width mod div)`.
+        // Because `div < 2^(width - 1)` and `width <= 64`, `p <= 127` and `e * nc < 2^127`
+        // so all arithmetic stays strictly overflow-free inside `u128`.
+        let find_magic = |width: usize, div: u128| -> (usize, u128) {
+            let two_w = 1u128 << width;
+            let nc = (two_w - 1) - (two_w % div);
+            for p in width..(2 * width) {
+                let two_p = 1u128 << p;
+                let rem = two_p % div;
+                // `div` is never a power of two, so `rem > 0`.
+                let e = div - rem;
+                if e * nc < two_p {
+                    return (p, (two_p + e) / div);
+                }
+            }
+            unreachable!("Granlund-Montgomery magic always exists for p < 2*width")
+        };
+
+        // Try direct full-width magic first (matches LLVM/GCC/rustc for e.g. `d = 10` -> `0xcccccccd`).
+        // Only pre-shift even divisors by `d.trailing_zeros()` if the direct magic overflows `w` bits.
+        let direct = find_magic(w, d128);
+        let tz = d.trailing_zeros() as usize;
+        let (k, w_eff, d_eff, magic_p, magic_m) = if tz > 0 && direct.1 >= (1u128 << w) {
+            let w_e = w - tz;
+            let d_e = d128 >> tz;
+            let (p_e, m_e) = find_magic(w_e, d_e);
+            (tz, w_e, d_e, p_e, m_e)
+        } else {
+            (0usize, w, d128, direct.0, direct.1)
+        };
+
+        let a_hi = if k == 0 { a.clone() } else { a.extract(w - 1, k) };
+        let m_width = (128 - magic_m.leading_zeros()) as usize;
+        let prod_w = w_eff + m_width;
+        let m_bits: Vec<bool> = (0..prod_w)
+            .map(|i| i < 128 && ((magic_m >> i) & 1) != 0)
+            .collect();
+        let a_ext = a_hi.zero_ext(prod_w - w_eff);
+        let prod = self.bv_mul_const_bits(&a_ext, &m_bits);
+        let hi = (prod_w - 1).min(magic_p + w_eff - 1);
+        let q_slice = prod.extract(hi, magic_p);
+        let q_eff = if q_slice.width() < w_eff {
+            q_slice.zero_ext(w_eff - q_slice.width())
+        } else {
+            q_slice
+        };
+
+        let d_eff_bits: Vec<bool> = (0..w_eff)
+            .map(|i| ((d_eff >> i) & 1) != 0)
+            .collect();
+        let qd = self.bv_mul_const_bits(&q_eff, &d_eff_bits);
+        let r_hi = self.bv_sub_borrow(&a_hi, &qd).0;
+
+        let q = if k > 0 { q_eff.zero_ext(k) } else { q_eff };
+        let r = if k > 0 {
+            let mut bits = Vec::with_capacity(w);
+            bits.extend_from_slice(&a.bits[..k]);
+            bits.extend_from_slice(&r_hi.bits);
+            Bv { bits }
+        } else {
+            r_hi
+        };
         (q, r)
     }
 

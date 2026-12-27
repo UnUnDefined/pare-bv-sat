@@ -303,3 +303,86 @@ fn pare_full_regression_and_optional_live_bitwuzla_consensus() {
         assert!(matches!(v3, ConsensusVerdict::RejectedSat { .. }), "got {v3:?}");
     }
 }
+
+#[test]
+fn s16_const_udiv_urem_matches_exact_8bit_and_32bit_magic() {
+    use pare_bv_sat::bv::Bv;
+    use pare_bv_sat::smt2_parser::solve_smt2;
+
+    // 1. Exhaustive 8-bit check across representative odd, even, add-indicator, and MSB=1 divisors.
+    for &d in &[3u64, 5, 6, 7, 10, 14, 15, 127, 129, 255] {
+        let mut s = BvSolver::new(8);
+        let x = s.var("x");
+        let dbv = Bv::constant(d, 8);
+        let (q, r) = s.bv_udiv_urem(&x, &dbv);
+        // Verify Euclidean specification: zero_ext(q)*d + zero_ext(r) == zero_ext(x) AND r < d.
+        let q16 = q.zero_ext(8);
+        let r16 = r.zero_ext(8);
+        let x16 = x.zero_ext(8);
+        let d16 = Bv::constant(d, 16);
+        let qd = s.bv_mul(&q16, &d16);
+        let recon = s.bv_add_carry(&qd, &r16, pare_bv_sat::aig::Signal::FALSE).0;
+        let eq_x = s.bv_eq(&recon, &x16);
+        let r_lt_d = s.bv_ult(&r, &dbv);
+        let ok = s.circuit.and(eq_x, r_lt_d);
+        s.assert_signal(ok.inv());
+        assert_eq!(
+            s.sat.solve(),
+            SolveStatus::Unsat,
+            "8-bit constant udiv/urem failed Euclidean spec for d={d}"
+        );
+    }
+
+    // 2. 32-bit LLVM magic-multiplier equivalences (d = 3, 7, 10, 255) & 64-bit MSB=1.
+    let smt_cases = [
+        "(set-logic QF_BV)(declare-fun x () (_ BitVec 32))(assert (not (= (bvudiv x #x0000000a) ((_ extract 63 32) (bvlshr (bvmul ((_ zero_extend 32) x) #x00000000cccccccd) #x0000000000000003)))))(check-sat)",
+        "(set-logic QF_BV)(declare-fun x () (_ BitVec 32))(assert (not (= (bvudiv x #x000000ff) ((_ extract 63 32) (bvlshr (bvmul ((_ zero_extend 32) x) #x0000000080808081) #x0000000000000007)))))(check-sat)",
+        "(set-logic QF_BV)(declare-fun x () (_ BitVec 32))(assert (not (= (bvudiv x #x00000003) ((_ extract 63 32) (bvlshr (bvmul ((_ zero_extend 32) x) #x00000000aaaaaaab) #x0000000000000001)))))(check-sat)",
+        "(set-logic QF_BV)(declare-fun x () (_ BitVec 64))(assert (not (= (bvudiv x #x8000000000000003) (ite (bvuge x #x8000000000000003) #x0000000000000001 #x0000000000000000))))(check-sat)",
+    ];
+    for smt in smt_cases {
+        let res = solve_smt2(smt, 2_000, false, true).expect("solve_smt2");
+        assert_eq!(res.status, SolveStatus::Unsat, "expected UNSAT for {smt}");
+    }
+}
+
+#[test]
+fn s1_s8_binary_first_bcp_and_fast_inprocessing_soundness() {
+    // 1. SAT formula with redundant/strengthenable clauses: verify_model must hold after fast inproc.
+    let mut sat = SatSolver::new();
+    let v: Vec<usize> = (0..12).map(|_| sat.new_var()).collect();
+    // Add redundant and self-subsuming clauses alongside binary implications.
+    sat.add_clause(&[Lit::pos(v[0]), Lit::pos(v[1])]);
+    sat.add_clause(&[Lit::pos(v[0]), Lit::pos(v[1]), Lit::pos(v[2])]); // subsumed
+    sat.add_clause(&[Lit::neg_var(v[0]), Lit::pos(v[1]), Lit::pos(v[3])]); // SSR -> [v1, v3]
+    sat.add_clause(&[Lit::neg_var(v[1]), Lit::pos(v[4])]);
+    sat.add_clause(&[Lit::neg_var(v[4]), Lit::pos(v[5]), Lit::pos(v[6])]);
+    sat.add_clause(&[Lit::neg_var(v[5]), Lit::neg_var(v[6]), Lit::pos(v[7])]);
+    sat.add_clause(&[Lit::pos(v[7]), Lit::pos(v[8]), Lit::pos(v[9])]);
+    assert!(sat.subsume_and_strengthen_fast(10_000, None));
+    assert!(sat.vivify_fast(100, true, None));
+    assert_eq!(sat.solve(), SolveStatus::Sat);
+    assert!(sat.verify_model());
+
+    // 2. UNSAT PHP5 (6 pigeons, 5 holes): triggers periodic fast vivification & subsumption.
+    let mut php = SatSolver::new();
+    let p = 6usize;
+    let h = 5usize;
+    let var = |i: usize, j: usize| i * h + j;
+    php.reserve_vars(p * h);
+    for i in 0..p {
+        let row: Vec<Lit> = (0..h).map(|j| Lit::pos(var(i, j))).collect();
+        assert!(php.add_clause(&row));
+    }
+    for j in 0..h {
+        for i1 in 0..p {
+            for i2 in (i1 + 1)..p {
+                assert!(php.add_binary(Lit::neg_var(var(i1, j)), Lit::neg_var(var(i2, j))));
+            }
+        }
+    }
+    assert!(php.subsume_and_strengthen_fast(10_000, None));
+    assert!(php.vivify_fast(100, true, None));
+    assert_eq!(php.solve(), SolveStatus::Unsat);
+}
+
