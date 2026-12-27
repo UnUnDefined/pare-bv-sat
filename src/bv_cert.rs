@@ -637,6 +637,7 @@ impl GateDef {
 }
 
 struct CanonicalCnf {
+    factors: Vec<(Lit, Lit)>,
     num_vars: u32,
     /// First original clause ID for each 1-based gate. Root units follow the gates.
     first_cid: Vec<u64>,
@@ -1637,6 +1638,7 @@ fn bitblast_pure_bv_evbd(
         }
     }
 
+    let factors = products::factors(dag, &vals);
     if let (Some(slot), Some(mut p)) = (cache, checkpoint) {
         vals.truncate(end);
         p.vals = vals;
@@ -1654,6 +1656,7 @@ fn bitblast_pure_bv_evbd(
         .collect();
 
     Ok(Some(CanonicalCnf {
+        factors,
         num_vars: bb.num_vars,
         first_cid: bb.first_cid,
         num_clauses: bb.num_clauses,
@@ -1871,7 +1874,7 @@ pub(crate) fn solve_evbd_certified_cached(
                         }
                     } else {
                         result = run_certified_fraig(
-                            &mut sat, &cnf, false, true, deadline, &mut fraig_stats,
+                            &mut sat, &cnf, true, deadline, &mut fraig_stats,
                         );
                     }
                 }
@@ -1883,6 +1886,8 @@ pub(crate) fn solve_evbd_certified_cached(
                     sat.prioritize_small_inputs(small);
                     sat.solve_with_assumptions_deadline(&[], None, deadline)
                 }
+            } else if let Some(status) = products::partition(&mut sat, &cnf, deadline) {
+                status
             } else {
                 // Give CDCL a short chance to use any lifted XOR relations
                 // before probing individual equivalences with FRAIG.
@@ -1903,8 +1908,14 @@ pub(crate) fn solve_evbd_certified_cached(
                 } else {
                     // 3. Hard multi-input miter -> Bottom-up 256-bit Simulation + Pure-RUP
                     //    Certified FRAIG sweep (+0 TCB rules!) with adaptive early exit.
-                    let fraig_res =
-                        run_certified_fraig(&mut sat, &cnf, false, false, deadline, &mut fraig_stats);
+                    let mut fraig_res = products::probe_factors(
+                        &mut sat, &cnf, deadline, &mut fraig_stats,
+                    );
+                    if fraig_res == SolveStatus::Unknown {
+                        fraig_res = run_certified_fraig(
+                            &mut sat, &cnf, false, deadline, &mut fraig_stats,
+                        );
+                    }
                     if fraig_res != SolveStatus::Unknown {
                         fraig_res
                     } else {
@@ -2307,44 +2318,31 @@ fn compute_active_gate_coi(
     active
 }
 
+// All root clauses are loaded before probing. A complete SAT assignment
+// ends the sweep, so each simulation signature needs only its first gate.
 struct EquivBucket {
-    reps: Vec<(usize, bool)>,
+    gate: usize,
+    inverted: bool,
     fails: u8,
 }
 
-fn find_canon_rep(canon: &mut [(usize, bool)], mut v: usize) -> (usize, bool) {
-    let mut flip = false;
-    while canon[v].0 != v {
-        flip ^= canon[v].1;
-        v = canon[v].0;
-    }
-    (v, flip)
-}
-
-fn record_cegar_cex(sat: &SatSolver, cnf: &CanonicalCnf, cex_sigs: &mut [u64], lane: u32) {
-    let n = cnf.num_vars as usize;
-    let bit = 1u64 << lane;
-    let eval_b = |s: &[u64], lit: i32| -> bool {
-        let b = (s[lit.unsigned_abs() as usize] & bit) != 0;
-        if lit < 0 { !b } else { b }
-    };
-    for v in 1..=n {
-        let val = match cnf.gates[v] {
-            GateDef::Input => sat.model_value(v - 1),
-            GateDef::And(x, y) => eval_b(cex_sigs, x) && eval_b(cex_sigs, y),
-            GateDef::Xor(x, y) => eval_b(cex_sigs, x) ^ eval_b(cex_sigs, y),
-            GateDef::Ite(c, t, e) => {
-                if eval_b(cex_sigs, c) { eval_b(cex_sigs, t) } else { eval_b(cex_sigs, e) }
-            }
-        };
-        if val {
-            cex_sigs[v] |= bit;
+fn prove_equivalence(
+    sat: &mut SatSolver,
+    a: Lit,
+    b: Lit,
+    budget: u64,
+    deadline: Option<Instant>,
+    stats: &mut CertifiedFraigStats,
+) -> ProveClauseOutcome {
+    for clause in [[a.neg(), b], [a, b.neg()]] {
+        stats.sat_checks += 1;
+        match sat.prove_clause_lrat(&clause, budget, deadline) {
+            ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {}
+            other => return other,
         }
     }
-}
-
-fn model_satisfies_all_roots(sat: &SatSolver, root_lits: &[i32]) -> bool {
-    root_lits.iter().all(|&rl| sat.lit_val(dimacs_to_sat_lit(rl)) == 1)
+    stats.merges += 1;
+    ProveClauseOutcome::Proved
 }
 
 fn collect_cert_local_cone(
@@ -2405,7 +2403,6 @@ fn sig_popcount(s: [u64; 4]) -> u32 {
 fn run_certified_fraig(
     sat: &mut SatSolver,
     cnf: &CanonicalCnf,
-    pre_root: bool,
     small_input_mode: bool,
     deadline: Option<Instant>,
     stats: &mut CertifiedFraigStats,
@@ -2417,11 +2414,7 @@ fn run_certified_fraig(
     let active = compute_active_gate_coi(cnf, None, None);
     let sim = simulate_gates_256(sat, cnf);
 
-    let mut buckets: HashMap<[u64; 4], EquivBucket, BuildHasherDefault<FxHasher>> =
-        HashMap::default();
-    let mut canon: Vec<(usize, bool)> = (0..=n).map(|v| (v, false)).collect();
-    let mut cex_sigs: Vec<u64> = vec![0u64; n + 1];
-    let mut cex_count: u32 = 0;
+    let mut buckets = FxMap::<[u64; 4], EquivBucket>::default();
     let mut const_fails: u32 = 0;
     let mut consecutive_fails: u32 = 0;
     let mut cone_queue: Vec<usize> = Vec::with_capacity(64);
@@ -2429,13 +2422,7 @@ fn run_certified_fraig(
 
     let start_conflicts = sat.stats.conflicts;
     let start_props = sat.stats.propagations;
-    let max_total_fraig_conflicts: u64 = if small_input_mode {
-        400
-    } else if pre_root {
-        8_000
-    } else {
-        8_000
-    };
+    let max_total_fraig_conflicts = if small_input_mode { 400 } else { 8_000 };
     let max_total_fraig_props: u64 = if small_input_mode { 250_000 } else { u64::MAX };
     let per_probe_budget: u64 = if small_input_mode { 8 } else { 64 };
     let max_consec_fails: u32 = if small_input_mode { 12 } else { 24 };
@@ -2463,24 +2450,10 @@ fn run_certified_fraig(
         }
 
         let (norm, inv) = normalize_sig(sim[v]);
-        let cex_mask = if cex_count == 0 {
-            0u64
-        } else if cex_count >= 64 {
-            !0u64
-        } else {
-            (1u64 << cex_count) - 1
-        };
-
         // 1. Constant-wire candidate (`sim == 0` -> `!v`, `sim == !0` -> `v`).
         if norm == [0u64; 4] {
             if const_fails >= 16 {
                 continue;
-            }
-            if cex_mask != 0 {
-                let want = if inv { cex_mask } else { 0u64 };
-                if (cex_sigs[v] & cex_mask) != want {
-                    continue; // Already falsified by a recorded CEGAR counterexample!
-                }
             }
             let target = if inv { Lit::pos(v - 1) } else { Lit::neg_var(v - 1) };
             collect_cert_local_cone(&cnf.gates, &[v], 24, &mut cone_queue, &mut cone_vars);
@@ -2489,17 +2462,7 @@ fn run_certified_fraig(
             stats.sat_checks += 1;
             match sat.prove_clause_lrat(&[target], per_probe_budget, deadline) {
                 ProveClauseOutcome::GlobalUnsat => return SolveStatus::Unsat,
-                ProveClauseOutcome::GlobalSat => {
-                    if !pre_root || model_satisfies_all_roots(sat, &cnf.root_lits) {
-                        return SolveStatus::Sat;
-                    }
-                    if cex_count < 64 {
-                        record_cegar_cex(sat, cnf, &mut cex_sigs, cex_count);
-                        cex_count += 1;
-                    }
-                    sat.reset_to_level0();
-                    const_fails += 1;
-                }
+                ProveClauseOutcome::GlobalSat => return SolveStatus::Sat,
                 ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {
                     stats.const_merges += 1;
                     if small_input_mode && sat.stats.propagations - p0 > 8_000 {
@@ -2525,37 +2488,17 @@ fn run_certified_fraig(
             }
         }
 
-        // 2. Equivalence-class candidate against earliest topological representative(s).
+        // Compare with the first gate that had this simulation signature.
         let Some(bucket) = buckets.get_mut(&norm) else {
-            buckets.insert(norm, EquivBucket { reps: vec![(v, inv)], fails: 0 });
+            buckets.insert(norm, EquivBucket { gate: v, inverted: inv, fails: 0 });
             continue;
         };
         if bucket.fails >= 3 {
             continue;
         }
 
-        // Filter representatives using CEGAR counterexamples (O(1) bitwise check!).
-        let mut matched_rep = None;
-        for &(r_var, r_inv) in &bucket.reps {
-            let (rep_root, rep_chain_flip) = find_canon_rep(&mut canon, r_var);
-            let rel_inv = (r_inv ^ rep_chain_flip) ^ inv;
-            if cex_mask != 0 {
-                let diff = (cex_sigs[v] ^ cex_sigs[rep_root]) & cex_mask;
-                let want_diff = if rel_inv { cex_mask } else { 0u64 };
-                if diff != want_diff {
-                    continue;
-                }
-            }
-            matched_rep = Some((rep_root, rel_inv));
-            break;
-        }
-        let Some((rep_root, rel_inv)) = matched_rep else {
-            if bucket.reps.len() < 4 {
-                bucket.reps.push((v, inv));
-            }
-            continue;
-        };
-
+        let rep_root = bucket.gate;
+        let rel_inv = bucket.inverted ^ inv;
         // If representative became fixed at level 0, test `v` as a constant directly.
         let rep_val = sat.lit_val(Lit::pos(rep_root - 1));
         if rep_val != 0 {
@@ -2566,16 +2509,7 @@ fn run_certified_fraig(
             stats.sat_checks += 1;
             match sat.prove_clause_lrat(&[target], per_probe_budget, deadline) {
                 ProveClauseOutcome::GlobalUnsat => return SolveStatus::Unsat,
-                ProveClauseOutcome::GlobalSat => {
-                    if !pre_root || model_satisfies_all_roots(sat, &cnf.root_lits) {
-                        return SolveStatus::Sat;
-                    }
-                    if cex_count < 64 {
-                        record_cegar_cex(sat, cnf, &mut cex_sigs, cex_count);
-                        cex_count += 1;
-                    }
-                    sat.reset_to_level0();
-                }
+                ProveClauseOutcome::GlobalSat => return SolveStatus::Sat,
                 ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {
                     stats.const_merges += 1;
                 }
@@ -2597,62 +2531,17 @@ fn run_certified_fraig(
         );
         sat.focus_vars(&cone_vars);
 
-        // Direction 1: prove `la -> lb` (`[!la, lb]`).
-        stats.sat_checks += 1;
-        let ok1 = match sat.prove_clause_lrat(&[la.neg(), lb], per_probe_budget, deadline) {
+        match prove_equivalence(sat, la, lb, per_probe_budget, deadline, stats) {
             ProveClauseOutcome::GlobalUnsat => return SolveStatus::Unsat,
-            ProveClauseOutcome::GlobalSat => {
-                if !pre_root || model_satisfies_all_roots(sat, &cnf.root_lits) {
-                    return SolveStatus::Sat;
-                }
-                if cex_count < 64 {
-                    record_cegar_cex(sat, cnf, &mut cex_sigs, cex_count);
-                    cex_count += 1;
-                }
-                sat.reset_to_level0();
-                if bucket.reps.len() < 4 {
-                    bucket.reps.push((v, inv));
-                }
-                continue;
+            ProveClauseOutcome::GlobalSat => return SolveStatus::Sat,
+            ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => {
+                bucket.fails = 0;
+                consecutive_fails = 0;
             }
-            ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
-            ProveClauseOutcome::Unknown => false,
-        };
-        if !ok1 {
-            bucket.fails = bucket.fails.saturating_add(1);
-            consecutive_fails += 1;
-            continue;
-        }
-
-        // Direction 2: prove `lb -> la` (`[la, !lb]`).
-        stats.sat_checks += 1;
-        let ok2 = match sat.prove_clause_lrat(&[la, lb.neg()], per_probe_budget, deadline) {
-            ProveClauseOutcome::GlobalUnsat => return SolveStatus::Unsat,
-            ProveClauseOutcome::GlobalSat => {
-                if !pre_root || model_satisfies_all_roots(sat, &cnf.root_lits) {
-                    return SolveStatus::Sat;
-                }
-                if cex_count < 64 {
-                    record_cegar_cex(sat, cnf, &mut cex_sigs, cex_count);
-                    cex_count += 1;
-                }
-                sat.reset_to_level0();
-                if bucket.reps.len() < 4 {
-                    bucket.reps.push((v, inv));
-                }
-                continue;
+            ProveClauseOutcome::Unknown => {
+                bucket.fails += 1;
+                consecutive_fails += 1;
             }
-            ProveClauseOutcome::Proved | ProveClauseOutcome::AlreadyImplied => true,
-            ProveClauseOutcome::Unknown => false,
-        };
-        if ok2 {
-            canon[v] = (rep_root, rel_inv);
-            stats.merges += 1;
-            bucket.fails = 0;
-            consecutive_fails = 0;
-        } else {
-            bucket.fails = bucket.fails.saturating_add(1);
-            consecutive_fails += 1;
         }
     }
 

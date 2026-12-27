@@ -1960,3 +1960,55 @@ fn dense_decoder_parity_cuts_preserve_cancellation_and_the_last_selector() {
     assert_eq!(sat.solve.status, SolveStatus::Sat);
     assert!(matches!(sat.cert, CertOutcome::NotApplicable));
 }
+
+#[test]
+fn shared_factor_certificates_and_counterexamples() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    let mut check = |slab: Vec<u8>, invalid: bool| {
+        let r = solve_evbd_certified(
+            &slab,
+            10_000,
+            true,
+            true,
+            false,
+            1,
+            CutPlanOptions::default(),
+            DEFAULT_CERT_MAX_BYTES,
+        )
+        .unwrap();
+        if invalid {
+            assert_eq!(r.solve.status, SolveStatus::Sat);
+            assert!(matches!(r.cert, CertOutcome::NotApplicable));
+            assert!(r.solve.model.contains_key("x"));
+            return;
+        }
+        assert_eq!(r.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = r.cert else {
+            panic!("expected arithmetic proof")
+        };
+        if let Some(ref mut ck) = checker {
+            ck.verify(&slab, &art.bytes).unwrap();
+        }
+    };
+
+    // An even factor can erase a difference in the top input bit. Proving
+    // operand equality is optional, and failure cannot decide this miter.
+    for k in [2, 3] {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", 32);
+        let y = b.sym_bv("y", 32);
+        let top = b.bv_u64(1 << 31, 32);
+        let factor = b.bv_u64(k, 32);
+        let sum = b.binary(OP_BADD, SORT_BV, 32, x, y);
+        let shifted = b.binary(OP_BADD, SORT_BV, 32, sum, top);
+        let a = b.binary(OP_BMUL, SORT_BV, 32, sum, factor);
+        let c = b.binary(OP_BMUL, SORT_BV, 32, shifted, factor);
+        let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, a, c);
+        check(b.finish(&[bad]), k == 3);
+    }
+}

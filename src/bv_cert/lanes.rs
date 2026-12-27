@@ -212,6 +212,7 @@ fn exact_shape_reuses_permutations_but_distinguishes_aliases_and_signs() {
     use GateDef::*;
     let mut cnf = CanonicalCnf {
         num_vars: 17,
+        factors: vec![],
         first_cid: vec![],
         num_clauses: 0,
         sym_wires: vec![],

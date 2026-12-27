@@ -1,19 +1,18 @@
-//! Schedule small distributivity checks on the existing incremental solver.
-//! The pattern only chooses assumptions. It never establishes equivalence.
+//! Schedule arithmetic checks on the existing incremental solver.
+//! Patterns only guide search. Only a global proof establishes equivalence.
 
 use super::{
-    CanonicalCnf, CertNode, Instant, Lit, OP_BADD, OP_BMUL, OP_BNUM, OP_DISTINCT, OP_EQ, OP_NOT,
-    OP_SYM, PureBvEvbd, SatSolver, SolveStatus, SymWires, dimacs_to_sat_lit,
+    CanonicalCnf, CertNode, CertifiedFraigStats, Instant, Lit, OP_BADD, OP_BMUL, OP_BNUM,
+    OP_DISTINCT, OP_EQ, OP_NOT, OP_SYM, ProveClauseOutcome, PureBvEvbd, SatSolver, SolveStatus,
+    SymWires, Val, Wire, collect_cert_local_cone, dimacs_to_sat_lit, prove_equivalence,
 };
 
-/// Recognize a * (b + k) versus a*b + a*m. Even when k and m differ the
-/// schedule is valid, and the solver must still produce a counterexample.
-fn operands(dag: &PureBvEvbd<'_>) -> Option<(u32, u32)> {
+fn comparison(dag: &PureBvEvbd<'_>) -> Option<CertNode> {
     let &[root] = dag.roots.as_slice() else {
         return None;
     };
     let mut cmp = dag.node(root);
-    if cmp.op == OP_NOT {
+    if cmp.op == OP_NOT && cmp.arity_raw == 1 {
         cmp = dag.node(cmp.arg0 as usize);
         if cmp.op != OP_EQ {
             return None;
@@ -21,6 +20,13 @@ fn operands(dag: &PureBvEvbd<'_>) -> Option<(u32, u32)> {
     } else if cmp.op != OP_DISTINCT {
         return None;
     }
+    (cmp.arity_raw == 2).then_some(cmp)
+}
+
+/// Recognize a * (b + k) versus a*b + a*m. Even when k and m differ the
+/// schedule is valid, and the solver must still produce a counterexample.
+fn operands(dag: &PureBvEvbd<'_>) -> Option<(u32, u32)> {
+    let cmp = comparison(dag)?;
     let binary = |n: CertNode| {
         (n.arity_raw == 2).then(|| (dag.node(n.arg0 as usize), dag.node(n.arg1 as usize)))
     };
@@ -82,6 +88,10 @@ pub(super) fn schedule(
         }
         order.push(lit);
     }
+    cases(sat, &order, deadline)
+}
+
+fn cases(sat: &mut SatSolver, order: &[Lit], deadline: Option<Instant>) -> Option<SolveStatus> {
     if order.len() > 16 {
         return None;
     }
@@ -105,4 +115,104 @@ pub(super) fn schedule(
     // A failed assumption closes only that case. Require an unconditional
     // solve with the same learned clauses and LRAT stream for global UNSAT.
     Some(sat.solve_with_assumptions_deadline(&[], None, deadline))
+}
+
+/// A shared constant factor makes the two multiplicands useful candidates
+/// for equivalence. The bits are only hints. Even unequal inputs can produce
+/// equal products, e.g. when the factor is even.
+pub(super) fn factors(dag: &PureBvEvbd<'_>, vals: &[Option<Val>]) -> Vec<(Lit, Lit)> {
+    if comparison(dag).is_none() {
+        return Vec::new();
+    }
+    let mut products = Vec::new();
+    for i in (0..dag.num_nodes).rev() {
+        let n = dag.node(i);
+        if n.op != OP_BMUL || n.arity_raw != 2 || vals[i].is_none() || !(16..=64).contains(&n.width)
+        {
+            continue;
+        }
+        let (mut x, mut k) = (n.arg0, n.arg1);
+        if dag.node(x as usize).op == OP_BNUM {
+            std::mem::swap(&mut x, &mut k);
+        }
+        if dag.node(k as usize).op != OP_BNUM {
+            continue;
+        }
+        for &(factor, y) in &products {
+            if factor == k && x != y {
+                let word = |id: u32| vals[id as usize].as_ref().unwrap().as_bv();
+                return word(x)
+                    .iter()
+                    .zip(word(y))
+                    .filter_map(|(&a, &b)| match (a, b) {
+                        (Wire::Lit(a), Wire::Lit(b)) if a != b => {
+                            Some((dimacs_to_sat_lit(a), dimacs_to_sat_lit(b)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        products.push((k, x));
+        if products.len() == 8 {
+            break;
+        }
+    }
+    Vec::new()
+}
+
+/// Prove both directions before moving to the next bit. Keep all derived
+/// clauses in the current proof, even if a later probe runs out of budget.
+pub(super) fn probe_factors(
+    sat: &mut SatSolver,
+    cnf: &CanonicalCnf,
+    deadline: Option<Instant>,
+    stats: &mut CertifiedFraigStats,
+) -> SolveStatus {
+    let mut queue = Vec::new();
+    let mut vars = Vec::new();
+    let start = sat.stats.conflicts;
+    for &(a, b) in &cnf.factors {
+        if sat.stats.conflicts - start >= 12_000
+            || sat.lrat_state().is_some_and(|p| p.budget_exceeded)
+        {
+            break;
+        }
+        collect_cert_local_cone(
+            &cnf.gates,
+            &[a.var() + 1, b.var() + 1],
+            32,
+            &mut queue,
+            &mut vars,
+        );
+        sat.focus_vars(&vars);
+        match prove_equivalence(sat, a, b, 512, deadline, stats) {
+            ProveClauseOutcome::GlobalUnsat => return SolveStatus::Unsat,
+            ProveClauseOutcome::GlobalSat => return SolveStatus::Sat,
+            ProveClauseOutcome::Unknown => break,
+            ProveClauseOutcome::AlreadyImplied | ProveClauseOutcome::Proved => {}
+        }
+    }
+    SolveStatus::Unknown
+}
+
+/// Reuse the same CDCL database and LRAT stream across input partitions.
+/// Split the first byte and two more bits, keeping the case count at most 1024.
+pub(super) fn partition(
+    sat: &mut SatSolver,
+    cnf: &CanonicalCnf,
+    deadline: Option<Instant>,
+) -> Option<SolveStatus> {
+    if cnf.factors.is_empty()
+        || !(2..=3).contains(&cnf.sym_wires.len())
+        || !cnf
+            .sym_wires
+            .iter()
+            .all(|(_, s)| matches!(s, SymWires::Bv(bits) if bits.len() == 8))
+    {
+        return None;
+    }
+    let inputs = super::collect_unassigned_inputs(sat, &cnf.sym_wires, 24)?;
+    let order: Vec<_> = inputs.into_iter().take(10).map(Lit::pos).collect();
+    cases(sat, &order, deadline)
 }
