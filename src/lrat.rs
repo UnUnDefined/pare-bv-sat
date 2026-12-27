@@ -291,6 +291,43 @@ fn read_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, CertFinishError> {
     ))
 }
 
+/// Read raw CDCL additions before trimming. The interpolation consumer
+/// retains the clause DAG, so deletion records need no action.
+pub(crate) fn next_addition(
+    body: &[u8],
+    pos: &mut usize,
+    lits: &mut Vec<Lit>,
+    hints: &mut Vec<usize>,
+) -> Result<Option<usize>, CertFinishError> {
+    lits.clear();
+    hints.clear();
+    while let Some(&tag) = body.get(*pos) {
+        *pos += 1;
+        if tag == b'd' {
+            while read_uleb128(body, pos)? != 0 {}
+            continue;
+        }
+        if tag != b'a' {
+            return Err(CertFinishError::IncompleteProof("expected addition".into()));
+        }
+        let id = read_uleb128(body, pos)? as usize;
+        loop {
+            match read_uleb128(body, pos)? {
+                0 => break,
+                n if (2..=u32::MAX as u64).contains(&n) => lits.push(Lit((n - 2) as u32)),
+                _ => return Err(CertFinishError::IncompleteProof("invalid literal".into())),
+            }
+        }
+        loop {
+            match read_uleb128(body, pos)? {
+                0 => return Ok(Some(id)),
+                n => hints.push(n as usize),
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Perform in-memory backward cone-of-influence (COI) trimming on a raw LRAT body
 /// (starting at `CERT_HEADER_SIZE`):
 /// 1. Parses `a` steps (stopping at the first derived empty clause `[]`) and skips old `d` steps.

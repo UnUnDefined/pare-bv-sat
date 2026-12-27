@@ -1027,6 +1027,25 @@ pub(super) fn certify_evbd_slab(
     }
 }
 
+/// Independently lower a synthesis claim from its SMT terms. Discovery
+/// literals, assumption selectors and interpolation labels never enter EVBD.
+pub(crate) fn certify_refutation(
+    base: &str,
+    formula: &str,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Result<ObligationCert, String> {
+    let mut low = Smt2EvbdLowerer::new();
+    let cmds = parse_commands(base)?;
+    let terms = parse_commands(formula)?;
+    match low.exec_commands(&cmds).and_then(|_| low.lower_constraint_list(&terms)) {
+        Ok(ids) => low.roots.extend(ids),
+        Err(EvbdLowerErr::Unsupported(r)) => return Ok(ObligationCert::unsupported(r)),
+        Err(EvbdLowerErr::Parse(e)) => return Err(e),
+    }
+    certify_evbd_slab(low.finish_slab(), timeout_ms, 1, max_bytes)
+}
+
 /// Build and certify the `abduce_guard` safety obligation `UNSAT(base && guard && bad)`
 /// as a standard `EVBD` v1 slab + `EVIS-CERT-v1` binary LRAT proof.
 pub fn certify_abduce_guard(
@@ -1412,3 +1431,92 @@ pub fn certify_cegis_synth(
     certify_evbd_slab(slab, timeout_ms, req.max_threads, cert_max_bytes)
 }
 
+
+/// A cheaper universal sketch would also satisfy every concrete example.
+/// Keep parameters symbolic here (the reverse of the universal certificate).
+/// Rebuild from source and examples, without using a SAT clause or cost bit
+/// from the optimizer. A checked u64 sum bounds every partial sum.
+pub(super) fn certify_cost_bound(
+    req: &CegisSynthRequest,
+    weights: &[(String, u64)],
+    cost: u64,
+    examples: &[Vec<String>],
+    deadline: Option<Instant>,
+    budget: usize,
+) -> Result<ObligationCert, String> {
+    let mut low = Smt2EvbdLowerer::new();
+    let build = (|| -> Result<(), EvbdLowerErr> {
+        low.exec_commands(&parse_commands(&req.helpers_smt2)?)?;
+        for p in &req.params {
+            let sort = if p.width == 0 {
+                EvbdSort::Bool
+            } else {
+                EvbdSort::Bv(u16::try_from(p.width).map_err(|_| {
+                    EvbdLowerErr::Unsupported("parameter exceeds EVBD width".into())
+                })?)
+            };
+            low.declare_var(&p.name, sort);
+        }
+        let ids = low.lower_constraint_list(&parse_commands(&req.param_constraints_smt2)?)?;
+        low.roots.extend(ids);
+        let zero = low.mk_bv_const(&Bv::zero(64))?;
+        let mut sum = zero;
+        for (term, n) in weights {
+            let cond = low.lower_constraint_list(&parse_commands(term)?)?[0];
+            let weight = low.mk_bv_const(&Bv::constant(*n, 64))?;
+            let penalty = low.mk_nary(OP_ITE, zero.sort, &[cond, weight.id, zero.id]);
+            sum = low.mk_binary(OP_BADD, zero.sort, sum.id, penalty.id);
+        }
+        let bound = low.mk_bv_const(&Bv::constant(cost, 64))?;
+        let cheaper = low.mk_binary(OP_ULT, EvbdSort::Bool, sum.id, bound.id);
+        low.roots.push(cheaper.id);
+
+        let pre = parse_commands(&req.precond_smt2)?;
+        let spec = parse_commands(&req.spec_smt2)?;
+        let (spec_defs, target) = split_optional_defs_and_expr(&spec, "spec_smt2")?;
+        let sketch = parse_commands(&req.sketch_smt2)?;
+        let (sketch_defs, body) = if sketch.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let (defs, body) = split_optional_defs_and_expr(&sketch, "sketch_smt2")?;
+            (defs, Some(body))
+        };
+        for example in examples {
+            if remaining_timeout_ms(deadline).is_none() {
+                break; // expiration is checked again before solving
+            }
+            for (input, value) in req.inputs.iter().zip(example) {
+                let v = match parse_const_term_val(value, input.width)? {
+                    TermVal::Bool(b) => EvbdVal { id: low.mk_bool(b == Signal::TRUE), sort: EvbdSort::Bool },
+                    TermVal::Bv(bv) => low.mk_bv_const(&bv)?,
+                    TermVal::Array(_) => return Err("expected scalar example".to_string().into()),
+                };
+                low.globals.insert(input.name.clone(), v);
+            }
+            let ids = low.lower_constraint_list(&pre)?;
+            let guard = low.mk_and_list(&ids);
+            for def in spec_defs.iter().chain(&sketch_defs) {
+                low.exec_decl_or_def(def)?;
+            }
+            let spec = low.lower_term(target)?;
+            let holds = if let Some(body) = body {
+                let actual = low.lower_term(body)?;
+                low.mk_binary(OP_EQ, EvbdSort::Bool, spec.id, actual.id).id
+            } else {
+                spec.as_bool()?
+            };
+            let ok = low.mk_binary(OP_IMPLIES, EvbdSort::Bool, guard, holds);
+            low.roots.push(ok.id);
+        }
+        Ok(())
+    })();
+    match build {
+        Err(EvbdLowerErr::Unsupported(r)) => return Ok(ObligationCert::unsupported(r)),
+        Err(EvbdLowerErr::Parse(e)) => return Err(e),
+        Ok(()) => {}
+    }
+    let Some(ms) = remaining_timeout_ms(deadline) else {
+        return Ok(ObligationCert::timeout());
+    };
+    certify_evbd_slab(low.finish_slab(), ms, req.max_threads, budget)
+}

@@ -2042,6 +2042,23 @@ impl TseitinLowerer {
         }
     }
 
+    /// Start a fresh CNF partition. Reuse only primary inputs from the
+    /// other partition, even when structural hashing shared an entire cone.
+    pub(crate) fn partition(
+        circuit: &Circuit,
+        sat: &mut SatSolver,
+        other: &Self,
+    ) -> Self {
+        let mut local = Self::new(sat);
+        local.node_lit.resize(circuit.num_nodes(), None);
+        for (node, &lit) in other.node_lit.iter().enumerate() {
+            if matches!(circuit.gate(node), Gate::Input(_)) {
+                local.node_lit[node] = lit;
+            }
+        }
+        local
+    }
+
     pub fn lower(&mut self, circuit: &Circuit, sat: &mut SatSolver, sig: Signal) -> Lit {
         if sig == Signal::FALSE {
             return self.const_false_lit;

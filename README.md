@@ -117,6 +117,7 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
 - `{"cmd": "check_assumptions", "smt2": "<shared QF_BV/QF_AUFBV base>", "queries": ["<cond_1>", ...], "timeout_ms": 5000, "produce_model": false}`
 - `{"cmd": "abduce_guard", "smt2": "<base>", "bad": "<bad_cond>", "var": "<target_var>", "mode": "ule", "timeout_ms": 5000}`
 - [`abduce_invariant` and relational `abduce_guard`](#track-e--guards-and-inductive-invariants)
+- [Certified proof synthesis](#certified-proof-synthesis) for minimal sets, conditional facts, interpolation and weighted or split CEGIS
 - [`cegis_synth`](#track-d--parameter-synthesis)
 - `{"cmd": "session_open", "smt2": "<base decls/defs/asserts>"}`
 - `{"cmd": "session_exec", "session_id": 1, "smt2": "(push 1)(assert ...)(check-sat)(pop 1)", "timeout_ms": 5000, "produce_model": false}`
@@ -129,6 +130,154 @@ with PareBvSatClient("./target/release/pare-bv-sat", threads=1) as client:
 - `{"cmd": "export_smt2", "orig": ..., "cand": ..., "guard": ..., "width": 32}`
 - `{"cmd": "classify", "orig": ..., "cand": ..., "width": 32}`
 - `{"cmd": "ping"}`
+
+## Certified proof synthesis
+
+Use `op` or `cmd` on a single JSON line. `ping` advertises `proof_synth_v1`,
+`mus_mcs_v1`, `backbone_equiv_v1`, `craig_interpolate_v1` and
+`cegis_cost_and_split_v1`. Examples below use the pure QF_BV fragment.
+An SMT base accepts declarations, definitions, assertions and logic options.
+A term is one expression, optionally wrapped in `(assert ...)`. Give each
+named term a unique nonempty string `id`.
+
+All four operations accept `timeout_ms` (default 15000, zero disables the
+deadline), `emit_cert` (default false), `max_cert_bytes` (default 64 MiB)
+and `cert_framing`. Time and proof bytes are shared across obligations.
+Inspect `status` for discovery and `cert_status` for proof availability.
+An unsupported theory, exhausted deadline or incomplete search can yield
+`unknown`. A missing or failed certificate must never authorize a rewrite.
+
+| Transport | Server | Where to find each proof and its input |
+|---|---|---|
+| `base64` (default) | `--serve` or `--serve-bin` | Decode `cert_b64` and `obligation_evbd_b64` |
+| `binary` | `--serve-bin` | Use `cert_blob_index` and `obligation_evbd_blob_index` in the R frame |
+| `memfd` | Linux `--serve-bin --sock-fd FD` | Use the same indices into `binary_blobs` and read each offset and length from the ECRT descriptor |
+
+Each pair is a standard EVIS-CERT-v1 LRAT proof and EVBD v1 input for
+`evis-cert-check INPUT.evbd PROOF.cert`. The checker establishes UNSAT
+of that exact EVBD. A consumer must also match the obligation to its own
+request and claimed result. The three extraction commands include the
+refuted `obligation_smt2` term to conjoin with the caller's base. The
+discovery algorithms, SAT models and SMT serialization stay untrusted.
+
+### Minimal sets
+
+```json
+{"op":"extract_mus_mcs","smt2_base":"(declare-const x Bool)(declare-const y Bool)","goal_smt2":"(not (and x y))","assumptions":[{"id":"a","smt2":"x"},{"id":"b","smt2":"y"}],"mode":"both","max_mcs":4,"emit_cert":true}
+```
+
+Let H be the base conjoined with `goal_smt2` (default true). Supply a bad
+state directly or negate a desired postcondition explicitly. The server
+never implicitly negates the goal. `status` describes H with **all** soft
+predicates enabled. `mode` is `mus`, `mcs` or `both` (default).
+The limit `max_mcs` defaults to 4. Minimality is by set inclusion.
+Enumeration order and minimum cardinality are unspecified.
+
+* `mus_ids` is one minimal refutation of H when the full query is UNSAT.
+  The solver traces failed assumptions, then checks each deletion.
+  If H alone is inconsistent the core is empty. The primary proof refutes
+  H conjoined with just the returned assumptions.
+* `mcs_sets` lists minimal sets to **remove** so H and the retained
+  assumptions become SAT. The example returns the core `["a","b"]`
+  and corrections `["a"]` and `["b"]`. A satisfiable full query has
+  the empty correction `[[]]`. An inconsistent H has no correction.
+  For each nonempty correction R, the solver finds a model of the retained
+  predicates K. A combined proof refutes H with the disjunction over
+  corrections of `(and K (or R...))`. This proves every single restoration
+  is impossible. Feasibility is a SAT check. No UNSAT proof is issued for
+  a satisfiable full query.
+* For fast-path exclusions, supply `relax_guards` in place of `assumptions`,
+  using the same named objects. Here `mcs_sets` enumerates minimal sets
+  of guards to **exclude**. Each returned set S satisfies
+  `UNSAT(H and (and (not g) for g in S))`. A combined proof refutes the
+  disjunction of these paths under H. `mus_ids` names one such set.
+  This dual search keeps enumeration clauses in a separate selector solver.
+
+For `both`, the primary proof is at the top level and the combined
+restoration or exclusion proof is in `mcs_cert` when applicable. With
+`mcs` alone the combined proof is at the top level.
+
+### Conditional constants and equalities
+
+```json
+{"op":"extract_backbone_equiv","smt2_base":"(declare-const x (_ BitVec 8))(assert (bvule x #x0f))","terms":[{"id":"x","smt2":"x","width":8},{"id":"masked","smt2":"(bvand x #x0f)","width":8},{"id":"dead","smt2":"(bvugt x #x10)","width":0}],"emit_cert":true}
+```
+
+`probe_bits` and `probe_equiv` default to true. Width is inferred when
+omitted. Bool accepts width 0 or 1 and compares as a single bit. For
+a SAT base, `backbone` holds one record per probed term with `id`,
+`known_zero_mask` and `known_one_mask` as unsigned hex strings, bit 0
+at the right. `equiv_pairs` lists every equal pair of IDs. The example
+forces the high nibble of x to zero, proves `dead` false and equates x
+with `masked`. Disabled probes return empty lists. An UNSAT base returns
+its refutation without vacuous facts.
+
+Models of the path condition refine simulation signatures. SAT sweeping
+checks remaining constant and equality candidates against that same base.
+One proof excludes any violation of the masks or a representative equality
+in any class. Equality within each class follows by transitivity.
+
+### Craig interpolation
+
+```json
+{"op":"craig_interpolate","decls_smt2":"(declare-const x Bool)(declare-const u Bool)(declare-const v Bool)","a_smt2":"(and (or x u) (or x (not u)))","b_smt2":"(and (not x) v)","shared_vars":["x"],"emit_cert":true}
+```
+
+Put declarations and helpers in `decls_smt2`, with no assertions.
+List the declared inputs shared by A and B in `shared_vars`. Omission
+of a bit used on both sides of the proof is an error. A SAT pair returns
+`counterexample`. An UNSAT pair returns `interpolant_smt2` (here `x`).
+Only allowed primary inputs can become free variables. Local definitions
+and Tseitin gates have no place in the interface.
+
+The two CNF partitions share primary inputs and have disjoint auxiliaries.
+LRAT unit propagation hints are replayed backwards from each conflict.
+McMillan labeling projects A clauses onto shared literals, labels B
+clauses true and combines antecedents by OR for A-local pivots or AND
+otherwise. Structural hashing, constant folding and local SMT `let`
+bindings keep the result a DAG. The server checks the serialized term
+even without certification. `cert_a` refutes A and the negated interpolant.
+`cert_b` separately refutes the interpolant and B.
+
+### Weighted CEGIS and branchless splits
+
+```json
+{"op":"cegis_synth","params":[["op",2]],"inputs":[["x",8]],"sketch_smt2":"(ite (= op #b11) #x00 x)","spec_smt2":"x","op_costs":[9,5,3,1],"optimize_cost":true,"emit_cert":true}
+{"op":"cegis_synth","params":[["k",8]],"inputs":[["x",8]],"sketch_smt2":"(bvadd x k)","spec_smt2":"(bvadd x (ite (bvslt x #x00) #x17 #x01))","allow_branchless_split":true,"split_predicates":["(bvslt x #x00)"],"emit_cert":true}
+```
+
+The original CEGIS fields and defaults still apply. Enable `optimize_cost`
+and supply nonnegative integer penalties in `op_costs`, `candidate_costs`
+or both. Each accepts any of the following forms. All penalties add.
+Their sum must fit a u64 and unspecified values cost zero.
+
+| Form | Meaning |
+|---|---|
+| `[9,5,3,1]` or `{"0":9,"1":5,"2":3,"3":1}` | Index by `op`, `opcode` or the sole parameter |
+| `{"mode":{"0":2,"1":7},"use_mul":4}` | Named value table plus a penalty when a Bool is true or a word is nonzero |
+| `[{"smt2":"(= op #b10)","cost":3}]` | Charge for any true parameter-only Boolean predicate |
+
+After each universal success the solver adds a strict upper bound to the
+same incremental synthesis session. The example returns opcode 2 at
+cost 3. A verified incumbent survives a round or time limit with
+`optimal:false`. `optimal:true` requires zero cost or an UNSAT result
+for the cheaper search. The primary certificate proves universal validity.
+For a positive optimum, inspect the separate `cert_optimal.cert_status`
+and proof of infeasibility below that cost. Its `optimality_inputs` rows
+are concrete examples in input order. A cheaper universal solution would
+have to work on all those rows. Zero is already the nonnegative lower bound.
+
+`allow_branchless_split` retries an infeasible straight-line sketch with
+two parameter vectors and one predicate selector. This requires an
+input-only spec and precondition. Each arm obeys `param_constraints_smt2`.
+Provide `split_predicates` as Boolean expressions or objects with `smt2`.
+The default grammar tests Boolean inputs, word equality to zero and
+individual bits. The selector and both arms share counterexamples.
+`max_rounds` applies per sketch family and both use one timeout.
+The split cost is the sum of the two arm costs. Optimization covers the
+first feasible family. On success, `split` contains `cond_smt2`,
+`params_true` and `params_false` in place of a single `params` map.
+One proof covers the complete ITE over all inputs satisfying the precondition.
 
 ## Track D • Parameter synthesis
 
