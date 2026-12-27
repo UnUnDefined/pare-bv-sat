@@ -25,6 +25,7 @@ use crate::consensus::{
 use crate::fold_search::{Absorber, discover_fold, steady_input};
 use crate::ir::{Expr, Guard, Op};
 use crate::smt2::{export_equiv_smt2, sha256_hex};
+use crate::smt2_parser::ModelVal;
 use crate::superopt::superoptimize;
 
 // ---------------------------------------------------------------------------
@@ -525,6 +526,23 @@ fn route_str(r: Route) -> &'static str {
     }
 }
 
+fn model_json(model: BTreeMap<String, ModelVal>) -> Json {
+    Json::Object(
+        model
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    match v {
+                        ModelVal::Bool(b) => Json::Bool(b),
+                        ModelVal::BvHex(s) => Json::Str(s),
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 fn model_to_json(m: &BTreeMap<String, u64>) -> Json {
     let mut out = BTreeMap::new();
     for (k, &v) in m {
@@ -610,18 +628,7 @@ pub(crate) fn format_solve_result_json(
         m.insert("cut_plan_capped".to_string(), Json::Bool(res.cut_plan_capped));
     }
     if produce_model && res.status == crate::sat::SolveStatus::Sat {
-        let mut model_map = BTreeMap::new();
-        for (k, v) in res.model {
-            match v {
-                crate::smt2_parser::ModelVal::Bool(b) => {
-                    model_map.insert(k, Json::Bool(b));
-                }
-                crate::smt2_parser::ModelVal::BvHex(hex) => {
-                    model_map.insert(k, Json::Str(hex));
-                }
-            }
-        }
-        m.insert("model".to_string(), Json::Object(model_map));
+        m.insert("model".into(), model_json(res.model));
     }
     Json::Object(m)
 }
@@ -680,13 +687,10 @@ pub(crate) fn attach_binary_blobs_metadata(
     framing: CertFraming,
     blobs: &[BinaryBlob],
 ) {
-    if framing == CertFraming::Base64 {
-        return;
-    }
     let framing_str = match framing {
         CertFraming::Binary => "binary",
         CertFraming::Memfd => "memfd",
-        CertFraming::Base64 => unreachable!(),
+        CertFraming::Base64 => return,
     };
     m.insert("cert_framing".to_string(), Json::Str(framing_str.to_string()));
     if framing == CertFraming::Memfd {
@@ -717,68 +721,9 @@ pub(crate) fn format_certified_solve_result_with_blobs(
     let mut json = format_solve_result_json(res.solve, produce_model, emit_cuts, req_id);
     let mut blobs = Vec::new();
     if let Json::Object(ref mut m) = json {
-        match res.cert {
-            crate::bv_cert::CertOutcome::Certified(art) => {
-                m.insert("cert_status".to_string(), Json::Str("certified".to_string()));
-                m.insert(
-                    "cert_format".to_string(),
-                    Json::Str("EVIS-CERT-v1".to_string()),
-                );
-                m.insert(
-                    "cert_bytes".to_string(),
-                    Json::Int(art.bytes.len() as i128),
-                );
-                m.insert("cert_sha256".to_string(), Json::Str(art.sha256_hex));
-                m.insert(
-                    "cert_num_vars".to_string(),
-                    Json::Int(art.num_vars as i128),
-                );
-                m.insert(
-                    "cert_num_orig_clauses".to_string(),
-                    Json::Int(art.num_orig_clauses as i128),
-                );
-                m.insert(
-                    "cert_num_steps".to_string(),
-                    Json::Int(art.num_steps as i128),
-                );
-                if framing == CertFraming::Base64 {
-                    m.insert(
-                        "cert_b64".to_string(),
-                        Json::Str(crate::bindag::encode_base64(&art.bytes)),
-                    );
-                } else {
-                    let idx = blobs.len();
-                    blobs.push(BinaryBlob {
-                        role: "cert",
-                        bytes: art.bytes,
-                    });
-                    m.insert("cert_blob_index".to_string(), Json::Int(idx as i128));
-                }
-            }
-            crate::bv_cert::CertOutcome::Unsupported(reason) => {
-                m.insert(
-                    "cert_status".to_string(),
-                    Json::Str("unsupported".to_string()),
-                );
-                m.insert("cert_reason".to_string(), Json::Str(reason));
-            }
-            crate::bv_cert::CertOutcome::BudgetExceeded(reason) => {
-                m.insert(
-                    "cert_status".to_string(),
-                    Json::Str("budget_exceeded".to_string()),
-                );
-                m.insert("cert_reason".to_string(), Json::Str(reason));
-            }
-            crate::bv_cert::CertOutcome::NotApplicable => {
-                m.insert(
-                    "cert_status".to_string(),
-                    Json::Str("not_applicable".to_string()),
-                );
-            }
-            crate::bv_cert::CertOutcome::Timeout => {
-                m.insert("cert_status".to_string(), Json::Str("timeout".to_string()));
-            }
-        }
+        insert_cert_fields(
+            m, res.cert, "cert", (framing != CertFraming::Base64).then_some(&mut blobs),
+        );
         attach_binary_blobs_metadata(m, framing, &blobs);
     }
     (json, blobs)
@@ -818,29 +763,25 @@ fn remaining_ms_from_start(t_start: std::time::Instant, timeout_ms: u64) -> Opti
     }
 }
 
-fn insert_obligation_cert_fields_with_blobs(
+fn insert_cert_fields(
     m: &mut BTreeMap<String, Json>,
-    ob: crate::smt2_parser::ObligationCert,
-    cert_role: &'static str,
-    evbd_role: &'static str,
+    outcome: crate::bv_cert::CertOutcome,
+    role: &'static str,
     blobs: Option<&mut Vec<BinaryBlob>>,
 ) {
-    match ob.outcome {
+    match outcome {
         crate::bv_cert::CertOutcome::Certified(art) => {
-            m.insert("cert_status".to_string(), Json::Str("certified".to_string()));
+            m.insert(
+                "cert_status".to_string(),
+                Json::Str("certified".to_string()),
+            );
             m.insert(
                 "cert_format".to_string(),
                 Json::Str("EVIS-CERT-v1".to_string()),
             );
-            m.insert(
-                "cert_bytes".to_string(),
-                Json::Int(art.bytes.len() as i128),
-            );
+            m.insert("cert_bytes".to_string(), Json::Int(art.bytes.len() as i128));
             m.insert("cert_sha256".to_string(), Json::Str(art.sha256_hex));
-            m.insert(
-                "cert_num_vars".to_string(),
-                Json::Int(art.num_vars as i128),
-            );
+            m.insert("cert_num_vars".to_string(), Json::Int(art.num_vars as i128));
             m.insert(
                 "cert_num_orig_clauses".to_string(),
                 Json::Int(art.num_orig_clauses as i128),
@@ -849,38 +790,16 @@ fn insert_obligation_cert_fields_with_blobs(
                 "cert_num_steps".to_string(),
                 Json::Int(art.num_steps as i128),
             );
-            m.insert(
-                "obligation_evbd_bytes".to_string(),
-                Json::Int(ob.evbd_slab.len() as i128),
-            );
-            m.insert(
-                "obligation_evbd_sha256".to_string(),
-                Json::Str(ob.evbd_sha256_hex),
-            );
-            if let Some(blob_vec) = blobs {
-                let cert_idx = blob_vec.len();
-                blob_vec.push(BinaryBlob {
-                    role: cert_role,
+            if let Some(blobs) = blobs {
+                m.insert("cert_blob_index".into(), Json::Int(blobs.len() as i128));
+                blobs.push(BinaryBlob {
+                    role,
                     bytes: art.bytes,
                 });
-                m.insert("cert_blob_index".to_string(), Json::Int(cert_idx as i128));
-                let evbd_idx = blob_vec.len();
-                blob_vec.push(BinaryBlob {
-                    role: evbd_role,
-                    bytes: ob.evbd_slab,
-                });
-                m.insert(
-                    "obligation_evbd_blob_index".to_string(),
-                    Json::Int(evbd_idx as i128),
-                );
             } else {
                 m.insert(
-                    "cert_b64".to_string(),
+                    "cert_b64".into(),
                     Json::Str(crate::bindag::encode_base64(&art.bytes)),
-                );
-                m.insert(
-                    "obligation_evbd_b64".to_string(),
-                    Json::Str(crate::bindag::encode_base64(&ob.evbd_slab)),
                 );
             }
         }
@@ -907,6 +826,59 @@ fn insert_obligation_cert_fields_with_blobs(
         crate::bv_cert::CertOutcome::Timeout => {
             m.insert("cert_status".to_string(), Json::Str("timeout".to_string()));
         }
+    }
+}
+
+fn insert_obligation_cert_fields_with_blobs(
+    m: &mut BTreeMap<String, Json>,
+    ob: crate::smt2_parser::ObligationCert,
+    cert_role: &'static str,
+    evbd_role: &'static str,
+    mut blobs: Option<&mut Vec<BinaryBlob>>,
+) {
+    let certified = matches!(ob.outcome, crate::bv_cert::CertOutcome::Certified(_));
+    insert_cert_fields(m, ob.outcome, cert_role, blobs.as_deref_mut());
+    if !certified {
+        return;
+    }
+    m.insert(
+        "obligation_evbd_bytes".into(),
+        Json::Int(ob.evbd_slab.len() as i128),
+    );
+    m.insert(
+        "obligation_evbd_sha256".into(),
+        Json::Str(ob.evbd_sha256_hex),
+    );
+    if let Some(blobs) = blobs {
+        m.insert(
+            "obligation_evbd_blob_index".into(),
+            Json::Int(blobs.len() as i128),
+        );
+        blobs.push(BinaryBlob {
+            role: evbd_role,
+            bytes: ob.evbd_slab,
+        });
+    } else {
+        m.insert(
+            "obligation_evbd_b64".into(),
+            Json::Str(crate::bindag::encode_base64(&ob.evbd_slab)),
+        );
+    }
+}
+
+fn insert_discovery_cert(
+    m: &mut BTreeMap<String, Json>,
+    cert: Option<(crate::smt2_parser::ObligationCert, u128)>,
+    blobs: Option<&mut Vec<BinaryBlob>>,
+) {
+    if let Some((ob, cert_us)) = cert {
+        insert_obligation_cert_fields_with_blobs(m, ob, "cert", "obligation_evbd", blobs);
+        m.insert(
+            "cert_elapsed_ms".into(),
+            Json::Float(cert_us as f64 / 1000.0),
+        );
+    } else {
+        m.insert("cert_status".into(), Json::Str("not_applicable".into()));
     }
 }
 
@@ -1637,30 +1609,11 @@ fn handle_request_inner(
                 m.insert("reason".to_string(), Json::Str(reason));
             }
             if emit_cert {
-                let blob_sink = if framing != CertFraming::Base64 {
-                    Some(&mut blobs)
-                } else {
-                    None
-                };
-                if let Some((ob, cert_us)) = cert_opt {
-                    insert_obligation_cert_fields_with_blobs(
-                        &mut m,
-                        ob,
-                        "cert",
-                        "obligation_evbd",
-                        blob_sink,
-                    );
-                    m.insert(
-                        "cert_elapsed_ms".to_string(),
-                        Json::Float(cert_us as f64 / 1000.0),
-                    );
-                } else {
-                    m.insert(
-                        "cert_status".to_string(),
-                        Json::Str("not_applicable".to_string()),
-                    );
-                }
-                attach_binary_blobs_metadata(&mut m, framing, &blobs);
+                insert_discovery_cert(
+                    &mut m,
+                    cert_opt,
+                    (framing != CertFraming::Base64).then_some(&mut blobs),
+                );
             }
             Ok(Json::Object(m))
         }
@@ -1827,7 +1780,6 @@ fn handle_request_inner(
                 } else {
                     m.insert("cert_status".into(), Json::Str("not_applicable".into()));
                 }
-                attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
         }
@@ -1980,11 +1932,11 @@ fn handle_request_inner(
             if let Some(split) = candidate.split {
                 m.insert("split".into(), Json::Object(BTreeMap::from([
                     ("cond_smt2".into(), Json::Str(split.condition)),
-                    ("params_true".into(), proof_synth::model_json(split.yes)),
-                    ("params_false".into(), proof_synth::model_json(split.no)),
+                    ("params_true".into(), model_json(split.yes)),
+                    ("params_false".into(), model_json(split.no)),
                 ])));
             } else if res.status == crate::sat::SolveStatus::Sat {
-                m.insert("params".into(), proof_synth::model_json(res.params));
+                m.insert("params".into(), model_json(res.params));
             }
             m.insert("rounds".to_string(), Json::Int(res.rounds as i128));
             m.insert("cex_count".to_string(), Json::Int(res.cex_count as i128));
@@ -2000,29 +1952,11 @@ fn handle_request_inner(
                 m.insert("reason".to_string(), Json::Str(reason));
             }
             if emit_cert {
-                let blob_sink = if framing != CertFraming::Base64 {
-                    Some(&mut blobs)
-                } else {
-                    None
-                };
-                if let Some((ob, cert_us)) = cert_opt {
-                    insert_obligation_cert_fields_with_blobs(
-                        &mut m,
-                        ob,
-                        "cert",
-                        "obligation_evbd",
-                        blob_sink,
-                    );
-                    m.insert(
-                        "cert_elapsed_ms".to_string(),
-                        Json::Float(cert_us as f64 / 1000.0),
-                    );
-                } else {
-                    m.insert(
-                        "cert_status".to_string(),
-                        Json::Str("not_applicable".to_string()),
-                    );
-                }
+                insert_discovery_cert(
+                    &mut m,
+                    cert_opt,
+                    (framing != CertFraming::Base64).then_some(&mut blobs),
+                );
                 if let Some((ob, examples)) = candidate.lower_bound {
                     m.insert("cert_optimal".into(), format_obligation_cert_json_with_blobs(
                         ob, "cert_optimal", "optimal_evbd",
@@ -2033,7 +1967,6 @@ fn handle_request_inner(
                     }).collect();
                     m.insert("optimality_inputs".into(), Json::Array(rows));
                 }
-                attach_binary_blobs_metadata(&mut m, framing, &blobs);
             }
             Ok(Json::Object(m))
         }
@@ -2042,12 +1975,10 @@ fn handle_request_inner(
     })()?;
 
     let mut json = json;
-    if framing != CertFraming::Base64 {
-        if let Json::Object(ref mut m) = json {
-            if !m.contains_key("cert_framing") {
-                attach_binary_blobs_metadata(m, framing, &blobs);
-            }
-        }
+    if let Json::Object(ref mut m) = json
+        && !m.contains_key("cert_framing")
+    {
+        attach_binary_blobs_metadata(m, framing, &blobs);
     }
     Ok((json, framing, blobs, req_id))
 }
@@ -2106,18 +2037,7 @@ fn session_check_to_json(
         m.insert("reason".to_string(), Json::Str(reason));
     }
     if produce_model && r.status == crate::sat::SolveStatus::Sat {
-        let mut model_map = BTreeMap::new();
-        for (k, v) in r.model {
-            match v {
-                crate::smt2_parser::ModelVal::Bool(b) => {
-                    model_map.insert(k, Json::Bool(b));
-                }
-                crate::smt2_parser::ModelVal::BvHex(hex) => {
-                    model_map.insert(k, Json::Str(hex));
-                }
-            }
-        }
-        m.insert("model".to_string(), Json::Object(model_map));
+        m.insert("model".into(), model_json(r.model));
     }
     Json::Object(m)
 }

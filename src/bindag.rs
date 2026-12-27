@@ -181,22 +181,22 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 #[inline]
-fn align4_checked(n: usize) -> Option<usize> {
+pub(crate) fn align4_checked(n: usize) -> Option<usize> {
     n.checked_add(3).map(|v| v & !3)
 }
 
 #[inline]
-fn read_u16(s: &[u8], off: usize) -> u16 {
+pub(crate) fn read_u16(s: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([s[off], s[off + 1]])
 }
 
 #[inline]
-fn read_u32(s: &[u8], off: usize) -> u32 {
+pub(crate) fn read_u32(s: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
 }
 
 #[inline]
-fn read_u64(s: &[u8], off: usize) -> u64 {
+pub(crate) fn read_u64(s: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         s[off],
         s[off + 1],
@@ -214,13 +214,13 @@ fn read_u64(s: &[u8], off: usize) -> u64 {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-struct NodeView {
-    op: u8,
-    sort_kind: u8,
-    arity_raw: u8,
-    width: u16,
-    arg0: u32,
-    arg1: u32,
+pub(crate) struct NodeView {
+    pub(crate) op: u8,
+    pub(crate) sort_kind: u8,
+    pub(crate) arity_raw: u8,
+    pub(crate) width: u16,
+    pub(crate) arg0: u32,
+    pub(crate) arg1: u32,
 }
 
 struct ParsedEvbd<'a> {
@@ -233,47 +233,59 @@ struct ParsedEvbd<'a> {
     symbols: Vec<&'a str>,
 }
 
-impl<'a> ParsedEvbd<'a> {
+impl NodeView {
     #[inline]
-    fn node(&self, idx: usize) -> NodeView {
+    pub(crate) fn read(nodes_sec: &[u8], idx: usize) -> Self {
         let base = idx * NODE_SIZE;
-        let op = self.nodes_sec[base];
-        let fa = self.nodes_sec[base + 1];
+        let op = nodes_sec[base];
+        let fa = nodes_sec[base + 1];
         NodeView {
             op,
             sort_kind: fa >> 6,
             arity_raw: fa & 0x3F,
-            width: read_u16(self.nodes_sec, base + 2),
-            arg0: read_u32(self.nodes_sec, base + 4),
-            arg1: read_u32(self.nodes_sec, base + 8),
+            width: read_u16(nodes_sec, base + 2),
+            arg0: read_u32(nodes_sec, base + 4),
+            arg1: read_u32(nodes_sec, base + 8),
         }
     }
 
-    /// Populate `out` with validated child node IDs for non-leaf node `n` (already bounds-checked).
+    /// Read child IDs after the caller has validated node and argument bounds.
     #[inline]
-    fn fill_children(&self, n: NodeView, out: &mut Vec<usize>) {
+    pub(crate) fn fill_children(self, args_sec: &[u8], out: &mut Vec<usize>) {
         out.clear();
-        if n.op <= OP_BNUM_WIDE {
+        if self.op <= OP_BNUM_WIDE {
             return;
         }
-        if n.op == OP_UF_APP || n.arity_raw >= 3 {
-            let mut off = n.arg0 as usize;
-            let count = if n.arity_raw == ARITY_EXT {
-                let c = read_u32(self.args_sec, off * 4) as usize;
+        if self.op == OP_UF_APP || self.arity_raw >= 3 {
+            let mut off = self.arg0 as usize;
+            let count = if self.arity_raw == ARITY_EXT {
+                let c = read_u32(args_sec, off * 4) as usize;
                 off += 1;
                 c
             } else {
-                n.arity_raw as usize
+                self.arity_raw as usize
             };
             for k in 0..count {
-                out.push(read_u32(self.args_sec, (off + k) * 4) as usize);
+                out.push(read_u32(args_sec, (off + k) * 4) as usize);
             }
-        } else if n.arity_raw == 1 {
-            out.push(n.arg0 as usize);
-        } else if n.arity_raw == 2 {
-            out.push(n.arg0 as usize);
-            out.push(n.arg1 as usize);
+        } else if self.arity_raw == 1 {
+            out.push(self.arg0 as usize);
+        } else if self.arity_raw == 2 {
+            out.push(self.arg0 as usize);
+            out.push(self.arg1 as usize);
         }
+    }
+}
+
+impl<'a> ParsedEvbd<'a> {
+    #[inline]
+    fn node(&self, idx: usize) -> NodeView {
+        NodeView::read(self.nodes_sec, idx)
+    }
+
+    #[inline]
+    fn fill_children(&self, n: NodeView, out: &mut Vec<usize>) {
+        n.fill_children(self.args_sec, out);
     }
 
     fn node_decl_sort(&self, n: NodeView) -> Result<DeclSort, String> {
@@ -2006,7 +2018,7 @@ mod linux_ipc {
     use super::{HEADER_SIZE, MAX_SLAB_BYTES, MmapSlab, REQ_FLAG_HAS_CUT_OPTS, SlabBuf};
     use crate::smt2_parser::CutPlanOptions;
     use std::ffi::{c_int, c_short, c_void};
-    use std::os::fd::RawFd;
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
     pub const PROT_READ: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
@@ -2194,24 +2206,22 @@ mod linux_ipc {
         }
     }
 
-    /// Receive one 16-byte `EvbdReqHdr` + optional `SCM_RIGHTS` memfd (and optional 16-byte
-    /// `EvbdCutOptsExt` when `REQ_FLAG_HAS_CUT_OPTS` is set) over `AF_UNIX` socket `sock_fd`.
-    /// Returns `Ok(None)` on clean EOF.
-    pub fn recv_evbd_sock_req(
+    // Both 16-byte headers can arrive in fragments, with the fd on any read.
+    fn recv_header(
         sock_fd: RawFd,
-    ) -> Result<Option<(EvbdReqHdr, CutPlanOptions, Option<RawFd>)>, String> {
+        received_fd: &mut Option<OwnedFd>,
+        part: &str,
+    ) -> Result<Option<[u8; 16]>, String> {
         let mut hdr_buf = [0u8; 16];
         let mut got = 0usize;
-        let mut received_fd: Option<RawFd> = None;
-
         // Properly aligned control message buffer for SCM_RIGHTS (up to 4 fds just in case).
         #[repr(C, align(8))]
         struct CtrlBuf([u8; 64]);
 
-        while got < 16 {
+        while got < hdr_buf.len() {
             let mut iov = IoVec {
                 iov_base: hdr_buf[got..].as_mut_ptr().cast(),
-                iov_len: 16 - got,
+                iov_len: hdr_buf.len() - got,
             };
             let mut ctrl = CtrlBuf([0u8; 64]);
             let mut msg = MsgHdr {
@@ -2229,23 +2239,13 @@ mod linux_ipc {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                if let Some(fd) = received_fd.take() {
-                    unsafe {
-                        close(fd);
-                    }
-                }
                 return Err(format!("recvmsg on sock-fd {sock_fd} failed: {err}"));
             }
             if n == 0 {
-                if let Some(fd) = received_fd.take() {
-                    unsafe {
-                        close(fd);
-                    }
-                }
                 if got == 0 {
                     return Ok(None);
                 }
-                return Err(format!("truncated EVBD socket header ({got}/16 bytes)"));
+                return Err(format!("truncated EVBD {part} header ({got}/16 bytes)"));
             }
             got += n as usize;
 
@@ -2267,12 +2267,11 @@ mod linux_ipc {
                         let fd = unsafe {
                             std::ptr::read_unaligned(ctrl.0.as_ptr().add(p) as *const c_int)
                         };
+                        // SCM_RIGHTS transfers ownership. Drop extras immediately,
+                        // and let the caller's Option close the first fd on errors.
+                        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
                         if received_fd.is_none() {
-                            received_fd = Some(fd);
-                        } else if fd >= 0 {
-                            unsafe {
-                                close(fd);
-                            }
+                            *received_fd = Some(fd);
                         }
                         p += std::mem::size_of::<c_int>();
                     }
@@ -2285,89 +2284,28 @@ mod linux_ipc {
             }
         }
 
-        let hdr = EvbdReqHdr::from_le_bytes(hdr_buf);
-        let mut cut_opts = CutPlanOptions::default();
-        if (hdr.req_flags & REQ_FLAG_HAS_CUT_OPTS) != 0 {
-            let mut ext_buf = [0u8; 16];
-            let mut ext_got = 0usize;
-            while ext_got < 16 {
-                let mut iov = IoVec {
-                    iov_base: ext_buf[ext_got..].as_mut_ptr().cast(),
-                    iov_len: 16 - ext_got,
-                };
-                let mut ctrl = CtrlBuf([0u8; 64]);
-                let mut msg = MsgHdr {
-                    msg_name: std::ptr::null_mut(),
-                    msg_namelen: 0,
-                    msg_iov: &mut iov,
-                    msg_iovlen: 1,
-                    msg_control: ctrl.0.as_mut_ptr().cast(),
-                    msg_controllen: ctrl.0.len(),
-                    msg_flags: 0,
-                };
-                let n = unsafe { recvmsg(sock_fd, &mut msg, MSG_CMSG_CLOEXEC) };
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if let Some(fd) = received_fd.take() {
-                        unsafe {
-                            close(fd);
-                        }
-                    }
-                    return Err(format!("recvmsg cut-opts ext on sock-fd {sock_fd} failed: {err}"));
-                }
-                if n == 0 {
-                    if let Some(fd) = received_fd.take() {
-                        unsafe {
-                            close(fd);
-                        }
-                    }
-                    return Err(format!(
-                        "truncated EVBD cut-opts extension header ({ext_got}/16 bytes)"
-                    ));
-                }
-                ext_got += n as usize;
-                // Extract fd if it arrived on the extension read, closing any extras.
-                let mut off = 0usize;
-                let hdr_sz = cmsg_align(std::mem::size_of::<CMsgHdr>());
-                while off + std::mem::size_of::<CMsgHdr>() <= msg.msg_controllen {
-                    let cm = unsafe { &*(ctrl.0.as_ptr().add(off) as *const CMsgHdr) };
-                    if cm.cmsg_len < std::mem::size_of::<CMsgHdr>()
-                        || off + cm.cmsg_len > msg.msg_controllen
-                    {
-                        break;
-                    }
-                    if cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS {
-                        let data_start = off + hdr_sz;
-                        let data_end = off + cm.cmsg_len;
-                        let mut p = data_start;
-                        while p + std::mem::size_of::<c_int>() <= data_end {
-                            let fd = unsafe {
-                                std::ptr::read_unaligned(ctrl.0.as_ptr().add(p) as *const c_int)
-                            };
-                            if received_fd.is_none() {
-                                received_fd = Some(fd);
-                            } else if fd >= 0 {
-                                unsafe {
-                                    close(fd);
-                                }
-                            }
-                            p += std::mem::size_of::<c_int>();
-                        }
-                    }
-                    let step = cmsg_align(cm.cmsg_len);
-                    if step == 0 {
-                        break;
-                    }
-                    off += step;
-                }
-            }
-            cut_opts = EvbdCutOptsExt::from_le_bytes(ext_buf).to_cut_plan_options();
-        }
+        Ok(Some(hdr_buf))
+    }
 
-        Ok(Some((hdr, cut_opts, received_fd)))
+    /// Receive one 16-byte `EvbdReqHdr` + optional `SCM_RIGHTS` memfd (and optional 16-byte
+    /// `EvbdCutOptsExt` when `REQ_FLAG_HAS_CUT_OPTS` is set) over `AF_UNIX` socket `sock_fd`.
+    /// Returns `Ok(None)` on clean EOF.
+    pub fn recv_evbd_sock_req(
+        sock_fd: RawFd,
+    ) -> Result<Option<(EvbdReqHdr, CutPlanOptions, Option<OwnedFd>)>, String> {
+        let mut fd = None;
+        let Some(buf) = recv_header(sock_fd, &mut fd, "socket")? else {
+            return Ok(None);
+        };
+        let hdr = EvbdReqHdr::from_le_bytes(buf);
+        let cut_opts = if hdr.req_flags & REQ_FLAG_HAS_CUT_OPTS != 0 {
+            let ext = recv_header(sock_fd, &mut fd, "cut-opts extension")?
+                .ok_or("truncated EVBD cut-opts extension header (0/16 bytes)")?;
+            EvbdCutOptsExt::from_le_bytes(ext).to_cut_plan_options()
+        } else {
+            CutPlanOptions::default()
+        };
+        Ok(Some((hdr, cut_opts, fd)))
     }
 
     /// Pack all reply blobs contiguously into a `memfd_create` fd and send a 16-byte header
@@ -2970,7 +2908,7 @@ pub fn run_serve_bin(
 
     #[cfg(target_os = "linux")]
     {
-        use linux_ipc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, close, poll, recv_evbd_sock_req};
+        use linux_ipc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, poll, recv_evbd_sock_req};
         use std::os::fd::AsRawFd;
 
         if sfd < 0 {
@@ -3030,29 +2968,22 @@ pub fn run_serve_bin(
                                 "missing SCM_RIGHTS memfd in EVBD socket request",
                                 req_id,
                             ),
-                            Some(memfd) => {
-                                let r = match linux_ipc::mmap_or_read_fd(
-                                    memfd,
-                                    Some(hdr.slab_bytes as usize),
-                                ) {
-                                    Ok(slab) => solve_slab_to_reply(
-                                        &mut prefix,
-                                        slab.as_slice(),
-                                        hdr.timeout_ms as u64,
-                                        hdr.req_flags,
-                                        cut_opts,
-                                        req_id,
-                                        crate::lrat::DEFAULT_CERT_MAX_BYTES,
-                                        true,
-                                    ),
-                                    Err(e) => error_reply(&e, req_id),
-                                };
-                                // `slab` has already been dropped (`munmap` called) before closing `memfd`.
-                                unsafe {
-                                    close(memfd);
-                                }
-                                r
-                            }
+                            Some(memfd) => match linux_ipc::mmap_or_read_fd(
+                                memfd.as_raw_fd(),
+                                Some(hdr.slab_bytes as usize),
+                            ) {
+                                Ok(slab) => solve_slab_to_reply(
+                                    &mut prefix,
+                                    slab.as_slice(),
+                                    hdr.timeout_ms as u64,
+                                    hdr.req_flags,
+                                    cut_opts,
+                                    req_id,
+                                    crate::lrat::DEFAULT_CERT_MAX_BYTES,
+                                    true,
+                                ),
+                                Err(e) => error_reply(&e, req_id),
+                            },
                         };
                         write_framed_reply(&mut stdout, resp, Some(sfd))?;
                     }

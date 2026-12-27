@@ -40,6 +40,7 @@ impl Hasher for FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use crate::bindag::{
+    NodeView as CertNode, align4_checked, read_u16, read_u32, read_u64,
     ARITY_EXT, FLAG_HAS_ARRAYS, FLAG_HAS_CRC32, FLAG_HAS_UF, HEADER_SIZE, MAGIC, MAX_OPCODE,
     NODE_SIZE, OP_AND, OP_BADD, OP_BAND, OP_BASHR, OP_BCOMP, OP_BLSHR, OP_BMUL, OP_BNAND, OP_BNEG,
     OP_BNOR, OP_BNOT, OP_BNUM, OP_BNUM_WIDE, OP_BOR, OP_BREDAND, OP_BREDOR, OP_BSDIV, OP_BSHL,
@@ -83,45 +84,6 @@ pub struct CertifiedEvbdResult {
     pub cert: CertOutcome,
 }
 
-#[inline]
-fn read_u16(s: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([s[off], s[off + 1]])
-}
-
-#[inline]
-fn read_u32(s: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([s[off], s[off + 1], s[off + 2], s[off + 3]])
-}
-
-#[inline]
-fn read_u64(s: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        s[off],
-        s[off + 1],
-        s[off + 2],
-        s[off + 3],
-        s[off + 4],
-        s[off + 5],
-        s[off + 6],
-        s[off + 7],
-    ])
-}
-
-#[inline]
-fn align4_checked(n: usize) -> Option<usize> {
-    n.checked_add(3).map(|v| v & !3)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CertNode {
-    op: u8,
-    sort_kind: u8,
-    arity_raw: u8,
-    width: u16,
-    arg0: u32,
-    arg1: u32,
-}
-
 struct PureBvEvbd<'a> {
     num_nodes: usize,
     nodes_sec: &'a [u8],
@@ -131,46 +93,15 @@ struct PureBvEvbd<'a> {
     symbols: Vec<&'a str>,
 }
 
-impl<'a> PureBvEvbd<'a> {
+impl PureBvEvbd<'_> {
     #[inline]
     fn node(&self, idx: usize) -> CertNode {
-        let base = idx * NODE_SIZE;
-        let op = self.nodes_sec[base];
-        let fa = self.nodes_sec[base + 1];
-        CertNode {
-            op,
-            sort_kind: fa >> 6,
-            arity_raw: fa & 0x3F,
-            width: read_u16(self.nodes_sec, base + 2),
-            arg0: read_u32(self.nodes_sec, base + 4),
-            arg1: read_u32(self.nodes_sec, base + 8),
-        }
+        CertNode::read(self.nodes_sec, idx)
     }
 
     #[inline]
     fn fill_children(&self, n: CertNode, out: &mut Vec<usize>) {
-        out.clear();
-        if n.op <= OP_BNUM_WIDE {
-            return;
-        }
-        if n.arity_raw >= 3 {
-            let mut off = n.arg0 as usize;
-            let count = if n.arity_raw == ARITY_EXT {
-                let c = read_u32(self.args_sec, off * 4) as usize;
-                off += 1;
-                c
-            } else {
-                n.arity_raw as usize
-            };
-            for k in 0..count {
-                out.push(read_u32(self.args_sec, (off + k) * 4) as usize);
-            }
-        } else if n.arity_raw == 1 {
-            out.push(n.arg0 as usize);
-        } else if n.arity_raw == 2 {
-            out.push(n.arg0 as usize);
-            out.push(n.arg1 as usize);
-        }
+        n.fill_children(self.args_sec, out);
     }
 }
 
@@ -1853,27 +1784,7 @@ pub(crate) fn solve_evbd_certified_cached(
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {
-        let nv = lrat.num_vars;
-        let no = lrat.num_orig_clauses;
-        let cert = match lrat.into_direct_cert(evbd_sha256) {
-            Ok(bytes) => {
-                let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
-                let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-                CertOutcome::Certified(CertArtifact {
-                    bytes,
-                    sha256_hex,
-                    num_vars: nv,
-                    num_orig_clauses: no,
-                    num_steps: trimmed_steps,
-                })
-            }
-            Err(CertFinishError::BudgetExceeded { max_bytes }) => CertOutcome::BudgetExceeded(
-                format!("LRAT certificate exceeded cert_max_bytes={max_bytes}"),
-            ),
-            Err(CertFinishError::IncompleteProof(msg)) => {
-                return Err(format!("internal LRAT certification error: {msg}"));
-            }
-        };
+        let cert = finish_certificate(lrat, evbd_sha256, LratState::into_direct_cert)?;
         return Ok(CertifiedEvbdResult {
             solve: Smt2SolveResult {
                 status: SolveStatus::Unsat,
@@ -2062,91 +1973,67 @@ pub(crate) fn solve_evbd_certified_cached(
         }
     };
 
-    match status {
+    let mut model = BTreeMap::new();
+    let cert = match status {
         SolveStatus::Unsat => {
             let lrat = tree_proof.unwrap_or_else(|| sat.take_lrat().expect("LRAT enabled"));
-            let nv = lrat.num_vars;
-            let no = lrat.num_orig_clauses;
-            let cert = match lrat.into_cert(evbd_sha256) {
-                Ok(bytes) => {
-                    let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
-                    let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-                    CertOutcome::Certified(CertArtifact {
-                        bytes,
-                        sha256_hex,
-                        num_vars: nv,
-                        num_orig_clauses: no,
-                        num_steps: trimmed_steps,
-                    })
-                }
-                Err(CertFinishError::BudgetExceeded { max_bytes }) => CertOutcome::BudgetExceeded(
-                    format!("LRAT certificate exceeded cert_max_bytes={max_bytes}"),
-                ),
-                Err(CertFinishError::IncompleteProof(msg)) => {
-                    return Err(format!("internal LRAT certification error: {msg}"));
-                }
-            };
-            Ok(CertifiedEvbdResult {
-                solve: Smt2SolveResult {
-                    status: SolveStatus::Unsat,
-                    elapsed_us: t0.elapsed().as_micros(),
-                    model: BTreeMap::new(),
-                    fraig_merges: fraig_stats.merges,
-                    fraig_const_merges: fraig_stats.const_merges,
-                    fraig_sat_checks: fraig_stats.sat_checks,
-                    aig_nodes: cnf.num_vars as usize,
-                    dead_defs_sliced: 0,
-                    cuts: Vec::new(),
-                    cut_plan: Vec::new(),
-                    cut_plan_capped: false,
-                    reason: None,
-                },
-                cert,
-            })
+            finish_certificate(lrat, evbd_sha256, LratState::into_cert)?
         }
         SolveStatus::Sat => {
             debug_assert!(sat.verify_model(), "certified SAT model verification failed");
-            let model = if produce_model {
-                extract_certified_model(&sat, &cnf.sym_wires)
-            } else {
-                BTreeMap::new()
-            };
-            Ok(CertifiedEvbdResult {
-                solve: Smt2SolveResult {
-                    status: SolveStatus::Sat,
-                    elapsed_us: t0.elapsed().as_micros(),
-                    model,
-                    fraig_merges: fraig_stats.merges,
-                    fraig_const_merges: fraig_stats.const_merges,
-                    fraig_sat_checks: fraig_stats.sat_checks,
-                    aig_nodes: cnf.num_vars as usize,
-                    dead_defs_sliced: 0,
-                    cuts: Vec::new(),
-                    cut_plan: Vec::new(),
-                    cut_plan_capped: false,
-                    reason: None,
-                },
-                cert: CertOutcome::NotApplicable,
+            if produce_model {
+                model = extract_certified_model(&sat, &cnf.sym_wires);
+            }
+            CertOutcome::NotApplicable
+        }
+        SolveStatus::Unknown => CertOutcome::Timeout,
+    };
+    Ok(CertifiedEvbdResult {
+        solve: Smt2SolveResult {
+            status,
+            elapsed_us: t0.elapsed().as_micros(),
+            model,
+            fraig_merges: fraig_stats.merges,
+            fraig_const_merges: fraig_stats.const_merges,
+            fraig_sat_checks: fraig_stats.sat_checks,
+            aig_nodes: cnf.num_vars as usize,
+            dead_defs_sliced: 0,
+            cuts: Vec::new(),
+            cut_plan: Vec::new(),
+            cut_plan_capped: false,
+            reason: (status == SolveStatus::Unknown).then(|| "timeout".to_string()),
+        },
+        cert,
+    })
+}
+
+fn finish_certificate(
+    lrat: LratState,
+    digest: [u8; 32],
+    finish: impl FnOnce(LratState, [u8; 32]) -> Result<Vec<u8>, CertFinishError>,
+) -> Result<CertOutcome, String> {
+    let num_vars = lrat.num_vars;
+    let num_orig_clauses = lrat.num_orig_clauses;
+    let cert = match finish(lrat, digest) {
+        Ok(bytes) => {
+            let sha256_hex = bytes_to_hex(&sha256_bytes(&bytes));
+            let trimmed_steps = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+            CertOutcome::Certified(CertArtifact {
+                bytes,
+                sha256_hex,
+                num_vars,
+                num_orig_clauses,
+                num_steps: trimmed_steps,
             })
         }
-        SolveStatus::Unknown => Ok(CertifiedEvbdResult {
-            solve: Smt2SolveResult {
-                status: SolveStatus::Unknown,
-                elapsed_us: t0.elapsed().as_micros(),
-                model: BTreeMap::new(),
-                fraig_merges: fraig_stats.merges,
-                fraig_const_merges: fraig_stats.const_merges,
-                fraig_sat_checks: fraig_stats.sat_checks,
-                aig_nodes: cnf.num_vars as usize,
-                dead_defs_sliced: 0,
-                cuts: Vec::new(),
-                cut_plan: Vec::new(),
-                cut_plan_capped: false,
-                reason: Some("timeout".to_string()),
-            },
-            cert: CertOutcome::Timeout,
-        }),
-    }
+        Err(CertFinishError::BudgetExceeded { max_bytes }) => CertOutcome::BudgetExceeded(
+            format!("LRAT certificate exceeded cert_max_bytes={max_bytes}"),
+        ),
+        Err(CertFinishError::IncompleteProof(msg)) => {
+            return Err(format!("internal LRAT certification error: {msg}"));
+        }
+    };
+    Ok(cert)
 }
 
 fn solve_cdcl_portfolio_in_place(

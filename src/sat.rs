@@ -1427,9 +1427,17 @@ impl SatSolver {
     }
 
     fn lrat_log_failed_lit(&mut self, probe_lit: Lit, ccref: u32) -> u64 {
+        self.lrat_log_probe_clause(ccref, &[probe_lit.neg()])
+    }
+
+    /// Walk the level-one reasons once, stopping at the variables in the
+    /// derived clause. Emit root units first, then reasons in trail order.
+    fn lrat_log_probe_clause(&mut self, ccref: u32, clause: &[Lit]) -> u64 {
         let stamp = self.next_seen_stamp();
         self.analyze_stack.clear();
-        self.seen[probe_lit.var()] = stamp;
+        for lit in clause {
+            self.seen[lit.var()] = stamp;
+        }
         let lrat = self.lrat.as_mut().unwrap();
         lrat.res_vars.clear();
 
@@ -1493,8 +1501,7 @@ impl SatSolver {
         lrat.hint_buf.push(lrat.clause_ids[ccref as usize]);
 
         let hints = std::mem::take(&mut lrat.hint_buf);
-        let forced = probe_lit.neg();
-        let new_id = lrat.log_add(&[forced], &hints);
+        let new_id = lrat.log_add(clause, &hints);
         lrat.hint_buf = hints;
         lrat.res_vars = res_vars;
         new_id
@@ -1509,7 +1516,6 @@ impl SatSolver {
         debug_assert!(r_p2 != REASON_DECISION && (r_p2 & REASON_BINARY_BIT) == 0);
         let r_start = self.clauses[r_p2 as usize].start as usize;
         let r_len = self.clauses[r_p2 as usize].len as usize;
-        let r_end = r_start + r_len;
 
         // Avoid emitting a duplicate binary clause if `r_p2` is already `{!p1, !p2}`.
         if r_len == 2 {
@@ -1520,75 +1526,7 @@ impl SatSolver {
             }
         }
 
-        let stamp = self.next_seen_stamp();
-        self.analyze_stack.clear();
-        self.seen[p1.var()] = stamp;
-        self.seen[p2.var()] = stamp;
-        self.lrat.as_mut().unwrap().res_vars.clear();
-
-        for idx in r_start..r_end {
-            let qv = self.lit_pool[idx].var();
-            if self.level[qv] == 1 && self.seen[qv] != stamp {
-                self.seen[qv] = stamp;
-                self.analyze_stack.push(qv);
-                self.lrat.as_mut().unwrap().res_vars.push(qv);
-            }
-        }
-        while let Some(v) = self.analyze_stack.pop() {
-            let r = self.reason[v];
-            debug_assert!(r != REASON_DECISION && (r & REASON_BINARY_BIT) == 0);
-            let start = self.clauses[r as usize].start as usize;
-            let end = start + self.clauses[r as usize].len as usize;
-            for idx in start..end {
-                let qv = self.lit_pool[idx].var();
-                if self.level[qv] == 1 && self.seen[qv] != stamp {
-                    self.seen[qv] = stamp;
-                    self.analyze_stack.push(qv);
-                    self.lrat.as_mut().unwrap().res_vars.push(qv);
-                }
-            }
-        }
-
-        let (res_vars, l0_stamp) = {
-            let lrat = self.lrat.as_mut().unwrap();
-            let trail_pos = &lrat.trail_pos;
-            lrat.res_vars.sort_unstable_by_key(|&v| trail_pos[v]);
-            let res_vars = std::mem::take(&mut lrat.res_vars);
-            let l0_stamp = lrat.next_l0_stamp();
-            lrat.hint_buf.clear();
-            (res_vars, l0_stamp)
-        };
-
-        for &v in &res_vars {
-            let r = self.reason[v];
-            let start = self.clauses[r as usize].start as usize;
-            let end = start + self.clauses[r as usize].len as usize;
-            for idx in start..end {
-                let q = self.lit_pool[idx];
-                if self.level[q.var()] == 0 {
-                    self.lrat_push_l0_unit(q.var(), l0_stamp);
-                }
-            }
-        }
-        for idx in r_start..r_end {
-            let q = self.lit_pool[idx];
-            if self.level[q.var()] == 0 {
-                self.lrat_push_l0_unit(q.var(), l0_stamp);
-            }
-        }
-        let lrat = self.lrat.as_mut().unwrap();
-        for &v in &res_vars {
-            let r = self.reason[v];
-            lrat.hint_buf.push(lrat.clause_ids[r as usize]);
-        }
-        lrat.hint_buf.push(lrat.clause_ids[r_p2 as usize]);
-
-        let hints = std::mem::take(&mut lrat.hint_buf);
-        let clause = [p1.neg(), p2.neg()];
-        let new_id = lrat.log_add(&clause, &hints);
-        lrat.hint_buf = hints;
-        lrat.res_vars = res_vars;
-        Some(new_id)
+        Some(self.lrat_log_probe_clause(r_p2, &[p1.neg(), p2.neg()]))
     }
 
     /// Conflict-budgeted LRAT-certified assumption check for a unit `[l]` or binary `[l1, l2]`

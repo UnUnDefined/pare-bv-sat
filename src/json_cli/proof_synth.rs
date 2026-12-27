@@ -211,23 +211,6 @@ pub(super) fn handle(
     Ok(Json::Object(out))
 }
 
-pub(super) fn model_json(model: BTreeMap<String, smt::ModelVal>) -> Json {
-    Json::Object(
-        model
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    match v {
-                        smt::ModelVal::Bool(b) => Json::Bool(b),
-                        smt::ModelVal::BvHex(s) => Json::Str(s),
-                    },
-                )
-            })
-            .collect(),
-    )
-}
-
 // Costs are additive penalties on parameter-only predicates. Tables are
 // syntactic sugar for equalities on a finite opcode selector.
 fn penalties(

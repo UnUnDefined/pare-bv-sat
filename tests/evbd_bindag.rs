@@ -517,14 +517,14 @@ fn cli_serve_bin_mode_a_and_serve_solve_bindag_end_to_end() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
+mod mode_b {
+    use super::*;
     use std::ffi::{c_char, c_int, c_uint, c_void};
-    use std::os::unix::process::CommandExt;
+    use std::fs::File;
+    use std::io::Seek;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{net::UnixStream, process::CommandExt};
 
-    const AF_UNIX: c_int = 1;
-    const SOCK_STREAM: c_int = 1;
-    const SOCK_CLOEXEC: c_int = 0x80000;
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
     const MFD_CLOEXEC: c_uint = 0x0001;
@@ -553,87 +553,98 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
     }
 
     unsafe extern "C" {
-        fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
         fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
-        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
         fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-        fn close(fd: c_int) -> c_int;
     }
 
-    let make_memfd = |slab: &[u8]| -> c_int {
-        let fd = unsafe { memfd_create(c"test_evbd".as_ptr(), MFD_CLOEXEC) };
-        assert!(fd >= 0, "memfd_create failed");
-        let mut off = 0usize;
-        while off < slab.len() {
-            let n = unsafe { write(fd, slab[off..].as_ptr().cast(), slab.len() - off) };
-            assert!(n > 0);
-            off += n as usize;
-        }
-        assert_eq!(unsafe { lseek(fd, 0, 0) }, 0);
-        fd
-    };
-
-    let send_req = |sock: c_int, memfd: c_int, slab_len: usize, timeout_ms: u32, flags: u32, req_id: u32| {
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&(slab_len as u32).to_le_bytes());
-        hdr[4..8].copy_from_slice(&timeout_ms.to_le_bytes());
-        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
-        hdr[12..16].copy_from_slice(&req_id.to_le_bytes());
-        let mut iov = IoVec {
-            iov_base: hdr.as_mut_ptr().cast(),
-            iov_len: 16,
-        };
-        #[repr(C, align(8))]
-        struct Ctrl([u8; 24]);
-        let mut ctrl = Ctrl([0u8; 24]);
-        let cm = ctrl.0.as_mut_ptr() as *mut CMsgHdr;
+    pub fn spawn(stdin: Stdio) -> (UnixStream, std::process::Child) {
+        let (parent, child) = UnixStream::pair().unwrap();
+        let fd = child.as_raw_fd();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pare-bv-sat"));
+        cmd.args([
+            "--serve-bin",
+            "--threads",
+            "1",
+            "--sock-fd",
+            &fd.to_string(),
+        ])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        // Only the worker should inherit this socket across exec.
         unsafe {
-            (*cm).cmsg_len = 20; // CMSG_LEN(sizeof(int)) on 64-bit Linux
-            (*cm).cmsg_level = SOL_SOCKET;
-            (*cm).cmsg_type = SCM_RIGHTS;
-            std::ptr::write_unaligned(ctrl.0.as_mut_ptr().add(16) as *mut c_int, memfd);
+            cmd.pre_exec(move || {
+                if fcntl(fd, F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
+        (parent, cmd.spawn().unwrap())
+    }
+
+    pub fn send(
+        mut sock: &UnixStream,
+        slab: &[u8],
+        declared_len: usize,
+        flags: u32,
+        id: u32,
+        options: Option<[u32; 4]>,
+        fd_on_extension: bool,
+    ) {
+        let fd = unsafe { memfd_create(c"test_evbd".as_ptr(), MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(slab).unwrap();
+        file.rewind().unwrap();
+
+        let mut buf = [declared_len as u32, 10_000, flags, id]
+            .into_iter()
+            .chain(options.into_iter().flatten())
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut data = buf.as_mut_slice();
+        if fd_on_extension {
+            let (header, ext) = data.split_at_mut(16);
+            sock.write_all(header).unwrap();
+            data = ext;
+        }
+        let mut iov = IoVec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        #[repr(C)]
+        struct Rights {
+            header: CMsgHdr,
+            fd: c_int,
+        }
+        let mut rights = Rights {
+            header: CMsgHdr {
+                cmsg_len: size_of::<CMsgHdr>() + size_of::<c_int>(),
+                cmsg_level: SOL_SOCKET,
+                cmsg_type: SCM_RIGHTS,
+            },
+            fd: file.as_raw_fd(),
+        };
         let msg = MsgHdr {
             msg_name: std::ptr::null_mut(),
             msg_namelen: 0,
             msg_iov: &mut iov,
             msg_iovlen: 1,
-            msg_control: ctrl.0.as_mut_ptr().cast(),
-            msg_controllen: 24,
+            msg_control: std::ptr::from_mut(&mut rights).cast(),
+            msg_controllen: size_of::<Rights>(),
             msg_flags: 0,
         };
-        let n = unsafe { sendmsg(sock, &msg, 0) };
-        assert_eq!(n, 16, "sendmsg failed");
-    };
-
-    let mut sv = [-1 as c_int; 2];
-    assert_eq!(
-        unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
-        0
-    );
-    let parent_sock = sv[0];
-    let child_sock = sv[1];
-
-    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
-    let mut cmd = Command::new(bin);
-    cmd.args(["--serve-bin", "--threads", "1", "--sock-fd", &child_sock.to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(move || {
-            // Ensure `child_sock` is NOT CLOEXEC so the exec'd child inherits it.
-            fcntl(child_sock, F_SETFD, 0);
-            Ok(())
-        });
+        let n = unsafe { sendmsg(sock.as_raw_fd(), &msg, 0) };
+        assert_eq!(n, data.len() as isize);
     }
-    let mut child = cmd.spawn().unwrap();
-    unsafe {
-        close(child_sock);
-    }
+}
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
+    let (parent_sock, mut child) = mode_b::spawn(Stdio::piped());
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
@@ -644,11 +655,15 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
     let magic_val = b_sat.bv_u64(0x1122_3344_5566_7788, 64);
     let eq = b_sat.binary(OP_EQ, SORT_BOOL, 1, k, magic_val);
     let slab_sat = b_sat.finish(&[eq]);
-    let fd1 = make_memfd(&slab_sat);
-    send_req(parent_sock, fd1, slab_sat.len(), 5000, REQ_FLAG_PRODUCE_MODEL | REQ_FLAG_FRAIG, 101);
-    unsafe {
-        close(fd1);
-    }
+    mode_b::send(
+        &parent_sock,
+        &slab_sat,
+        slab_sat.len(),
+        REQ_FLAG_PRODUCE_MODEL | REQ_FLAG_FRAIG,
+        101,
+        None,
+        false,
+    );
 
     line.clear();
     stdout.read_line(&mut line).unwrap();
@@ -680,11 +695,15 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
     assert_eq!(o2.get("status"), Some(&Json::Str("unsat".to_string())));
 
     // 3. Send oversized declared `slab_bytes` > memfd size -> fail-closed (NO SIGBUS!)
-    let fd3 = make_memfd(&slab_unsat);
-    send_req(parent_sock, fd3, slab_unsat.len() + 4096, 5000, REQ_FLAG_FRAIG, 303);
-    unsafe {
-        close(fd3);
-    }
+    mode_b::send(
+        &parent_sock,
+        &slab_unsat,
+        slab_unsat.len() + 4096,
+        REQ_FLAG_FRAIG,
+        303,
+        None,
+        false,
+    );
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let j3 = parse_json(&line).unwrap();
@@ -694,11 +713,15 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
 
     // 4. Close stdin first (simulating DEVNULL), then send one more valid Mode B memfd query!
     drop(stdin);
-    let fd4 = make_memfd(&slab_unsat);
-    send_req(parent_sock, fd4, slab_unsat.len(), 5000, REQ_FLAG_FRAIG, 404);
-    unsafe {
-        close(fd4);
-    }
+    mode_b::send(
+        &parent_sock,
+        &slab_unsat,
+        slab_unsat.len(),
+        REQ_FLAG_FRAIG,
+        404,
+        None,
+        false,
+    );
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let j4 = parse_json(&line).unwrap();
@@ -708,9 +731,7 @@ fn cli_serve_bin_mode_b_memfd_scm_rights_end_to_end() {
     assert_eq!(o4.get("status"), Some(&Json::Str("unsat".to_string())));
 
     // Close parent_sock -> worker exits cleanly!
-    unsafe {
-        close(parent_sock);
-    }
+    drop(parent_sock);
     let st = child.wait().unwrap();
     assert!(st.success());
 }
@@ -875,152 +896,21 @@ fn evbd_cut_plan_hard_cap_serve_bin_mode_a_and_solve_bindag() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_serve_bin_mode_b_memfd_cut_opts_ext_header() {
-    use std::ffi::{c_char, c_int, c_uint, c_void};
-    use std::os::unix::process::CommandExt;
-
-    const AF_UNIX: c_int = 1;
-    const SOCK_STREAM: c_int = 1;
-    const SOCK_CLOEXEC: c_int = 0x80000;
-    const SOL_SOCKET: c_int = 1;
-    const SCM_RIGHTS: c_int = 1;
-    const MFD_CLOEXEC: c_uint = 0x0001;
-    const F_SETFD: c_int = 2;
-
-    #[repr(C)]
-    struct IoVec {
-        iov_base: *mut c_void,
-        iov_len: usize,
-    }
-    #[repr(C)]
-    struct MsgHdr {
-        msg_name: *mut c_void,
-        msg_namelen: u32,
-        msg_iov: *mut IoVec,
-        msg_iovlen: usize,
-        msg_control: *mut c_void,
-        msg_controllen: usize,
-        msg_flags: c_int,
-    }
-    #[repr(C)]
-    struct CMsgHdr {
-        cmsg_len: usize,
-        cmsg_level: c_int,
-        cmsg_type: c_int,
-    }
-
-    unsafe extern "C" {
-        fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
-        fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
-        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
-        fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-        fn close(fd: c_int) -> c_int;
-    }
-
-    let make_memfd = |slab: &[u8]| -> c_int {
-        let fd = unsafe { memfd_create(c"test_evbd_cap".as_ptr(), MFD_CLOEXEC) };
-        assert!(fd >= 0);
-        let mut off = 0usize;
-        while off < slab.len() {
-            let n = unsafe { write(fd, slab[off..].as_ptr().cast(), slab.len() - off) };
-            assert!(n > 0);
-            off += n as usize;
-        }
-        assert_eq!(unsafe { lseek(fd, 0, 0) }, 0);
-        fd
-    };
-
-    let send_req_with_ext = |sock: c_int,
-                             memfd: c_int,
-                             slab_len: usize,
-                             timeout_ms: u32,
-                             flags: u32,
-                             req_id: u32,
-                             ext: Option<[u32; 4]>| {
-        let mut buf = [0u8; 32];
-        buf[0..4].copy_from_slice(&(slab_len as u32).to_le_bytes());
-        buf[4..8].copy_from_slice(&timeout_ms.to_le_bytes());
-        buf[8..12].copy_from_slice(&flags.to_le_bytes());
-        buf[12..16].copy_from_slice(&req_id.to_le_bytes());
-        let wire_len = if let Some(e) = ext {
-            buf[16..20].copy_from_slice(&e[0].to_le_bytes());
-            buf[20..24].copy_from_slice(&e[1].to_le_bytes());
-            buf[24..28].copy_from_slice(&e[2].to_le_bytes());
-            buf[28..32].copy_from_slice(&e[3].to_le_bytes());
-            32
-        } else {
-            16
-        };
-        let mut iov = IoVec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: wire_len,
-        };
-        #[repr(C, align(8))]
-        struct Ctrl([u8; 24]);
-        let mut ctrl = Ctrl([0u8; 24]);
-        let cm = ctrl.0.as_mut_ptr() as *mut CMsgHdr;
-        unsafe {
-            (*cm).cmsg_len = 20;
-            (*cm).cmsg_level = SOL_SOCKET;
-            (*cm).cmsg_type = SCM_RIGHTS;
-            std::ptr::write_unaligned(ctrl.0.as_mut_ptr().add(16) as *mut c_int, memfd);
-        }
-        let msg = MsgHdr {
-            msg_name: std::ptr::null_mut(),
-            msg_namelen: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: ctrl.0.as_mut_ptr().cast(),
-            msg_controllen: 24,
-            msg_flags: 0,
-        };
-        let n = unsafe { sendmsg(sock, &msg, 0) };
-        assert_eq!(n as usize, wire_len);
-    };
-
-    let mut sv = [-1 as c_int; 2];
-    assert_eq!(
-        unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
-        0
-    );
-    let (parent_sock, child_sock) = (sv[0], sv[1]);
-
-    let bin = env!("CARGO_BIN_EXE_pare-bv-sat");
-    let mut cmd = Command::new(bin);
-    cmd.args(["--serve-bin", "--threads", "1", "--sock-fd", &child_sock.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(move || {
-            fcntl(child_sock, F_SETFD, 0);
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().unwrap();
-    unsafe {
-        close(child_sock);
-    }
-
+    let (parent_sock, mut child) = mode_b::spawn(Stdio::null());
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     let slab = build_evbd_multistage_blend_slab(4, 24);
 
     // 1. Mode B with REQ_FLAG_HAS_CUT_OPTS (32-byte header): hard_max_cut_steps=10, max_cut_plan_bytes=262144
-    let fd1 = make_memfd(&slab);
-    send_req_with_ext(
-        parent_sock,
-        fd1,
+    mode_b::send(
+        &parent_sock,
+        &slab,
         slab.len(),
-        10_000,
         REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS | REQ_FLAG_HAS_CUT_OPTS,
         501,
         Some([4, 10, 10, 262_144]),
+        false,
     );
-    unsafe {
-        close(fd1);
-    }
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let j1 = parse_json(&line).unwrap();
@@ -1032,19 +922,15 @@ fn cli_serve_bin_mode_b_memfd_cut_opts_ext_header() {
     assert!(p1.len() >= 2 && p1.len() <= 10);
 
     // 2. Mode B byte-budget abort (`max_cut_plan_bytes = 512`)
-    let fd2 = make_memfd(&slab);
-    send_req_with_ext(
-        parent_sock,
-        fd2,
+    mode_b::send(
+        &parent_sock,
+        &slab,
         slab.len(),
-        10_000,
         REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS | REQ_FLAG_HAS_CUT_OPTS,
         502,
         Some([4, 10, 10, 512]),
+        true, // Deliver the fd with the second header.
     );
-    unsafe {
-        close(fd2);
-    }
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let j2 = parse_json(&line).unwrap();
@@ -1055,19 +941,15 @@ fn cli_serve_bin_mode_b_memfd_cut_opts_ext_header() {
     assert!(o2.get("cut_plan").unwrap().as_array().unwrap().is_empty());
 
     // 3. Legacy 16-byte Mode B header right after (verifies backwards-compatibility & stream sync!)
-    let fd3 = make_memfd(&slab);
-    send_req_with_ext(
-        parent_sock,
-        fd3,
+    mode_b::send(
+        &parent_sock,
+        &slab,
         slab.len(),
-        10_000,
         REQ_FLAG_FRAIG | REQ_FLAG_EMIT_CUTS,
         503,
         None,
+        false,
     );
-    unsafe {
-        close(fd3);
-    }
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let j3 = parse_json(&line).unwrap();
@@ -1077,8 +959,22 @@ fn cli_serve_bin_mode_b_memfd_cut_opts_ext_header() {
     assert_eq!(o3.get("cut_plan_capped"), Some(&Json::Bool(false)));
     assert!(o3.get("cut_plan").unwrap().as_array().unwrap().len() > 12);
 
-    unsafe {
-        close(parent_sock);
-    }
+    drop(parent_sock);
     assert!(child.wait().unwrap().success());
+}
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mode_b_rejects_truncated_headers() {
+    let mut frame = [0u8; 32];
+    frame[8..12].copy_from_slice(&REQ_FLAG_HAS_CUT_OPTS.to_le_bytes());
+    for len in [1, 15, 16, 17, 31] {
+        let (mut sock, child) = mode_b::spawn(Stdio::null());
+        sock.write_all(&frame[..len]).unwrap();
+        drop(sock);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("truncated EVBD"));
+    }
 }

@@ -861,51 +861,7 @@ impl Smt2Ctx {
     }
 
     pub(crate) fn declare_var(&mut self, name: &str, sort: DeclSort) -> Option<TermVal> {
-        let val = match sort {
-            DeclSort::Bool => TermVal::Bool(self.solver.circuit.new_input()),
-            DeclSort::BitVec(w) => {
-                let mut bits = Vec::with_capacity(w);
-                for _ in 0..w {
-                    bits.push(self.solver.circuit.new_input());
-                }
-                let bv = Bv { bits };
-                if self.enable_ring && w <= 256 {
-                    let iv = self
-                        .var_bounds
-                        .get(name)
-                        .copied()
-                        .unwrap_or_else(|| UInterval::full(w));
-                    let aid = self.ring.atom_for(&bv);
-                    self.record_meta(
-                        &bv,
-                        BvMeta {
-                            interval: Some(iv),
-                            poly: Some(RingPoly::atom(w, aid)),
-                            slice_of: None,
-                            src_id: None,
-                        },
-                    );
-                }
-                TermVal::Bv(bv)
-            }
-            DeclSort::Array {
-                key_w,
-                val_is_bool,
-                val_w,
-            } => {
-                let id = self.next_array_id;
-                self.next_array_id += 1;
-                TermVal::Array(ArrayVal::Base {
-                    id,
-                    key_w,
-                    val_is_bool,
-                    val_w,
-                })
-            }
-        };
-        if !matches!(val, TermVal::Array(_)) {
-            self.declared.push((name.to_string(), val.clone()));
-        }
+        let val = self.declare_var_direct(name, sort);
         self.globals.insert(name.to_string(), val)
     }
 
