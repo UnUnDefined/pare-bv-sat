@@ -7,6 +7,7 @@
 
 mod adders;
 mod affine;
+mod egraph_chain;
 mod input_tree;
 mod lanes;
 mod parity;
@@ -1785,6 +1786,7 @@ pub(crate) fn solve_evbd_certified_cached(
             .or_else(|| adders::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| lanes::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
+            .or_else(|| egraph_chain::prove(&dag, &cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {
         let cert = finish_certificate(lrat, evbd_sha256, LratState::into_direct_cert)?;

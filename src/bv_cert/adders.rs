@@ -8,7 +8,7 @@ use super::{CanonicalCnf, GateDef, Instant, Lit, LratState, dimacs_to_sat_lit};
 // One bit per signed literal in a single column. Keep both polarities
 // adjacent so an odd/even swap gives the complement of a unit.
 struct Clause {
-    mask: u64,
+    mask: u128,
     id: u64,
 }
 
@@ -110,7 +110,7 @@ fn cone(
     if stop.iter().any(|c| c.abs() == v) || gates.contains(&v) || bits.contains(&v) {
         return Some(());
     }
-    if depth > 8 || gates.len() > 28 {
+    if depth > 24 || gates.len() > 63 {
         return None;
     }
     match cnf.gates[v as usize] {
@@ -130,21 +130,23 @@ struct Window<'a> {
     vars: Vec<i32>,
     wires: Vec<i32>,
     proof: &'a mut LratState,
+    deadline: Option<Instant>,
+    record: Option<(Template, u64, usize)>,
     hints: Vec<u64>,
-    reasons: Vec<(u64, u64, u64)>,
+    reasons: Vec<(u128, u128, u64)>,
 }
 
 // A column has at most three operand bits and four incoming carries.
 // Check the negated goal against this tiny circuit, splitting a free
 // input only if unit propagation by itself doesn't close the case.
 impl Window<'_> {
-    fn mask(&self, lit: i32) -> Option<u64> {
+    fn mask(&self, lit: i32) -> Option<u128> {
         let index = self.wires.iter().position(|&v| v == lit.abs())?;
-        Some(1u64 << (index * 2 + usize::from(lit < 0)))
+        Some(1u128 << (index * 2 + usize::from(lit < 0)))
     }
 
     fn add(&mut self, lits: &[i32], id: u64) -> Option<()> {
-        let mut mask = 0u64;
+        let mut mask = 0u128;
         for &lit in lits {
             mask |= self.mask(lit)?;
         }
@@ -185,18 +187,22 @@ impl Window<'_> {
         let mut goal = lits.iter().copied().map(dimacs_to_sat_lit).collect();
         self.split(&mut goal, assumed)?;
         self.hints.reverse();
-        Some(self.proof.log_add(&goal, &self.hints))
+        self.emit(&goal)
     }
 
     // Return hints in reverse order. The caller can splice a unit
     // propagation in front without moving or allocating another list.
-    fn split(&mut self, goal: &mut Vec<Lit>, assumed: u64) -> Option<()> {
+    fn split(&mut self, goal: &mut Vec<Lit>, assumed: u128) -> Option<()> {
         if self.proof.budget_exceeded || self.proof.body.len() > self.proof.max_bytes {
             return None;
         }
+        if self.proof.next_id & 127 == 0 && self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
         self.reasons.clear();
-        let negate = |mask: u64| {
-            ((mask & 0x5555_5555_5555_5555) << 1) | ((mask & 0xaaaa_aaaa_aaaa_aaaa) >> 1)
+        let negate = |mask: u128| {
+            ((mask & 0x5555_5555_5555_5555_5555_5555_5555_5555) << 1)
+                | ((mask & 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa) >> 1)
         };
         let mut truth = assumed;
         let mut falsity = negate(truth);
@@ -239,7 +245,7 @@ impl Window<'_> {
             goal.push(lit);
             self.split(goal, assumed | negate(pos))?;
             self.hints.reverse();
-            let id = self.proof.log_add(goal, &self.hints);
+            let id = self.emit(goal)?;
             // Under the negated parent goal this lemma forces the
             // pivot true. Replay the other arm directly after it.
             *goal.last_mut()? = lit.neg();
@@ -329,6 +335,8 @@ pub(super) fn prove(
             vars: bits,
             wires,
             proof: &mut proof,
+            deadline: None,
+            record: None,
             hints: Vec::new(),
             reasons: Vec::new(),
         };
@@ -405,5 +413,248 @@ mod tests {
         assert!(prove(&cnf, size - 1, None).is_none());
         assert!(prove(&cnf, size, Some(Instant::now())).is_none());
         assert!(prove(&blast(mutant), DEFAULT_CERT_MAX_BYTES, None).is_none());
+    }
+}
+
+// sum(L) == sum(R) iff exactly |R| wires in L ++ !R are true.
+// Encode both bounds with the minimal forbidden subsets. Each clause
+// still needs a real RUP derivation, including the first carry column.
+fn equal_counts(l: &[i32], r: &[i32]) -> Option<Vec<Vec<i32>>> {
+    let mut terms = l.to_vec();
+    terms.extend(r.iter().map(|x| -x));
+    if terms.len() > 8 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for mask in 1usize..1usize << terms.len() {
+        let n = mask.count_ones() as usize;
+        for (bound, sign) in [(l.len(), 1), (r.len(), -1)] {
+            if n == bound + 1 {
+                out.push(
+                    terms
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, x)| (mask >> i & 1 != 0).then_some(sign * x))
+                        .collect(),
+                );
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+pub(super) struct Slice {
+    pub shared: Vec<i32>,
+    pub sums: [Vec<i32>; 2],
+    pub inputs: Vec<i32>,
+    pub left: Vec<i32>,
+    pub right: Vec<i32>,
+    pub diff: Option<i32>,
+}
+
+pub(super) fn columns(
+    cnf: &CanonicalCnf,
+    slices: &[Slice],
+    budget: usize,
+    deadline: Option<Instant>,
+) -> Option<LratState> {
+    let &[root] = cnf.root_lits.as_slice() else {
+        return None;
+    };
+    let mut proof = LratState::new(cnf.num_vars as usize, cnf.num_clauses, budget);
+    let mut incoming: Vec<(Vec<i32>, u64)> = vec![];
+    let mut stop = vec![];
+    let mut units = std::collections::BTreeMap::new();
+    let mut cache = Template::default();
+    if slices.iter().any(|s| s.left.len() + s.right.len() > 8) {
+        return None;
+    }
+    for s in slices {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        let mut gates = vec![];
+        let mut vars: Vec<_> = s
+            .inputs
+            .iter()
+            .copied()
+            .filter(|x| !stop.contains(x))
+            .collect();
+        // Drop internal shared sums. Only the maximal common parts
+        // can be reached when walking down from an output.
+        vars.reverse();
+        for &v in s.left.iter().chain(&s.right).chain(&s.diff) {
+            cone(cnf, v, &stop, &mut gates, &mut vars, 0)?;
+        }
+        let used = |x: &i32| {
+            gates.iter().any(|&v|matches!(cnf.gates[v as usize],GateDef::And(a,b)|GateDef::Xor(a,b) if a.abs()==*x||b.abs()==*x))
+            || s.diff.is_some_and(|v|v.abs()==*x) || s.left.iter().chain(&s.right).any(|v|v.abs()==*x)
+        };
+        vars.retain(used);
+        stop.retain(|x| {
+            used(x)
+                || incoming
+                    .iter()
+                    .any(|(l, _)| l.iter().any(|v| v.abs() == *x))
+        });
+        if vars.len() > 8 || vars.len() + stop.len() + gates.len() > 64 {
+            return None;
+        }
+        vars.extend_from_slice(&stop);
+        let mut wires = vars.clone();
+        wires.extend_from_slice(&gates);
+        let mut w = Window {
+            clauses: vec![],
+            vars,
+            wires,
+            proof: &mut proof,
+            deadline,
+            record: None,
+            hints: vec![],
+            reasons: vec![],
+        };
+        for (lits, id) in incoming.drain(..) {
+            w.add(&lits, id)?;
+        }
+        for v in gates {
+            let mut id = cnf.first_cid[v as usize];
+            let mut valid = true;
+            cnf.gates[v as usize].emit(v, |cl| {
+                valid &= w.add(cl, id).is_some();
+                id += 1;
+            });
+            if !valid {
+                return None;
+            }
+        }
+        stop.clear();
+        for v in s.left.iter().chain(&s.right) {
+            if stop.contains(&v.abs()) {
+                return None;
+            }
+            stop.push(v.abs());
+        }
+        for &v in &s.shared {
+            if !stop.contains(&v) {
+                stop.push(v)
+            }
+        }
+        let mut goals = equal_counts(&s.left, &s.right)?;
+        if let Some(d) = s.diff {
+            goals.push(vec![-d]);
+        }
+        let mut ids = w.discharge(&goals, &mut cache)?;
+        if let Some(d) = s.diff {
+            units.insert(-d, ids.pop()?);
+            goals.pop();
+        }
+        incoming.extend(goals.into_iter().zip(ids));
+    }
+    // Only propagate the *actual* root, never assume the matcher found
+    // the right miter or predicted the right sign of a normalized XOR.
+    let mut pending = vec![-root];
+    let mut joins = std::collections::BTreeSet::new();
+    let mut end = vec![];
+    let mut used = std::collections::BTreeSet::new();
+    while let Some(v) = pending.pop() {
+        if !used.insert(v) {
+            continue;
+        }
+        if let Some(&id) = units.get(&v) {
+            end.push(id);
+            continue;
+        }
+        if v <= 0 {
+            return None;
+        }
+        let GateDef::And(a, b) = cnf.gates[v as usize] else {
+            return None;
+        };
+        joins.insert(v);
+        pending.extend([a, b]);
+    }
+    end.extend(joins.into_iter().map(|v| cnf.first_cid[v as usize] + 2));
+    end.push(cnf.num_clauses);
+    proof.log_add(&[], &end);
+    (!proof.budget_exceeded && proof.body.len() <= budget).then_some(proof)
+}
+// Cache a single column's split tree under an exact signed renaming.
+// An offset below the initial clause count names a gate or incoming
+// lemma; larger offsets refer to earlier steps of this same derivation.
+#[derive(Default)]
+struct Template {
+    shape: Vec<u128>,
+    goals: Vec<u128>,
+    steps: Vec<(Vec<usize>, Vec<usize>)>,
+    outputs: Vec<usize>,
+}
+
+impl Window<'_> {
+    fn emit(&mut self, goal: &[Lit]) -> Option<u64> {
+        if let Some((ref mut template, base, n)) = self.record {
+            let mut lits = Vec::with_capacity(goal.len());
+            for l in goal {
+                let i = self.wires.iter().position(|&v| v as usize == l.var() + 1)?;
+                lits.push(i * 2 + l.is_neg() as usize);
+            }
+            let mut hints = Vec::with_capacity(self.hints.len());
+            for &h in &self.hints {
+                hints.push(if h >= base {
+                    n + (h - base) as usize
+                } else {
+                    self.clauses[..n].iter().position(|c| c.id == h)?
+                });
+            }
+            template.steps.push((lits, hints));
+        }
+        Some(self.proof.log_add(goal, &self.hints))
+    }
+
+    fn discharge(&mut self, goals: &[Vec<i32>], cache: &mut Template) -> Option<Vec<u64>> {
+        let shape: Vec<_> = self.clauses.iter().map(|c| c.mask).collect();
+        let masks: Vec<_> = goals
+            .iter()
+            .map(|g| g.iter().try_fold(0u128, |m, &v| Some(m | self.mask(v)?)))
+            .collect::<Option<_>>()?;
+        let base = self.proof.next_id;
+        if !cache.steps.is_empty() && cache.shape == shape && cache.goals == masks {
+            let mut ids: Vec<_> = self.clauses.iter().map(|c| c.id).collect();
+            let mut lits = vec![];
+            for (body, reasons) in &cache.steps {
+                lits.clear();
+                for &i in body {
+                    let v = *self.wires.get(i / 2)?;
+                    lits.push(dimacs_to_sat_lit(if i & 1 == 0 { v } else { -v }));
+                }
+                self.hints.clear();
+                for &idx in reasons {
+                    self.hints.push(*ids.get(idx)?)
+                }
+                ids.push(self.proof.log_add(&lits, &self.hints));
+                if self.proof.budget_exceeded {
+                    return None;
+                }
+            }
+            return Some(cache.outputs.iter().map(|&idx| base + idx as u64).collect());
+        }
+        self.record = Some((
+            Template {
+                shape,
+                goals: masks,
+                ..Default::default()
+            },
+            base,
+            self.clauses.len(),
+        ));
+        let mut out = vec![];
+        for g in goals {
+            let id = self.derive(g)?;
+            self.add(g, id)?;
+            out.push(id);
+        }
+        *cache = self.record.take()?.0;
+        cache.outputs = out.iter().map(|id| (id - base) as usize).collect();
+        Some(out)
     }
 }
