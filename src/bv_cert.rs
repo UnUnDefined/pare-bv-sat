@@ -6,7 +6,9 @@
 //! check the binary `LRAT` refutation in linear time.
 
 mod adders;
+mod affine;
 mod input_tree;
+mod lanes;
 mod parity;
 mod products;
 
@@ -658,7 +660,7 @@ enum SymWires {
     Bv(Vec<Option<i32>>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GateDef {
     Input,
     And(i32, i32),
@@ -720,6 +722,36 @@ struct CanonicalCnf {
 }
 
 impl CanonicalCnf {
+    /// Decompose a disequality into XOR outputs and the ANDs joining their
+    /// negations. A repeated gate is propagated only once. Check polarity
+    /// on every edge, even if its variable has already been seen.
+    fn xor_miter(&self, root: i32) -> Option<(Vec<usize>, Vec<usize>)> {
+        let mut pending = vec![-root];
+        let mut joins = Vec::new();
+        let mut outputs = Vec::new();
+        let mut seen = vec![false; self.gates.len()];
+        while let Some(lit) = pending.pop() {
+            let v = lit.unsigned_abs() as usize;
+            match self.gates[v] {
+                GateDef::And(a, b) if lit > 0 => {
+                    if !seen[v] {
+                        pending.extend([a, b]);
+                        joins.push(v);
+                    }
+                }
+                GateDef::Xor(..) if lit < 0 => {
+                    if !seen[v] {
+                        outputs.push(v);
+                    }
+                }
+                _ => return None,
+            }
+            seen[v] = true;
+        }
+        joins.sort_unstable();
+        Some((outputs, joins))
+    }
+
     /// Try one RUP step before building watch lists. A positive AND forces both
     /// inputs, and those literals may in turn imply a forbidden conjunction.
     fn root_conflict(&self) -> Option<Vec<u64>> {
@@ -821,6 +853,7 @@ impl Clauses {
     }
 }
 
+#[derive(Clone)]
 struct CanonicalBitBlaster {
     num_vars: u32,
     first_cid: Vec<u64>,
@@ -1221,9 +1254,71 @@ fn flip_msb(bits: &[Wire]) -> Vec<Wire> {
     v
 }
 
+/// One bounded checkpoint per binary server. Only deterministic bit-blasting
+/// state is reused. Each request still validates and hashes the full slab,
+/// computes liveness from its own roots, and starts with an empty proof.
+pub(crate) struct BlastPrefix {
+    nodes: Vec<u8>,
+    args: Vec<u8>,
+    constants: Vec<u8>,
+    live: Vec<bool>,
+    bb: CanonicalBitBlaster,
+    vals: Vec<Option<Val>>,
+    order: Vec<u32>,
+    wires: HashMap<u32, SymWires>,
+}
+
+impl BlastPrefix {
+    fn capture(
+        dag: &PureBvEvbd<'_>,
+        live: &[bool],
+        end: usize,
+        bb: &CanonicalBitBlaster,
+    ) -> Option<Self> {
+        let mut args_end = 0;
+        let mut bits = 0u64;
+        for j in 0..end {
+            let n = dag.node(j);
+            bits += u64::from(n.width);
+            if n.op > OP_BNUM_WIDE && n.arity_raw >= 3 {
+                let offset = n.arg0 as usize;
+                let words = if n.arity_raw == ARITY_EXT {
+                    1 + read_u32(dag.args_sec, offset * 4) as usize
+                } else {
+                    n.arity_raw as usize
+                };
+                args_end = args_end.max((offset + words) * 4);
+            }
+        }
+        if bits > 256 * 1024 {
+            return None;
+        }
+        Some(Self {
+            nodes: dag.nodes_sec[..end * NODE_SIZE].to_vec(),
+            args: dag.args_sec[..args_end].to_vec(),
+            constants: dag.const_sec.to_vec(),
+            live: live[..end].to_vec(),
+            bb: bb.clone(),
+            vals: Vec::new(),
+            order: Vec::new(),
+            wires: HashMap::new(),
+        })
+    }
+
+    fn matches(&self, dag: &PureBvEvbd<'_>, live: &[bool], end: usize) -> bool {
+        // Prefix operands are topologically earlier. Equality of the node
+        // bytes also fixes the offsets and arities of indirect argument lists.
+        self.nodes == dag.nodes_sec[..end * NODE_SIZE]
+            && self.live == live[..end]
+            && dag.args_sec.starts_with(&self.args)
+            && self.constants == dag.const_sec
+    }
+}
+
 fn bitblast_pure_bv_evbd(
     dag: &PureBvEvbd<'_>,
     deadline: Option<Instant>,
+    cache: Option<&mut Option<BlastPrefix>>,
 ) -> Result<Option<CanonicalCnf>, String> {
     // 1. Deterministic backward COI liveness from roots.
     let mut live = vec![false; dag.num_nodes];
@@ -1250,21 +1345,48 @@ fn bitblast_pure_bv_evbd(
     }
 
     // 2. Forward canonical bit-blasting in node order `0..num_nodes`.
-    let mut bb = CanonicalBitBlaster::new();
-    // Upper estimates from live word operations. Cap speculative storage
-    // since constant propagation can discard most of a wide operation.
-    bb.ite_cache.reserve(mux_bits.min(48 * 1024));
-    bb.xor_cache.reserve(xor_bits.min(48 * 1024));
-    let capacity = mux_bits.saturating_add(xor_bits).min(64 * 1024);
-    bb.gates.reserve(capacity);
-    bb.first_cid.reserve(capacity);
-    let mut vals: Vec<Option<Val>> = vec![None; dag.num_nodes];
+    // Consecutive obligations often change only a short conclusion. Leave
+    // the tail out of the checkpoint. No symbol may be introduced or revived
+    // there, so names need only be looked up in the current slab at the end.
+    let end = dag.num_nodes.saturating_sub(32) / 32 * 32;
+    let mut cache = cache.filter(|_| {
+        (4096..=32768).contains(&dag.num_nodes)
+            && mux_bits >= 4096
+            && dag.args_sec.len() <= 1 << 20
+            && dag.const_sec.len() <= 1 << 20
+            && (end..dag.num_nodes).all(|i| dag.node(i).op != OP_SYM)
+    });
+    let mut checkpoint = cache
+        .as_mut()
+        .and_then(|slot| slot.take())
+        .filter(|p| p.matches(dag, &live, end));
     let mut sym_vals: HashMap<u32, Val> = HashMap::new();
-    let mut sym_order: Vec<u32> = Vec::new();
-    let mut sym_wires_map: HashMap<u32, SymWires> = HashMap::new();
-
-    for i in 0..dag.num_nodes {
-        if (i & 255) == 0 {
+    let (mut bb, mut vals, mut sym_order, mut sym_wires_map, start) =
+        if let Some(p) = checkpoint.as_mut() {
+            (
+                p.bb.clone(),
+                std::mem::take(&mut p.vals),
+                std::mem::take(&mut p.order),
+                std::mem::take(&mut p.wires),
+                end,
+            )
+        } else {
+            let mut bb = CanonicalBitBlaster::new();
+            // Cap speculative storage since constant propagation can discard
+            // most of a wide operation.
+            bb.ite_cache.reserve(mux_bits.min(48 * 1024));
+            bb.xor_cache.reserve(xor_bits.min(48 * 1024));
+            let capacity = mux_bits.saturating_add(xor_bits).min(64 * 1024);
+            bb.gates.reserve(capacity);
+            bb.first_cid.reserve(capacity);
+            (bb, Vec::new(), Vec::new(), HashMap::new(), 0)
+        };
+    vals.resize(dag.num_nodes, None);
+    for i in start..dag.num_nodes {
+        if i == end && cache.is_some() && checkpoint.is_none() && bb.num_vars <= 65_536 {
+            checkpoint = BlastPrefix::capture(dag, &live, end, &bb);
+        }
+        if i == start || (i & 255) == 0 {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
                     return Ok(None);
@@ -1584,6 +1706,13 @@ fn bitblast_pure_bv_evbd(
         }
     }
 
+    if let (Some(slot), Some(mut p)) = (cache, checkpoint) {
+        vals.truncate(end);
+        p.vals = vals;
+        p.order = sym_order.clone();
+        p.wires = sym_wires_map.clone();
+        *slot = Some(p);
+    }
     let sym_wires = sym_order
         .into_iter()
         .map(|sid| {
@@ -1645,6 +1774,23 @@ pub fn solve_evbd_certified(
     cut_opts_fallback: crate::smt2_parser::CutPlanOptions,
     cert_max_bytes: usize,
 ) -> Result<CertifiedEvbdResult, String> {
+    solve_evbd_certified_cached(
+        slab, timeout_ms, produce_model, enable_fraig_fallback, emit_cuts_fallback,
+        max_threads_fallback, cut_opts_fallback, cert_max_bytes, None,
+    )
+}
+
+pub(crate) fn solve_evbd_certified_cached(
+    slab: &[u8],
+    timeout_ms: u64,
+    produce_model: bool,
+    enable_fraig_fallback: bool,
+    emit_cuts_fallback: bool,
+    max_threads_fallback: usize,
+    cut_opts_fallback: crate::smt2_parser::CutPlanOptions,
+    cert_max_bytes: usize,
+    cache: Option<&mut Option<BlastPrefix>>,
+) -> Result<CertifiedEvbdResult, String> {
     let t0 = Instant::now();
     let deadline = if timeout_ms > 0 {
         Some(t0 + Duration::from_millis(timeout_ms))
@@ -1674,7 +1820,7 @@ pub fn solve_evbd_certified(
     };
 
     let evbd_sha256 = sha256_bytes(slab);
-    let Some(cnf) = bitblast_pure_bv_evbd(&dag, deadline)? else {
+    let Some(cnf) = bitblast_pure_bv_evbd(&dag, deadline, cache)? else {
         return Ok(CertifiedEvbdResult {
             solve: Smt2SolveResult {
                 status: SolveStatus::Unknown,
@@ -1703,6 +1849,7 @@ pub fn solve_evbd_certified(
     } else {
         parity::prove(&cnf, cert_max_bytes, deadline)
             .or_else(|| adders::prove(&cnf, cert_max_bytes, deadline))
+            .or_else(|| lanes::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))
     };
     if let Some(lrat) = direct {
@@ -2999,4 +3146,46 @@ fn canonical_cache_hits_preserve_polarity_and_original_ids() {
     assert_eq!(bb.num_vars, 6);
     assert_eq!(bb.first_cid, [0, 1, 1, 1, 1, 4, 8]);
     assert_eq!(bb.num_clauses, 13);
+}
+
+#[test]
+fn prefix_reuse_checks_operands_liveness_and_current_symbol_names() {
+    use crate::bindag::EvbdBuilder;
+
+    fn slab(name: &str, swap: bool, constant: u8, extra: bool, invert: bool) -> Vec<u8> {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bool(name);
+        let y = b.sym_bool("y");
+        let z = b.sym_bool("z");
+        let word = b.sym_bv("word", 128);
+        let c = b.bv_wide(&[constant; 16], 128);
+        let eq = b.binary(OP_EQ, SORT_BOOL, 1, word, c);
+        let args = if swap { [x, z, y] } else { [x, y, z] };
+        let mut node = b.nary(OP_ITE, SORT_BOOL, 1, 0, &args);
+        for _ in 0..4200 {
+            node = b.nary(OP_ITE, SORT_BOOL, 1, 0, &[node, x, y]);
+        }
+        let root = if invert { b.unary(OP_NOT, SORT_BOOL, 1, node, 0) } else { node };
+        if extra { b.finish(&[root, eq]) } else { b.finish(&[root]) }
+    }
+
+    let mut cache = None;
+    for (name, swap, constant, extra, invert) in [
+        ("x", false, 1, true, false),
+        ("renamed", false, 1, true, true), // same prefix, new tail
+        ("x", true, 1, true, false),       // different indirect arguments
+        ("x", true, 2, true, false),       // changed wide constant
+        ("x", true, 2, false, false),      // changed root liveness
+    ] {
+        let data = slab(name, swap, constant, extra, invert);
+        let dag = parse_pure_bv_evbd(&data).ok().unwrap();
+        let cold = bitblast_pure_bv_evbd(&dag, None, None).unwrap().unwrap();
+        let warm = bitblast_pure_bv_evbd(&dag, None, Some(&mut cache)).unwrap().unwrap();
+        assert!(cache.is_some());
+        assert_eq!(warm.sym_wires[0].0, name);
+        assert_eq!(warm.num_vars, cold.num_vars);
+        assert_eq!(warm.first_cid, cold.first_cid);
+        assert_eq!(warm.root_lits, cold.root_lits);
+        assert_eq!(warm.materialize().lit_pool, cold.materialize().lit_pool);
+    }
 }

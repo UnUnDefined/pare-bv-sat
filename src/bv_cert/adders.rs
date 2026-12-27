@@ -395,7 +395,7 @@ mod tests {
         let blast = |root| {
             let slab = b.finish(&[root]);
             let dag = parse_pure_bv_evbd(&slab).ok().unwrap();
-            bitblast_pure_bv_evbd(&dag, None).unwrap().unwrap()
+            bitblast_pure_bv_evbd(&dag, None, None).unwrap().unwrap()
         };
         let cnf = blast(bad);
         let proof = prove(&cnf, DEFAULT_CERT_MAX_BYTES, None).expect("expected column proof");

@@ -6469,6 +6469,17 @@ fn cegis_synth_inner(
     let mut cex_count = 0usize;
     let mut seen_cex: HashSet<Vec<String>> = HashSet::new();
 
+    // Bitwise truth-table synthesis (e.g. VPTERNLOG imm8) benefits from
+    // all eight rows up front. The old per-variable edge pattern repeated
+    // rows for one-bit operands. Leave explicit caller seeds untouched.
+    let truth_table = req.seed_inputs.is_empty()
+        && (1..=3).contains(&req.inputs.len())
+        && req.inputs.iter().all(|v| v.width <= 1);
+    // For byte-to-byte matrix sketches, zero determines the affine
+    // offset and the eight basis vectors expose all columns. These are
+    // only synthesis examples. The verifier still checks arbitrary inputs.
+    let byte_basis = matches!(req.inputs.as_slice(), [SynthVar { width: 8, .. }])
+        && req.params.iter().any(|v| v.width == 64);
     // --- 2. Seed Round 0 (caller seeds + x86-64 edge seeds) ---
     if req.inputs.is_empty() {
         let empty = HashMap::new();
@@ -6518,13 +6529,27 @@ fn cegis_synth_inner(
                 }
             }
         }
-        // Automatic x86-64 edge seeds (up to 4 diverse seeds if caller provided none)
         if req.seed_inputs.is_empty() {
-            for pat in 0..4usize {
+            let patterns = if truth_table {
+                1 << req.inputs.len()
+            } else if byte_basis {
+                9
+            } else {
+                4
+            };
+            for pat in 0..patterns {
                 let mut map = HashMap::with_capacity(req.inputs.len());
                 let mut key = Vec::with_capacity(req.inputs.len());
                 for (vi, inp) in req.inputs.iter().enumerate() {
-                    let tv = make_edge_const_term(inp.width, pat, vi);
+                    let tv = if truth_table {
+                        make_edge_const_term(inp.width, (pat >> vi) & 1, 0)
+                    } else if byte_basis {
+                        TermVal::Bv(Bv {
+                            bits: (1..=8).map(|i| Signal::from_bool(i == pat)).collect(),
+                        })
+                    } else {
+                        make_edge_const_term(inp.width, pat, vi)
+                    };
                     key.push(const_term_to_canonical_key(&tv));
                     map.insert(inp.name.clone(), tv);
                 }
@@ -6605,7 +6630,8 @@ fn cegis_synth_inner(
             cand_params.insert(p.name.clone(), mv);
         }
 
-        // Pure parameter synthesis with no universally quantified inputs is done immediately!
+        // No inputs remain to verify. Use the same fail-closed certification
+        // path as other already-proved discovery obligations.
         if req.inputs.is_empty() {
             if let Some((cert_max_bytes, ref mut slot)) = cert_sink {
                 let t_cert = Instant::now();
@@ -6620,24 +6646,12 @@ fn cegis_synth_inner(
                     &sketch_defs,
                     sketch_expr_opt,
                 )? {
-                    Ok(slab) => {
-                        let sha = crate::lrat::bytes_to_hex(&crate::lrat::sha256_bytes(&slab));
-                        let cres = crate::bv_cert::solve_evbd_certified(
-                            &slab,
-                            rem_ms(deadline),
-                            false,
-                            true,
-                            false,
-                            req.max_threads,
-                            CutPlanOptions::default(),
-                            cert_max_bytes,
-                        )?;
-                        ObligationCert {
-                            evbd_slab: slab,
-                            evbd_sha256_hex: sha,
-                            outcome: cres.cert,
-                        }
-                    }
+                    Ok(slab) => discovery_cert::certify_evbd_slab(
+                        slab,
+                        rem_ms(deadline),
+                        req.max_threads,
+                        cert_max_bytes,
+                    )?,
                     Err(r) => ObligationCert::unsupported(r),
                 };
                 **slot = Some((ob, t_cert.elapsed().as_micros()));

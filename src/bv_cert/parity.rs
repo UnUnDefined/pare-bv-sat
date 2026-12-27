@@ -209,6 +209,120 @@ fn derive(
     Some(result)
 }
 
+/// A true decoder output fixes its entire positive AND cone, often including
+/// all the shift decisions. Replay those binary clauses backwards, then the
+/// gates forwards. Only a conflict with the asserted root licenses !selector.
+fn exclude_selector(
+    cnf: &CanonicalCnf,
+    selector: usize,
+    values: &mut [i8],
+    hints: &mut Vec<u64>,
+) -> Option<()> {
+    values.fill(0);
+    hints.clear();
+    values[selector] = 1;
+    for v in (1..=selector).rev() {
+        if values[v] == 1 && let GateDef::And(x, y) = cnf.gates[v] {
+            for (offset, lit) in [(0, x), (1, y)] {
+                let slot = &mut values[lit.unsigned_abs() as usize];
+                let val = lit.signum() as i8;
+                if *slot == val {
+                    continue;
+                }
+                hints.push(cnf.first_cid[v] + offset);
+                if *slot == -val {
+                    return Some(());
+                }
+                *slot = val;
+            }
+        }
+    }
+    for (v, &gate) in cnf.gates.iter().enumerate().skip(1) {
+        if values[v] != 0 {
+            continue;
+        }
+        let read = |lit: i32| values[lit.unsigned_abs() as usize] * lit.signum() as i8;
+        let (val, offset) = match gate {
+            GateDef::And(x, y) => match (read(x), read(y)) {
+                (-1, _) => (-1, 0),
+                (_, -1) => (-1, 1),
+                (1, 1) => (1, 2),
+                _ => continue,
+            },
+            GateDef::Xor(x, y) => match (values[x as usize], values[y as usize]) {
+                (1, 1) => (-1, 0),
+                (-1, -1) => (-1, 1),
+                (1, -1) => (1, 2),
+                (-1, 1) => (1, 3),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        values[v] = val;
+        hints.push(cnf.first_cid[v] + offset);
+    }
+    if values[(-cnf.root_lits[0]) as usize] != 1 {
+        return None;
+    }
+    hints.push(cnf.num_clauses);
+    Some(())
+}
+
+/// When two long congruent tails have a small, differently associated
+/// prefix, rule out just the selectors feeding that prefix. Its XORs then
+/// collapse to proved zero units, regardless of the other input decisions.
+/// No assumption of one-hotness or of fingerprint uniqueness is required.
+fn zero_prefix(
+    cnf: &CanonicalCnf,
+    proof: &mut LratState,
+    goal: Goal,
+    deadline: Option<Instant>,
+) -> Option<Vec<u64>> {
+    let n = cnf.num_vars as usize;
+    let mut needed = vec![false; n + 1];
+    for v in goal {
+        needed[v] = true;
+    }
+    let mut selectors = Vec::new();
+    for v in (1..=goal[2]).rev() {
+        if needed[v] {
+            match cnf.gates[v] {
+                GateDef::Xor(x, y) => {
+                    needed[x as usize] = true;
+                    needed[y as usize] = true;
+                }
+                GateDef::And(..) if selectors.len() < 64 => selectors.push(v),
+                _ => return None,
+            }
+        }
+    }
+    // Leave large or dense cones to the bit-parallel tree.
+    if n * selectors.len() > (1 << 22).min(proof.max_bytes.saturating_mul(2)) {
+        return None;
+    }
+    let mut ids = vec![0; n + 1];
+    let mut values = vec![0; n + 1];
+    let mut hints = Vec::with_capacity(n);
+    for v in selectors {
+        if proof.budget_exceeded || proof.body.len() > proof.max_bytes
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return None;
+        }
+        exclude_selector(cnf, v, &mut values, &mut hints)?;
+        ids[v] = proof.log_add(&[Lit::neg_var(v - 1)], &hints);
+    }
+    for (v, &gate) in cnf.gates.iter().enumerate().skip(1) {
+        if let GateDef::Xor(x, y) = gate {
+            let (a, b) = (ids[x as usize], ids[y as usize]);
+            if a != 0 && b != 0 {
+                ids[v] = proof.log_add(&[Lit::neg_var(v - 1)], &[a, b, cnf.first_cid[v] + 1]);
+            }
+        }
+    }
+    Some(ids)
+}
+
 pub(super) fn prove(
     cnf: &CanonicalCnf,
     budget: usize,
@@ -232,26 +346,11 @@ pub(super) fn prove(
             _ => splitmix64(&mut seed),
         };
     }
-    // A negative AND tree asserting that at least one XOR differs.
-    let mut pending = vec![-root];
-    let mut seen = vec![0; n + 1];
-    let mut joins = Vec::new();
-    let mut goals = Vec::new();
-    while let Some(lit) = pending.pop() {
-        let v = lit.unsigned_abs() as usize;
-        if seen[v] == lit {
-            continue;
-        }
-        seen[v] = lit;
-        match cnf.gates[v] {
-            GateDef::And(a, b) if lit > 0 => {
-                pending.extend([a, b]);
-                joins.push(v);
-            }
-            GateDef::Xor(..) if lit < 0 && sig[v] == 0 => goals.push([0, 0, v]),
-            _ => return None,
-        }
+    let (outputs, joins) = cnf.xor_miter(root)?;
+    if outputs.iter().any(|&v| sig[v] != 0) {
+        return None;
     }
+    let goals: Vec<_> = outputs.into_iter().map(|v| [0, 0, v]).collect();
     let mut proof = LratState::new(n, cnf.num_clauses, budget);
     let mut done: FxMap<Goal, Fact> = FxMap::default();
     // Explicit postorder avoids recursion on deep chains. Each subgoal
@@ -260,6 +359,7 @@ pub(super) fn prove(
     let mut values = vec![2; n + 1];
     let mut hints = Vec::with_capacity(5);
     let mut facts = Vec::with_capacity(4);
+    let mut zero = None;
     let mut visits = 0;
     while let Some(&g) = stack.last() {
         visits += 1;
@@ -274,7 +374,22 @@ pub(super) fn prove(
         {
             return None;
         }
-        let step = plan(cnf, &sig, g)?;
+        let step = plan(cnf, &sig, g);
+        if step.is_none() && zero.is_none() {
+            zero = Some(zero_prefix(cnf, &mut proof, g, deadline)?);
+        }
+        if let Some(ids) = &zero
+            && g.iter().all(|&v| v == 0 || ids[v] != 0)
+        {
+            facts.clear();
+            for v in g.into_iter().filter(|&v| v != 0) {
+                facts.push(Fact { vars: [0, 0, v], ids: [ids[v], 0, 0, 0] });
+            }
+            done.insert(g, derive(&mut proof, g, &facts, 0, &mut values, &mut hints)?);
+            stack.pop();
+            continue;
+        }
+        let step = step?;
         facts.clear();
         for v in step.gates {
             if v != 0 {
@@ -305,7 +420,6 @@ pub(super) fn prove(
     for g in goals {
         hints.push(done[&g].ids[0]);
     }
-    joins.sort_unstable();
     for v in joins {
         hints.push(cnf.first_cid[v] + 2);
     }

@@ -512,7 +512,7 @@ fn cegis_synth_default_parity_and_certified_equivalence_and_predicate() {
         "inputs": [["a", 1], ["b", 1], ["c", 1]],
         "spec_smt2": "(bvor (bvand a b) (bvor (bvand a c) (bvand b c)))",
         "sketch_smt2": "(define-fun vptern ((imm (_ BitVec 8)) (a (_ BitVec 1)) (b (_ BitVec 1)) (c (_ BitVec 1))) (_ BitVec 1) (let ((idx ((_ zero_extend 5) (concat a (concat b c))))) ((_ extract 0 0) (bvlshr imm idx)))) (vptern imm a b c)",
-        "emit_cert": true
+        "max_rounds": 1, "emit_cert": true
     }"##;
     let vptern_resp = parse_json(&handle_request_json(vptern_req, None)).unwrap();
     let vo = vptern_resp.as_obj().unwrap();
@@ -540,7 +540,7 @@ fn cegis_synth_default_parity_and_certified_equivalence_and_predicate() {
     let gfni_sketch = format!("(concat {})", gfni_rows.join(" "));
     let bitrev_spec = "(bvxor #x5a (concat ((_ extract 0 0) x) ((_ extract 1 1) x) ((_ extract 2 2) x) ((_ extract 3 3) x) ((_ extract 4 4) x) ((_ extract 5 5) x) ((_ extract 6 6) x) ((_ extract 7 7) x)))";
     let gfni_req = format!(
-        r#"{{"cmd":"cegis_synth","params":[["M",64],["imm",8]],"inputs":[["x",8]],"spec_smt2":"{bitrev_spec}","sketch_smt2":"{gfni_sketch}","max_rounds":32,"timeout_ms":5000,"emit_cert":true}}"#
+        r#"{{"cmd":"cegis_synth","params":[["M",64],["imm",8]],"inputs":[["x",8]],"spec_smt2":"{bitrev_spec}","sketch_smt2":"{gfni_sketch}","max_rounds":1,"timeout_ms":5000,"emit_cert":true}}"#
     );
     let gfni_resp = parse_json(&handle_request_json(&gfni_req, None)).unwrap();
     let go = gfni_resp.as_obj().unwrap();
@@ -1353,7 +1353,11 @@ fn certified_input_tree_checks_all_leaves_and_falls_back_on_sat_or_budget() {
         assert_eq!(result.solve.status, SolveStatus::Unsat);
         let CertOutcome::Certified(art) = result.cert else { panic!("missing tree proof") };
         assert!(art.num_vars >= 4_000);
-        assert!(art.num_steps >= (2 << width) - 1);
+        // One clause per leaf, then resolve the roots of the 32-leaf batches.
+        let leaves = 1u64 << width;
+        let additions = leaves + leaves.div_ceil(32) - 1;
+        // The final trimming pass may also batch deletions.
+        assert!((additions..=additions + additions / 32).contains(&art.num_steps));
         if let Some(chk) = checker.as_mut() {
             chk.verify(&slab, &art.bytes).unwrap();
             assert!(chk.verify(&build(width, true), &art.bytes).is_err());
@@ -1439,7 +1443,7 @@ fn certified_shift_guard_needs_both_the_overflow_and_in_range_proofs() {
     };
     let result = solve(&slab);
     let CertOutcome::Certified(art) = result.cert else { panic!("missing shift proof") };
-    assert_eq!(art.num_steps, 1 + 2 * 64 - 1);
+    assert_eq!(art.num_steps, 1 + 64 + 1);
     if let Some(mut checker) = ExternalChecker::try_spawn() {
         checker.verify(&slab, &art.bytes).unwrap();
     }
@@ -1707,4 +1711,252 @@ fn certified_constant_offset_multiplication_replays_and_rejects_mutants() {
             }
         }
     }
+}
+
+#[test]
+fn certified_sparse_xor_prefix_excludes_only_proved_selectors() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    // Two incompatible pairings of the same four decoder outputs feed
+    // a long shared recurrence. The other 60 inputs remain unrestricted.
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 64);
+    let one = b.bv_u64(1, 64);
+    let hot = b.binary(OP_BSHL, SORT_BV, 64, one, s);
+    let [a, c, d, e] = [0, 1, 2, 3].map(|k| {
+        let rotated = b.unary(OP_ROTATE_RIGHT, SORT_BV, 64, hot, k);
+        b.binary(OP_BAND, SORT_BV, 64, rotated, one)
+    });
+    let ac = b.binary(OP_BXOR, SORT_BV, 64, a, c);
+    let de = b.binary(OP_BXOR, SORT_BV, 64, d, e);
+    let ad = b.binary(OP_BXOR, SORT_BV, 64, a, d);
+    let ce = b.binary(OP_BXOR, SORT_BV, 64, c, e);
+    let mut lhs = b.binary(OP_BXOR, SORT_BV, 64, ac, de);
+    let mut rhs = b.binary(OP_BXOR, SORT_BV, 64, ad, ce);
+    for side in [&mut lhs, &mut rhs] {
+        *side = b.binary(OP_BXOR, SORT_BV, 64, *side, hot);
+        for k in 1..=48 {
+            let y = b.unary(OP_ROTATE_LEFT, SORT_BV, 64, *side, k);
+            *side = b.binary(OP_BXOR, SORT_BV, 64, *side, y);
+        }
+    }
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |input: &[u8], cap| {
+        solve_evbd_certified(input, 5000, true, false, false, 1, CutPlanOptions::default(), cap)
+            .unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else { panic!("missing XOR proof") };
+    assert!(art.num_steps > 4_000, "unexpected tree fallback: {}", art.num_steps);
+    let CertOutcome::Certified(tight) = solve(&slab, art.bytes.len()).cert else { panic!() };
+    assert_eq!(art.bytes, tight.bytes);
+    if let Some(mut checker) = ExternalChecker::try_spawn() {
+        checker.verify(&slab, &art.bytes).unwrap();
+    }
+    let changed = b.binary(OP_BXOR, SORT_BV, 64, rhs, e);
+    let mutant = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+    let model = solve(&b.finish(&[mutant]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(model.solve.status, SolveStatus::Sat);
+    assert!(matches!(model.cert, CertOutcome::NotApplicable));
+}
+
+#[test]
+fn certified_simd_lanes_preserve_aliases_and_reject_one_bad_bit() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    for width in [8, 16, 32, 64, 256] {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let y = b.sym_bv("y", width);
+        let z = b.sym_bv("z", width);
+        let xy = b.binary(OP_BXOR, SORT_BV, width, x, y);
+        let yz = b.binary(OP_BXOR, SORT_BV, width, y, z);
+        let lhs = b.binary(OP_BXOR, SORT_BV, width, xy, z);
+        let rhs = b.binary(OP_BXOR, SORT_BV, width, x, yz);
+        let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+        let slab = b.finish(&[bad]);
+        let solve = |slab: &[u8], cap| {
+            solve_evbd_certified(
+                slab,
+                5000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                cap,
+            )
+            .unwrap()
+        };
+        let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+        let CertOutcome::Certified(art) = result.cert else {
+            panic!("missing SIMD proof")
+        };
+        assert_eq!(result.solve.status, SolveStatus::Unsat);
+        // All lanes replay one template. Only the final root step is shared.
+        assert!(art.num_steps > u64::from(width));
+        assert_eq!((art.num_steps - 1) % u64::from(width), 0);
+        if let Some(chk) = checker.as_mut() {
+            chk.verify(&slab, &art.bytes).unwrap();
+        }
+        let one = b.bv_u64(1, width);
+        let changed = b.binary(OP_BXOR, SORT_BV, width, rhs, one);
+        let bug = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+        let mutant = solve(&b.finish(&[bug]), DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(mutant.solve.status, SolveStatus::Sat);
+        assert!(matches!(mutant.cert, CertOutcome::NotApplicable));
+    }
+}
+
+#[test]
+fn certified_x86_bit_manipulation_sketches() {
+    let mut checker = ExternalChecker::try_spawn();
+    // A constant mask selects alternating bits for PDEP/PEXT. Keep the
+    // direct bit placements in the spec independent of the shift network.
+    // Independent bit counts for the SWAR and bit-scan sketches.
+    let pop = |arg: &str| {
+        let bits = (0..8)
+            .map(|i| format!("((_ zero_extend 7) ((_ extract {i} {i}) {arg}))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("(bvadd {bits})")
+    };
+    let scan = |reverse: bool| {
+        (0..8).rev().fold("#x08".to_owned(), |tail, i| {
+            let j = if reverse { 7 - i } else { i };
+            format!("(ite (= ((_ extract {j} {j}) x) #b1) (_ bv{i} 8) {tail})")
+        })
+    };
+    let pop_spec = pop("x");
+    let tzcnt = scan(false);
+    let lzcnt = scan(true);
+    let below = pop("(bvand (bvnot x) (bvsub x k))");
+    let above = format!(
+        "(let ((a (bvor x (bvlshr x k)))) (let ((b (bvor a (bvlshr a #x02)))) {}))",
+        pop("(bvnot (bvor b (bvlshr b #x04)))")
+    );
+    let cases = [
+        ("tzcnt", tzcnt.as_str(), below.as_str()),
+        ("lzcnt", lzcnt.as_str(), above.as_str()),
+        (
+            "popcnt",
+            pop_spec.as_str(),
+            "(let ((a (bvsub x (bvand (bvlshr x #x01) k)))) (let ((b (bvadd (bvand a #x33) (bvand (bvlshr a #x02) #x33)))) (bvand (bvadd b (bvlshr b #x04)) #x0f)))",
+        ),
+        (
+            "pext",
+            "(concat #x0 ((_ extract 6 6) x) ((_ extract 4 4) x) ((_ extract 2 2) x) ((_ extract 0 0) x))",
+            "(let ((a (bvand x k))) (let ((b (bvand (bvor a (bvlshr a #x01)) #x33))) (bvand (bvor b (bvlshr b #x02)) #x0f)))",
+        ),
+        (
+            "pdep",
+            "(concat #b0 ((_ extract 3 3) x) #b0 ((_ extract 2 2) x) #b0 ((_ extract 1 1) x) #b0 ((_ extract 0 0) x))",
+            "(bvand k (bvor #xaa (bvand x #x01) (bvshl (bvand x #x02) #x01) (bvshl (bvand x #x04) #x02) (bvshl (bvand x #x08) #x03)))",
+        ),
+        (
+            "blsi",
+            "(bvand x (bvneg x))",
+            "(bvand x (bvadd (bvnot x) k))",
+        ),
+        ("blsr", "(bvand x (bvsub x #x01))", "(bvand x (bvadd x k))"),
+        (
+            "rol",
+            "((_ rotate_left 3) x)",
+            "(bvor (bvshl x k) (bvlshr x (bvsub #x08 k)))",
+        ),
+        (
+            "ror",
+            "((_ rotate_right 5) x)",
+            "(bvor (bvlshr x k) (bvshl x (bvsub #x08 k)))",
+        ),
+        (
+            "sign_extend",
+            "((_ sign_extend 4) ((_ extract 3 0) x))",
+            "(bvashr (bvshl x k) k)",
+        ),
+        (
+            "clamp",
+            "(ite (bvslt x #x00) #x00 x)",
+            "(bvand x (bvnot (bvashr x k)))",
+        ),
+    ];
+    for (name, spec, sketch) in cases {
+        let req = format!(
+            r#"{{"cmd":"cegis_synth","params":[["k",8]],"inputs":[["x",8]],"spec_smt2":"{spec}","sketch_smt2":"{sketch}","timeout_ms":5000,"emit_cert":true}}"#
+        );
+        let resp = parse_json(&handle_request_json(&req, None)).unwrap();
+        let o = resp.as_obj().unwrap();
+        assert_eq!(o["status"], Json::Str("sat".into()), "{name}: {o:?}");
+        assert_certified_obligation(o, &mut checker, name);
+    }
+}
+
+#[test]
+fn dense_decoder_parity_cuts_preserve_cancellation_and_the_last_selector() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut b = EvbdBuilder::new();
+    let s = b.sym_bv("s", 256);
+    let one = b.bv_u64(1, 256);
+    let hot = b.binary(OP_BSHL, SORT_BV, 256, one, s);
+    let taps: Vec<_> = (0..249)
+        .map(|i| b.unary(OP_EXTRACT, SORT_BV, 8, hot, ((i + 7) << 16) | i))
+        .collect();
+    let mut sum = |order: &[usize]| {
+        order
+            .iter()
+            .map(|&i| taps[i])
+            .reduce(|x, y| b.binary(OP_BXOR, SORT_BV, 8, x, y))
+            .unwrap()
+    };
+    let lhs = sum(&(0..249).collect::<Vec<_>>());
+    let mut order: Vec<_> = (0..249).map(|i| (17 * i) % 249).collect();
+    order.extend([17, 91, 17, 91]);
+    let rhs = sum(&order);
+    let bad = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, rhs);
+    let slab = b.finish(&[bad]);
+    let solve = |slab: &[u8], cap| {
+        solve_evbd_certified(
+            slab,
+            5000,
+            true,
+            false,
+            false,
+            1,
+            CutPlanOptions::default(),
+            cap,
+        )
+        .unwrap()
+    };
+    let result = solve(&slab, DEFAULT_CERT_MAX_BYTES);
+    let CertOutcome::Certified(art) = result.cert else {
+        panic!("missing parity proof")
+    };
+    assert!(art.num_steps > 264);
+    assert_eq!((art.num_steps - 264) % 16, 0);
+    let CertOutcome::Certified(tight) = solve(&slab, art.bytes.len()).cert else {
+        panic!()
+    };
+    assert_eq!(art.bytes, tight.bytes);
+    if let Some(mut chk) = ExternalChecker::try_spawn() {
+        chk.verify(&slab, &art.bytes).unwrap();
+    }
+    let last = b.unary(OP_EXTRACT, SORT_BV, 1, hot, (255 << 16) | 255);
+    let delta = b.unary(OP_ZERO_EXT, SORT_BV, 8, last, 7);
+    let changed = b.binary(OP_BXOR, SORT_BV, 8, rhs, delta);
+    let bug = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, changed);
+    let sat = solve(&b.finish(&[bug]), DEFAULT_CERT_MAX_BYTES);
+    assert_eq!(sat.solve.status, SolveStatus::Sat);
+    assert!(matches!(sat.cert, CertOutcome::NotApplicable));
 }

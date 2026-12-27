@@ -4,17 +4,43 @@
 //! A node's clause blocks its input prefix, conditional on any gate values
 //! inherited from its parent. Leaves close against falsified assertions.
 //! An internal node propagates the inherited values its children need, then
-//! resolves their clauses on the next input. The root has no inherited gates.
+//! uses one child's clause to force the next input and replays its sibling
+//! directly. The root has no inherited gates.
 
 use super::{
     CanonicalCnf, GateDef, Instant, Lit, LratState, SatSolver, compute_active_gate_coi,
     dimacs_to_sat_lit,
 };
 
-fn push_hint(hints: &mut [Vec<u64>], mut nodes: u64, id: u64) {
-    while nodes != 0 {
-        hints[nodes.trailing_zeros() as usize].push(id);
-        nodes &= nodes - 1;
+use crate::lrat::write_uleb128;
+
+// We slice from outputs to inputs, so collect the bytes in reverse too.
+// Encode a common clause ID once for all the lanes that need it.
+fn push_hint(hints: &mut [Vec<u8>], nodes: u64, id: u64) {
+    fn scatter<const N: usize>(hints: &mut [Vec<u8>], mut nodes: u64, bytes: [u8; N]) {
+        while nodes != 0 {
+            hints[nodes.trailing_zeros() as usize].extend_from_slice(&bytes);
+            nodes &= nodes - 1;
+        }
+    }
+    debug_assert_ne!(id, 0);
+    let lo = id as u8 | 0x80;
+    match id {
+        0..=0x7f => scatter(hints, nodes, [id as u8]),
+        0x80..=0x3fff => scatter(hints, nodes, [(id >> 7) as u8, lo]),
+        0x4000..=0x1f_ffff => {
+            scatter(hints, nodes, [(id >> 14) as u8, (id >> 7) as u8 | 0x80, lo])
+        }
+        _ => {
+            let mut mask = nodes;
+            while mask != 0 {
+                let out = &mut hints[mask.trailing_zeros() as usize];
+                let start = out.len();
+                write_uleb128(out, id);
+                out[start..].reverse();
+                mask &= mask - 1;
+            }
+        }
     }
 }
 
@@ -150,7 +176,16 @@ fn run(
     let mut needed = vec![0u64; n];
     let mut hints = vec![Vec::new(); 2 * leaves];
     let mut cuts = vec![Vec::new(); 2 * leaves];
-    let mut ids = vec![0; 2 * leaves];
+    let mut inline = vec![0; 2 * leaves];
+
+    let tables = if inputs.len() == 8
+        && fixed.len() == 1
+        && matches!(cnf.gates[fixed[0].0.var() + 1], GateDef::And(..))
+    {
+        super::affine::plan(cnf, proof, deadline)?
+    } else {
+        Vec::new()
+    };
 
     // Heap indices 1..2*leaves, with bit zero reserved for the absent parent.
     let nodes = (u64::MAX >> (64 - 2 * leaves)) & !1;
@@ -228,6 +263,15 @@ fn run(
             let mask = lift(v - 1, needed[v - 1], &false_at, &mut cuts);
             let cid = cnf.first_cid[v];
             if let GateDef::Xor(x, y) = gate {
+                if let Some(table) = tables.get(v)
+                    && table.first != 0
+                {
+                    for u in table.inputs {
+                        needed[u] |= mask;
+                    }
+                    table.scatter(&mut hints, mask, &false_at);
+                    continue;
+                }
                 let a = x as usize - 1;
                 let b = y as usize - 1;
                 needed[a] |= mask;
@@ -247,16 +291,30 @@ fn run(
             }
         }
         for &(lit, id) in fixed {
-            push_hint(&mut hints, needed[lit.var()], id);
+            // A unit may be needed in several nodes on the same path. Hoist
+            // it just like a gate so an inlined child never repeats a hint.
+            let mask = lift(lit.var(), needed[lit.var()], &false_at, &mut cuts);
+            push_hint(&mut hints, mask, id);
         }
-        for node in (1..2 * leaves).rev() {
-            hints[node].reverse();
-            if node < leaves {
-                hints[node].extend_from_slice(&ids[node * 2..node * 2 + 2]);
-            }
-            ids[node] = proof.log_add(&cuts[node], &hints[node]);
+        for bytes in &mut hints[1..] {
+            bytes.reverse();
         }
-        roots.push(ids[1]);
+        // Under the parent's assumptions, the smaller child clause is
+        // unit on the split variable. Its sibling can continue the same
+        // RUP chain, saving the larger cut and a separate resolution step.
+        for node in (1..leaves).rev() {
+            let left = 2 * node;
+            let right = left + 1;
+            let (keep, skip) = if cuts[left].len() <= cuts[right].len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let id = emit(proof, keep, &cuts, &hints, &inline);
+            write_uleb128(&mut hints[node], id);
+            inline[node] = skip;
+        }
+        roots.push(emit(proof, 1, &cuts, &hints, &inline));
         if proof.budget_exceeded || proof.body.len() > budget {
             return None;
         }
@@ -275,6 +333,23 @@ fn run(
         roots.truncate(roots.len() / 2);
     }
     (!proof.budget_exceeded && proof.body.len() <= budget).then_some(roots[0])
+}
+
+/// A path contains at most six nodes (one 32-leaf batch).
+fn emit(
+    proof: &mut LratState,
+    node: usize,
+    cuts: &[Vec<Lit>],
+    hints: &[Vec<u8>],
+    inline: &[usize],
+) -> u64 {
+    let path = std::iter::successors(Some(node), |&i| (inline[i] != 0).then_some(inline[i]));
+    let bytes = path.clone().map(|i| hints[i].len()).sum();
+    proof.log_add_with(&cuts[node], bytes, |out| {
+        for i in path {
+            out.extend_from_slice(&hints[i]);
+        }
+    })
 }
 
 /// Visit one forcing clause per lane, in canonical order. A binary clause
@@ -308,4 +383,30 @@ fn reasons(
         }
         offset += 1;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_tree_hints_match_scalar_uleb_at_boundaries() {
+        let mut lanes = vec![vec![]; 64];
+        let ids = [1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, u64::MAX];
+        let mut expected = vec![];
+        for &id in &ids {
+            write_uleb128(&mut expected, id);
+        }
+        for &id in ids.iter().rev() {
+            push_hint(&mut lanes, (1 << 63) | 2, id);
+        }
+        for (i, bytes) in lanes.iter_mut().enumerate() {
+            bytes.reverse();
+            if i == 1 || i == 63 {
+                assert_eq!(bytes, &expected);
+            } else {
+                assert!(bytes.is_empty());
+            }
+        }
+    }
 }
