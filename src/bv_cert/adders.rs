@@ -126,6 +126,7 @@ fn cone(
 }
 
 struct Window<'a> {
+    learn_cores: bool,
     clauses: Vec<Clause>,
     vars: Vec<i32>,
     wires: Vec<i32>,
@@ -192,7 +193,7 @@ impl Window<'_> {
 
     // Return hints in reverse order. The caller can splice a unit
     // propagation in front without moving or allocating another list.
-    fn split(&mut self, goal: &mut Vec<Lit>, assumed: u128) -> Option<()> {
+    fn split(&mut self, goal: &mut Vec<Lit>, assumed: u128) -> Option<u128> {
         if self.proof.budget_exceeded || self.proof.body.len() > self.proof.max_bytes {
             return None;
         }
@@ -224,7 +225,14 @@ impl Window<'_> {
                             needed |= reason;
                         }
                     }
-                    return Some(());
+                    // A wide window reuses the actual conflict across
+                    // several related goals. Tiny adder trees keep the
+                    // entire branch and need no extra learned clauses.
+                    return Some(if self.learn_cores {
+                        needed & negate(assumed)
+                    } else {
+                        negate(assumed)
+                    });
                 }
                 if free.is_power_of_two() {
                     self.reasons.push((negate(free), c.mask, c.id));
@@ -243,16 +251,36 @@ impl Window<'_> {
             }
             let lit = dimacs_to_sat_lit(v);
             goal.push(lit);
-            self.split(goal, assumed | negate(pos))?;
+            // A pivot absent from the sliced conflict needs no case
+            // split. Otherwise its clause forces the opposite branch.
+            let left = self.split(goal, assumed | negate(pos))?;
+            if left & pos == 0 {
+                goal.pop();
+                return Some(left);
+            }
             self.hints.reverse();
-            let id = self.emit(goal)?;
-            // Under the negated parent goal this lemma forces the
-            // pivot true. Replay the other arm directly after it.
+            let id = if left.count_ones() as usize == goal.len() {
+                self.emit(goal)?
+            } else {
+                let mut core = Vec::with_capacity(left.count_ones() as usize);
+                for &l in goal.iter() {
+                    let v = l.var() as i32 + 1;
+                    if left & self.mask(if l.is_neg() { -v } else { v })? != 0 {
+                        core.push(l);
+                    }
+                }
+                let id = self.emit(&core)?;
+                self.clauses.push(Clause { mask: left, id });
+                id
+            };
             *goal.last_mut()? = lit.neg();
-            self.split(goal, assumed | pos)?;
+            let right = self.split(goal, assumed | pos)?;
             goal.pop();
+            if right & negate(pos) == 0 {
+                return Some(right);
+            }
             self.hints.push(id);
-            return Some(());
+            return Some((left | right) & negate(assumed));
         }
         None
     }
@@ -331,6 +359,7 @@ pub(super) fn prove(
             return None;
         }
         let mut window = Window {
+            learn_cores: false,
             clauses: Vec::new(),
             vars: bits,
             wires,
@@ -505,6 +534,7 @@ pub(super) fn columns(
         let mut wires = vars.clone();
         wires.extend_from_slice(&gates);
         let mut w = Window {
+            learn_cores: false,
             clauses: vec![],
             vars,
             wires,
@@ -583,7 +613,7 @@ pub(super) fn columns(
 // An offset below the initial clause count names a gate or incoming
 // lemma; larger offsets refer to earlier steps of this same derivation.
 #[derive(Default)]
-struct Template {
+pub(super) struct Template {
     shape: Vec<u128>,
     goals: Vec<u128>,
     steps: Vec<(Vec<usize>, Vec<usize>)>,
@@ -632,7 +662,7 @@ impl Window<'_> {
                     self.hints.push(*ids.get(idx)?)
                 }
                 ids.push(self.proof.log_add(&lits, &self.hints));
-                if self.proof.budget_exceeded {
+                if self.proof.budget_exceeded || self.proof.body.len() > self.proof.max_bytes {
                     return None;
                 }
             }
@@ -657,4 +687,67 @@ impl Window<'_> {
         cache.outputs = out.iter().map(|id| (id - base) as usize).collect();
         Some(out)
     }
+}
+
+pub(super) type Fact = (Vec<i32>, u64);
+
+// Check candidate clauses on a bound of 64 original variables. The
+// complete ordered masks (including signs) identify a replayable proof.
+// Avoid recording templates for tiny windows and bound the number kept.
+pub(super) fn local(
+    proof: &mut LratState,
+    deadline: Option<Instant>,
+    facts: &[Fact],
+    goals: &[Vec<i32>],
+    vars: Vec<i32>,
+    cache: &mut super::FxMap<Vec<u128>, Template>,
+) -> Option<Vec<Fact>> {
+    let mut wires = vec![];
+    for &x in facts
+        .iter()
+        .flat_map(|f| &f.0)
+        .chain(goals.iter().flatten())
+    {
+        if !wires.contains(&x.abs()) {
+            wires.push(x.abs());
+        }
+    }
+    if wires.len() > 64 {
+        return None;
+    }
+    let mut w = Window {
+        learn_cores: true,
+        clauses: vec![],
+        vars,
+        wires,
+        proof,
+        deadline,
+        record: None,
+        hints: vec![],
+        reasons: vec![],
+    };
+    for (cl, id) in facts {
+        w.add(cl, *id)?;
+    }
+    let mut key: Vec<u128> = w.clauses.iter().map(|c| c.mask).collect();
+    key.push(0);
+    for g in goals {
+        let mut m = 0;
+        for &x in g {
+            m |= w.mask(x)?;
+        }
+        key.push(m);
+    }
+    let ids = if key.len() > 40 && cache.len() < 256 {
+        w.discharge(goals, cache.entry(key).or_default())?
+    } else {
+        let mut ids = vec![];
+        for g in goals {
+            let id = w.derive(g)?;
+            w.add(g, id)?;
+            ids.push(id);
+        }
+        ids
+    };
+    Some(goals.iter().cloned().zip(ids).collect())
 }

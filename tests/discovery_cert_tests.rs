@@ -37,10 +37,9 @@ struct ExternalChecker {
 
 impl ExternalChecker {
     fn try_spawn() -> Option<Self> {
-        let path = std::env::var("EVIS_CERT_CHECK")
+        let path = std::env::var_os("EVIS_CERT_CHECK_BIN")
+            .or_else(|| std::env::var_os("EVIS_CERT_CHECK"))
             .map(PathBuf::from)
-            .ok()
-            .filter(|p| p.exists())
             .or_else(|| {
                 let p = PathBuf::from(DEFAULT_CHECKER_PATH);
                 p.exists().then_some(p)
@@ -2060,5 +2059,195 @@ fn certified_divider_restores_both_outputs_before_model_extraction() {
                 }
             }
         }
+    }
+}
+
+mod const_div {
+    use super::{CertOutcome, DEFAULT_CERT_MAX_BYTES, ExternalChecker, ModelVal};
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::{CertifiedEvbdResult, solve_evbd_certified};
+    use pare_bv_sat::sat::SolveStatus;
+
+    fn solve(slab: &[u8], ms: u64, budget: usize) -> CertifiedEvbdResult {
+        solve_evbd_certified(slab, ms, true, false, false, 1, Default::default(), budget).unwrap()
+    }
+
+    fn miter(
+        width: u16,
+        d: u64,
+        rem: bool,
+        rhs: impl FnOnce(&mut EvbdBuilder, u32, u32) -> u32,
+    ) -> Vec<u8> {
+        let mut b = EvbdBuilder::new();
+        let x = b.sym_bv("x", width);
+        let k = b.bv_u64(d, width);
+        let lhs = b.binary(if rem { OP_BUREM } else { OP_BUDIV }, SORT_BV, width, x, k);
+        let other = rhs(&mut b, x, k);
+        let root = b.binary(OP_DISTINCT, SORT_BOOL, 1, lhs, other);
+        b.finish(&[root])
+    }
+
+    fn reciprocal(w: u16, d: u64, m: u64, p: u32, rem: bool) -> Vec<u8> {
+        miter(w, d, rem, |b, x, k| {
+            // The 33-bit /7 multiplier needs a 65-bit product.
+            let n = (2 * w).max(w + (64 - m.leading_zeros()) as u16);
+            let a = b.unary(OP_ZERO_EXT, SORT_BV, n, x, (n - w).into());
+            let mut number = |v: u64| {
+                if n <= 64 {
+                    b.bv_u64(v, n)
+                } else {
+                    let mut bytes = vec![0; usize::from(n).div_ceil(8)];
+                    bytes[..8].copy_from_slice(&v.to_le_bytes());
+                    b.bv_wide(&bytes, n)
+                }
+            };
+            let magic = number(m);
+            let shift = number(p.into());
+            let product = b.binary(OP_BMUL, SORT_BV, n, a, magic);
+            let hi = b.binary(OP_BLSHR, SORT_BV, n, product, shift);
+            let q = b.unary(OP_EXTRACT, SORT_BV, w, hi, u32::from(w - 1) << 16);
+            if rem {
+                let qd = b.binary(OP_BMUL, SORT_BV, w, q, k);
+                b.binary(OP_BSUB, SORT_BV, w, x, qd)
+            } else {
+                q
+            }
+        })
+    }
+
+    fn verified(slab: &[u8], checker: &mut Option<ExternalChecker>) {
+        let res = solve(slab, 10000, DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(res.solve.status, SolveStatus::Unsat);
+        let CertOutcome::Certified(art) = res.cert else {
+            panic!("expected LRAT certificate")
+        };
+        assert!(art.bytes.len() <= DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(art.bytes[32..64], super::sha256_bytes(slab));
+        if let Some(checker) = checker {
+            checker.verify(slab, &art.bytes).unwrap();
+            if art.num_steps > 1 {
+                // Leave the header and the EVBD binding intact but truncate
+                // the hint list for the final empty clause.
+                assert!(
+                    checker
+                        .verify(slab, &art.bytes[..art.bytes.len() - 1])
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_vs_reciprocal() {
+        let mut checker = ExternalChecker::try_spawn();
+        for (w, d, m, p) in [
+            (8, 3, 0xab, 9),
+            (8, 10, 0xcd, 11),
+            (16, 3, 0xaaab, 17),
+            (16, 7, 0x1_2493, 19),
+            (16, 10, 0xcccd, 19),
+            (16, 100, 0x1_47af, 23),
+            (16, 255, 0x8081, 23),
+            (32, 3, 0xaaaa_aaab, 33),
+            (32, 5, 0xcccc_cccd, 34),
+            (32, 7, 0x1_2492_4925, 35),
+            (32, 10, 0xcccc_cccd, 35),
+            (32, 255, 0x8080_8081, 39),
+            (64, 3, 0xaaaa_aaaa_aaaa_aaab, 65),
+            (64, 10, 0xcccc_cccc_cccc_cccd, 67),
+        ] {
+            for rem in [false, true] {
+                verified(&reciprocal(w, d, m, p, rem), &mut checker);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_shifts_masks_and_single_comparison() {
+        let mut checker = ExternalChecker::try_spawn();
+        for w in [8, 16, 32, 64] {
+            for rem in [false, true] {
+                let zero = miter(w, 0, rem, |b, x, _| {
+                    if rem {
+                        x
+                    } else {
+                        b.bv_u64(u64::MAX >> (64 - w), w)
+                    }
+                });
+                verified(&zero, &mut checker);
+                let shift = if w == 64 { 4 } else { 3 };
+                let d = 1 << shift;
+                let slab = miter(w, d, rem, |b, x, _| {
+                    let rhs = b.bv_u64(if rem { d - 1 } else { shift }, w);
+                    b.binary(if rem { OP_BAND } else { OP_BLSHR }, SORT_BV, w, x, rhs)
+                });
+                verified(&slab, &mut checker);
+            }
+            let slab = miter(w, (1 << (w - 1)) + 1, false, |b, x, d| {
+                let ge = b.binary(OP_UGEQ, SORT_BOOL, 1, x, d);
+                let one = b.bv_u64(1, w);
+                let zero = b.bv_u64(0, w);
+                b.nary(OP_ITE, SORT_BV, w, 0, &[ge, one, zero])
+            });
+            verified(&slab, &mut checker);
+        }
+    }
+
+    fn counterexample(slab: &[u8]) -> u32 {
+        let result = solve(slab, 5000, DEFAULT_CERT_MAX_BYTES);
+        assert_eq!(result.solve.status, SolveStatus::Sat);
+        assert!(matches!(result.cert, CertOutcome::NotApplicable));
+        let ModelVal::BvHex(x) = &result.solve.model["x"] else {
+            panic!("expected x")
+        };
+        u32::from_str_radix(x.strip_prefix("0x").unwrap(), 16).unwrap()
+    }
+
+    #[test]
+    fn mutants_have_arithmetic_counterexamples() {
+        for (m, p) in [(0xcccc_cccc, 35), (0xcccc_cccd, 34), (0xcccc_cccd, 36)] {
+            for rem in [false, true] {
+                let x = counterexample(&reciprocal(32, 10, m, p, rem));
+                let q = ((u64::from(x) * m) >> p) as u32;
+                if rem {
+                    assert_ne!(x % 10, x.wrapping_sub(q.wrapping_mul(10)))
+                } else {
+                    assert_ne!(x / 10, q)
+                }
+            }
+        }
+        let wrong = miter(32, 10, false, |b, x, _| {
+            let eleven = b.bv_u64(11, 32);
+            b.binary(OP_BUDIV, SORT_BV, 32, x, eleven)
+        });
+        let x = counterexample(&wrong);
+        assert_ne!(x / 10, x / 11);
+        for sign in [false, true] {
+            let wrong = miter(32, 10, true, |b, x, k| {
+                let q = b.binary(OP_BUDIV, SORT_BV, 32, x, k);
+                let prod = b.binary(OP_BMUL, SORT_BV, 32, q, k);
+                if sign {
+                    b.binary(OP_BSUB, SORT_BV, 32, prod, x)
+                } else {
+                    let r = b.binary(OP_BSUB, SORT_BV, 32, x, prod);
+                    let short = b.unary(OP_EXTRACT, SORT_BV, 3, r, 2 << 16);
+                    b.unary(OP_ZERO_EXT, SORT_BV, 32, short, 29)
+                }
+            });
+            let x = counterexample(&wrong);
+            let r = x % 10;
+            assert_ne!(r, if sign { r.wrapping_neg() } else { r & 7 });
+        }
+    }
+
+    #[test]
+    fn no_partial_certificates() {
+        let slab = reciprocal(32, 10, 0xcccc_cccd, 35, false);
+        let limited = solve(&slab, 1, DEFAULT_CERT_MAX_BYTES);
+        assert!(matches!(limited.cert, CertOutcome::Timeout));
+        assert_eq!(limited.solve.status, SolveStatus::Unknown);
+        let tiny = reciprocal(8, 3, 0xab, 9, false);
+        let capped = solve(&tiny, 5000, 64);
+        assert!(matches!(capped.cert, CertOutcome::BudgetExceeded(_)));
     }
 }

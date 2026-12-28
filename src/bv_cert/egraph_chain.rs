@@ -9,7 +9,7 @@ fn pair(d: &PureBvEvbd<'_>, i: usize) -> Option<(usize, usize)> {
     let n = d.node(i);
     (n.arity_raw == 2).then_some((n.arg0 as usize, n.arg1 as usize))
 }
-fn miter(d: &PureBvEvbd<'_>) -> Option<(usize, usize)> {
+pub(super) fn miter(d: &PureBvEvbd<'_>) -> Option<(usize, usize)> {
     let &[mut i] = d.roots.as_slice() else {
         return None;
     };
@@ -81,7 +81,7 @@ fn bag(d: &PureBvEvbd<'_>, root: usize) -> Option<Vec<(usize, bool)>> {
 
 // Reuse the canonical gate operations as a read-only index. A cache
 // miss invalidates this candidate before any proof is attempted.
-fn index(cnf: &CanonicalCnf) -> CanonicalBitBlaster {
+pub(super) fn index(cnf: &CanonicalCnf) -> CanonicalBitBlaster {
     let mut b = CanonicalBitBlaster::new();
     b.gates = cnf.gates.clone();
     b.num_vars = cnf.num_vars;
@@ -92,6 +92,9 @@ fn index(cnf: &CanonicalCnf) -> CanonicalBitBlaster {
             }
             GateDef::Xor(x, y) => {
                 b.xor_cache.insert((x, y), v as i32);
+            }
+            GateDef::Ite(x, y, z) => {
+                b.ite_cache.insert((x, y, z), v as i32);
             }
             _ => {}
         }

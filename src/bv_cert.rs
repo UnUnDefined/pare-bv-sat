@@ -7,6 +7,7 @@
 
 mod adders;
 mod affine;
+mod const_div;
 mod egraph_chain;
 mod input_tree;
 mod lanes;
@@ -1894,6 +1895,7 @@ pub(crate) fn solve_evbd_certified_cached(
         Some(lrat)
     } else {
         parity::prove(&cnf, cert_max_bytes, deadline)
+            .or_else(|| const_div::prove(&dag, &cnf, cert_max_bytes, deadline))
             .or_else(|| adders::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| lanes::prove(&cnf, cert_max_bytes, deadline))
             .or_else(|| input_tree::prove_shift(&cnf, cert_max_bytes, deadline))

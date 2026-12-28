@@ -457,6 +457,13 @@ impl SatSolver {
         self.lrat.as_mut().expect("LRAT enabled").log_add(lits, hints)
     }
 
+    /// Continue a scratch proof on a fresh solver before loading original clauses.
+    pub(crate) fn resume_lrat(&mut self, state: LratState) {
+        debug_assert!(self.clauses.is_empty() && self.lrat.is_none());
+        debug_assert_eq!(self.num_vars, state.num_vars as usize);
+        self.lrat = Some(state);
+    }
+
     pub fn take_lrat(&mut self) -> Option<LratState> {
         self.lrat.take()
     }
