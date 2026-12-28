@@ -638,6 +638,10 @@ impl GateDef {
 }
 
 struct CanonicalCnf {
+    /// Disjoint gate ranges in construction order. IDs stay canonical even
+    /// when a proof does not depend on the internals of a large divider.
+    dividers: Vec<std::ops::Range<usize>>,
+    wide_const_rem: bool,
     factors: Vec<(Lit, Lit)>,
     num_vars: u32,
     /// First original clause ID for each 1-based gate. Root units follow the gates.
@@ -745,49 +749,119 @@ impl CanonicalCnf {
         None
     }
 
-    fn materialize(&self) -> Clauses {
-        let n = self.num_clauses as usize;
-        let mut clauses = Clauses {
-            lit_pool: Vec::with_capacity(3 * n),
-            clause_offsets: Vec::with_capacity(n + 1),
-        };
-        clauses.clause_offsets.push(0);
-        for (v, &gate) in self.gates.iter().enumerate().skip(1) {
-            debug_assert_eq!(clauses.clause_offsets.len() as u64, self.first_cid[v]);
-            gate.emit(v as i32, |cl| clauses.emit_clause(cl));
+    /// Original clause IDs come from the complete circuit, regardless
+    /// of the order in which the solver receives its gates.
+    fn attach_gates(
+        &self,
+        sat: &mut SatSolver,
+        range: std::ops::Range<usize>,
+        fresh: bool,
+    ) -> bool {
+        for v in range {
+            let mut cid = self.first_cid[v];
+            let mut ok = true;
+            self.gates[v].emit(v as i32, |cl| {
+                let mut lits = [Lit::pos(0); 3];
+                for (slot, &wire) in lits.iter_mut().zip(cl) {
+                    *slot = dimacs_to_sat_lit(wire);
+                }
+                let clause = &mut lits[..cl.len()];
+                if fresh {
+                    sat.add_gate(cid, clause);
+                } else if ok {
+                    ok = sat.add_orig_clause_lrat(cid, clause);
+                }
+                cid += 1;
+            });
+            if !ok {
+                return false;
+            }
         }
-        for &lit in &self.root_lits {
-            clauses.emit_clause(&[lit]);
-        }
-        debug_assert_eq!(clauses.clause_offsets.len(), n + 1);
-        clauses
-    }
-}
-
-struct Clauses {
-    lit_pool: Vec<Lit>,
-    clause_offsets: Vec<usize>,
-}
-
-impl Clauses {
-    #[inline]
-    fn emit_clause(&mut self, lits: &[i32]) {
-        for &l in lits {
-            self.lit_pool.push(dimacs_to_sat_lit(l));
-        }
-        self.clause_offsets.push(self.lit_pool.len());
+        true
     }
 
-    #[inline]
-    fn clause(&self, idx: usize) -> &[Lit] {
-        let s = self.clause_offsets[idx];
-        let e = self.clause_offsets[idx + 1];
-        &self.lit_pool[s..e]
+    fn solver(&self) -> SatSolver {
+        let mut sat = SatSolver::with_capacity(self.num_vars as usize, self.num_clauses as usize);
+        sat.reserve_vars(self.num_vars as usize);
+        sat
+    }
+
+    /// Try small indices and wrapping offsets on the complete circuit. Tying
+    /// upper input bits to bit 11 restricts each wide word to [-2048, 2047]
+    /// modulo its own width. Arithmetic and comparisons stay full width.
+    /// Only a model transfers. A miss drops the entire unlogged solver.
+    fn try_offset_model(&self, deadline: Option<Instant>) -> Option<SatSolver> {
+        const WIDTH: usize = 12;
+        if !self.wide_const_rem || self.dividers.is_empty() || self.empty_orig_cid.is_some()
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return None;
+        }
+        let mut sat = self.solver();
+        self.attach_gates(&mut sat, 1..self.gates.len(), true);
+        for &root in &self.root_lits {
+            if !sat.add_clause(&[dimacs_to_sat_lit(root)]) {
+                return None;
+            }
+        }
+        for (_, sw) in &self.sym_wires {
+            let SymWires::Bv(bits) = sw else { continue };
+            let Some(Some(top)) = bits.get(WIDTH - 1) else { continue };
+            let sign = dimacs_to_sat_lit(*top);
+            for &v in bits.iter().skip(WIDTH).flatten() {
+                let hi = dimacs_to_sat_lit(v);
+                if !sat.add_clause(&[hi.neg(), sign]) || !sat.add_clause(&[hi, sign.neg()]) {
+                    return None;
+                }
+            }
+        }
+        let status = sat.solve_with_assumptions_deadline(&[], Some(768), deadline);
+        (status == SolveStatus::Sat && sat.verify_model()).then_some(sat)
+    }
+
+    fn load(
+        &self,
+        sat: &mut SatSolver,
+        deadline: Option<Instant>,
+        stats: &mut CertifiedFraigStats,
+    ) -> bool {
+        debug_assert!(self.empty_orig_cid.is_none());
+        let mut start = 1;
+        for range in &self.dividers {
+            self.attach_gates(sat, start..range.start, true);
+            start = range.end;
+        }
+        self.attach_gates(sat, start..self.gates.len(), true);
+        let mut cid = self.num_clauses - self.root_lits.len() as u64 + 1;
+        for &root in &self.root_lits {
+            if !sat.add_orig_clause_lrat(cid, &[dimacs_to_sat_lit(root)]) {
+                return false;
+            }
+            cid += 1;
+        }
+        if self.dividers.is_empty() {
+            return true;
+        }
+
+        // Only a refutation transfers from the weaker formula. Keep learned
+        // clauses, but discard speculative assignments and restore every
+        // deferred gate before any model extraction or elimination.
+        if run_certified_fraig(sat, self, false, deadline, stats) == SolveStatus::Unsat
+            || sat.solve_with_assumptions_deadline(&[], Some(300), deadline) == SolveStatus::Unsat
+        {
+            return false;
+        }
+        sat.reset_to_level0();
+        self.dividers
+            .iter()
+            .all(|r| self.attach_gates(sat, r.clone(), false))
     }
 }
 
 #[derive(Clone)]
 struct CanonicalBitBlaster {
+    dividers: Vec<std::ops::Range<usize>>,
+    wide_const_rem: bool,
     num_vars: u32,
     first_cid: Vec<u64>,
     num_clauses: u64,
@@ -814,6 +888,8 @@ impl CanonicalBitBlaster {
         Self {
             num_vars: 0,
             first_cid: vec![0],
+            dividers: Vec::new(),
+            wide_const_rem: false,
             num_clauses: 0,
             and_cache: FxMap::default(),
             xor_cache: FxMap::default(),
@@ -1315,6 +1391,9 @@ fn bitblast_pure_bv_evbd(
             (bb, Vec::new(), Vec::new(), HashMap::new(), 0)
         };
     vals.resize(dag.num_nodes, None);
+    // The canonical divider produces both results. Retain its unused half for
+    // a matching sibling, without enlarging the persistent prefix snapshot.
+    let mut sibling = None;
     for i in start..dag.num_nodes {
         if i == end && cache.is_some() && checkpoint.is_none() && bb.num_vars <= 65_536 {
             checkpoint = BlastPrefix::capture(dag, &live, end, &bb);
@@ -1340,6 +1419,7 @@ fn bitblast_pure_bv_evbd(
             continue;
         }
 
+        let first_gate = bb.gates.len();
         let val = match n.op {
             OP_TRUE => Val::Bool(Wire::Const(true)),
             OP_FALSE => Val::Bool(Wire::Const(false)),
@@ -1468,8 +1548,21 @@ fn bitblast_pure_bv_evbd(
                         }
                         Val::Bv(acc)
                     }
-                    OP_BUDIV => Val::Bv(bb.bv_udiv_urem(get(0).as_bv(), get(1).as_bv()).0),
-                    OP_BUREM => Val::Bv(bb.bv_udiv_urem(get(0).as_bv(), get(1).as_bv()).1),
+                    OP_BUDIV | OP_BUREM => {
+                        let key = (n.op, children[0], children[1]);
+                        if let Some((_, bits)) = sibling.take_if(|(k, _)| *k == key) {
+                            Val::Bv(bits)
+                        } else {
+                            let (q, r) = bb.bv_udiv_urem(get(0).as_bv(), get(1).as_bv());
+                            let (op, bits, other) = if n.op == OP_BUDIV {
+                                (OP_BUREM, q, r)
+                            } else {
+                                (OP_BUDIV, r, q)
+                            };
+                            sibling = Some(((op, children[0], children[1]), other));
+                            Val::Bv(bits)
+                        }
+                    }
                     OP_BSDIV => Val::Bv(bb.bv_sdiv_srem(get(0).as_bv(), get(1).as_bv()).0),
                     OP_BSREM => Val::Bv(bb.bv_sdiv_srem(get(0).as_bv(), get(1).as_bv()).1),
                     OP_BSMOD => Val::Bv(bb.bv_smod(get(0).as_bv(), get(1).as_bv())),
@@ -1617,6 +1710,11 @@ fn bitblast_pure_bv_evbd(
                 }
             }
         };
+        if matches!(n.op, OP_BUDIV | OP_BUREM) && bb.gates.len() - first_gate >= 4096 {
+            bb.dividers.push(first_gate..bb.gates.len());
+            bb.wide_const_rem |= n.op == OP_BUREM
+                && matches!(dag.node(children[1]).op, OP_BNUM | OP_BNUM_WIDE);
+        }
         vals[i] = Some(val);
     }
 
@@ -1656,7 +1754,20 @@ fn bitblast_pure_bv_evbd(
         })
         .collect();
 
+    // Keep the smaller dividers concrete. A cheap constant division often
+    // constrains the result even when a much larger variable one is irrelevant.
+    if let Some(largest) = bb.dividers.iter().map(|r| r.len()).max() {
+        bb.dividers.retain(|r| r.len() * 2 >= largest);
+        // A standalone arithmetic identity needs its divider. Only speculate
+        // when there is a substantial surrounding circuit left to refute.
+        let deferred: usize = bb.dividers.iter().map(|r| r.len()).sum();
+        if bb.gates.len() - deferred < 1024 {
+            bb.dividers.clear();
+        }
+    }
     Ok(Some(CanonicalCnf {
+        dividers: bb.dividers,
+        wide_const_rem: bb.wide_const_rem,
         factors,
         num_vars: bb.num_vars,
         first_cid: bb.first_cid,
@@ -1755,7 +1866,7 @@ pub(crate) fn solve_evbd_certified_cached(
     };
 
     let evbd_sha256 = sha256_bytes(slab);
-    let Some(cnf) = bitblast_pure_bv_evbd(&dag, deadline, cache)? else {
+    let Some(mut cnf) = bitblast_pure_bv_evbd(&dag, deadline, cache)? else {
         return Ok(CertifiedEvbdResult {
             solve: Smt2SolveResult {
                 status: SolveStatus::Unknown,
@@ -1809,24 +1920,22 @@ pub(crate) fn solve_evbd_certified_cached(
         });
     }
 
-    let clauses = cnf.materialize();
-    let mut sat = SatSolver::with_capacity(cnf.num_vars as usize, num_orig as usize);
-    sat.reserve_vars(cnf.num_vars as usize);
-    sat.enable_lrat(num_orig, cert_max_bytes);
-
-    let mut load_ok = true;
-    for idx in 0..(num_orig as usize) {
-        if !sat.add_orig_clause_lrat((idx as u64) + 1, clauses.clause(idx)) {
-            load_ok = false;
-            break;
-        }
-    }
+    let witness = cnf.try_offset_model(deadline);
+    let found = witness.is_some();
+    let mut sat = witness.unwrap_or_else(|| {
+        let mut sat = cnf.solver();
+        sat.enable_lrat(num_orig, cert_max_bytes);
+        sat
+    });
 
     let mut tree_proof = None;
     let mut fraig_stats = CertifiedFraigStats::default();
-    let status = if !load_ok {
+    let status = if found {
+        SolveStatus::Sat
+    } else if !cnf.load(&mut sat, deadline, &mut fraig_stats) {
         SolveStatus::Unsat
     } else {
+        cnf.dividers.clear();
         // 1. Optional zero-TCB root failed-literal probing on shift-overflow indicators for
         //    single-symbol queries (collapses dead upper shift bits at level 0 immediately).
         let live_input_bits: usize = cnf
@@ -2413,7 +2522,10 @@ fn run_certified_fraig(
     if n == 0 {
         return SolveStatus::Unknown;
     }
-    let active = compute_active_gate_coi(cnf, None, None);
+    let mut active = compute_active_gate_coi(cnf, None, None);
+    for range in &cnf.dividers {
+        active[range.clone()].fill(false);
+    }
     let sim = simulate_gates_256(sat, cnf);
 
     let mut buckets = FxMap::<[u64; 4], EquivBucket>::default();
@@ -2964,6 +3076,70 @@ fn prefix_reuse_checks_operands_liveness_and_current_symbol_names() {
         assert_eq!(warm.num_vars, cold.num_vars);
         assert_eq!(warm.first_cid, cold.first_cid);
         assert_eq!(warm.root_lits, cold.root_lits);
-        assert_eq!(warm.materialize().lit_pool, cold.materialize().lit_pool);
+        assert_eq!(warm.gates, cold.gates);
+    }
+}
+
+#[test]
+fn offset_models_include_wrapping_values_and_misses_do_not_constrain_lrat() {
+    use crate::bindag::EvbdBuilder;
+    use crate::lrat::DEFAULT_CERT_MAX_BYTES;
+    use crate::smt2_parser::CutPlanOptions;
+
+    for (value, in_range) in [
+        (2047u64, true),
+        (u64::MAX - 2047, true),
+        (2048, false),
+        (u64::MAX - 2048, false),
+        (1 << 48, false),
+    ] {
+        for wrong in [false, true] {
+            let mut b = EvbdBuilder::new();
+            let x = b.sym_bv("x", 64);
+            let y = b.sym_bv("y", 64);
+            let divisor = b.bv_u64(48, 64);
+            let rem = b.binary(OP_BUREM, SORT_BV, 64, x, divisor);
+            let product = b.binary(OP_BMUL, SORT_BV, 64, x, y);
+            let mut roots = Vec::new();
+            for (word, expected) in [
+                (x, value),
+                (y, 3),
+                (product, value.wrapping_mul(3)),
+                (rem, value % 48 + u64::from(wrong)),
+            ] {
+                let c = b.bv_u64(expected, 64);
+                roots.push(b.binary(OP_EQ, SORT_BOOL, 1, word, c));
+            }
+            let slab = b.finish(&roots);
+            let dag = parse_pure_bv_evbd(&slab).ok().unwrap();
+            let cnf = bitblast_pure_bv_evbd(&dag, None, None).unwrap().unwrap();
+            assert!(cnf.wide_const_rem && !cnf.dividers.is_empty());
+            assert_eq!(cnf.try_offset_model(None).is_some(), in_range && !wrong);
+            let result = solve_evbd_certified(
+                &slab,
+                10_000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                DEFAULT_CERT_MAX_BYTES,
+            )
+            .unwrap();
+            if wrong {
+                assert_eq!(result.solve.status, SolveStatus::Unsat);
+                assert!(matches!(result.cert, CertOutcome::Certified(_)));
+            } else {
+                assert_eq!(result.solve.status, SolveStatus::Sat);
+                assert!(matches!(result.cert, CertOutcome::NotApplicable));
+                let ModelVal::BvHex(hex) = &result.solve.model["x"] else {
+                    panic!()
+                };
+                assert_eq!(
+                    u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+                    value
+                );
+            }
+        }
     }
 }

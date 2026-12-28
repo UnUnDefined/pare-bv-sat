@@ -211,6 +211,8 @@ pub(super) fn prove(
 fn exact_shape_reuses_permutations_but_distinguishes_aliases_and_signs() {
     use GateDef::*;
     let mut cnf = CanonicalCnf {
+        dividers: Vec::new(),
+        wide_const_rem: false,
         num_vars: 17,
         factors: vec![],
         first_cid: vec![],

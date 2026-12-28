@@ -2012,3 +2012,53 @@ fn shared_factor_certificates_and_counterexamples() {
         check(b.finish(&[bad]), k == 3);
     }
 }
+
+#[test]
+fn certified_divider_restores_both_outputs_before_model_extraction() {
+    use pare_bv_sat::bindag::*;
+    use pare_bv_sat::bv_cert::solve_evbd_certified;
+    use pare_bv_sat::sat::SolveStatus;
+    use pare_bv_sat::smt2_parser::CutPlanOptions;
+
+    let mut checker = ExternalChecker::try_spawn();
+    for (divisor, quotient, remainder) in [(7, 14, 2), (0, u64::MAX, 100)] {
+        for reverse in [false, true] {
+            for wrong in [None, Some(OP_BUDIV), Some(OP_BUREM)] {
+                let mut b = EvbdBuilder::new();
+                let x = b.sym_bv("x", 64);
+                let d = b.sym_bv("d", 64);
+                // Leave enough surrounding logic for the speculative solve.
+                let product = b.binary(OP_BMUL, SORT_BV, 64, x, d);
+                let mut words = vec![(x, 100), (d, divisor), (product, 100 * divisor)];
+                let mut pair = [(OP_BUDIV, quotient), (OP_BUREM, remainder)];
+                if reverse {
+                    pair.reverse();
+                }
+                for (op, expected) in pair {
+                    let word = b.binary(op, SORT_BV, 64, x, d);
+                    words.push((word, expected ^ u64::from(wrong == Some(op))));
+                }
+                let mut roots = Vec::new();
+                for (word, value) in words {
+                    let constant = b.bv_u64(value, 64);
+                    roots.push(b.binary(OP_EQ, SORT_BOOL, 1, word, constant));
+                }
+                let slab = b.finish(&roots);
+                let result = solve_evbd_certified(
+                    &slab, 10_000, true, false, false, 1, CutPlanOptions::default(),
+                    DEFAULT_CERT_MAX_BYTES,
+                ).unwrap();
+                if wrong.is_none() {
+                    assert_eq!(result.solve.status, SolveStatus::Sat);
+                    assert!(matches!(result.cert, CertOutcome::NotApplicable));
+                } else {
+                    assert_eq!(result.solve.status, SolveStatus::Unsat);
+                    let CertOutcome::Certified(art) = result.cert else { panic!("missing proof") };
+                    if let Some(chk) = &mut checker {
+                        chk.verify(&slab, &art.bytes).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
