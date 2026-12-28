@@ -641,6 +641,7 @@ struct CanonicalCnf {
     /// Disjoint gate ranges in construction order. IDs stay canonical even
     /// when a proof does not depend on the internals of a large divider.
     dividers: Vec<std::ops::Range<usize>>,
+    wide_const_rem: bool,
     factors: Vec<(Lit, Lit)>,
     num_vars: u32,
     /// First original clause ID for each 1-based gate. Root units follow the gates.
@@ -766,7 +767,7 @@ impl CanonicalCnf {
                 }
                 let clause = &mut lits[..cl.len()];
                 if fresh {
-                    sat.add_gate_lrat(cid, clause);
+                    sat.add_gate(cid, clause);
                 } else if ok {
                     ok = sat.add_orig_clause_lrat(cid, clause);
                 }
@@ -777,6 +778,45 @@ impl CanonicalCnf {
             }
         }
         true
+    }
+
+    fn solver(&self) -> SatSolver {
+        let mut sat = SatSolver::with_capacity(self.num_vars as usize, self.num_clauses as usize);
+        sat.reserve_vars(self.num_vars as usize);
+        sat
+    }
+
+    /// Try small indices and wrapping offsets on the complete circuit. Tying
+    /// upper input bits to bit 11 restricts each wide word to [-2048, 2047]
+    /// modulo its own width. Arithmetic and comparisons stay full width.
+    /// Only a model transfers. A miss drops the entire unlogged solver.
+    fn try_offset_model(&self, deadline: Option<Instant>) -> Option<SatSolver> {
+        const WIDTH: usize = 12;
+        if !self.wide_const_rem || self.dividers.is_empty() || self.empty_orig_cid.is_some()
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return None;
+        }
+        let mut sat = self.solver();
+        self.attach_gates(&mut sat, 1..self.gates.len(), true);
+        for &root in &self.root_lits {
+            if !sat.add_clause(&[dimacs_to_sat_lit(root)]) {
+                return None;
+            }
+        }
+        for (_, sw) in &self.sym_wires {
+            let SymWires::Bv(bits) = sw else { continue };
+            let Some(Some(top)) = bits.get(WIDTH - 1) else { continue };
+            let sign = dimacs_to_sat_lit(*top);
+            for &v in bits.iter().skip(WIDTH).flatten() {
+                let hi = dimacs_to_sat_lit(v);
+                if !sat.add_clause(&[hi.neg(), sign]) || !sat.add_clause(&[hi, sign.neg()]) {
+                    return None;
+                }
+            }
+        }
+        let status = sat.solve_with_assumptions_deadline(&[], Some(768), deadline);
+        (status == SolveStatus::Sat && sat.verify_model()).then_some(sat)
     }
 
     fn load(
@@ -821,6 +861,7 @@ impl CanonicalCnf {
 #[derive(Clone)]
 struct CanonicalBitBlaster {
     dividers: Vec<std::ops::Range<usize>>,
+    wide_const_rem: bool,
     num_vars: u32,
     first_cid: Vec<u64>,
     num_clauses: u64,
@@ -848,6 +889,7 @@ impl CanonicalBitBlaster {
             num_vars: 0,
             first_cid: vec![0],
             dividers: Vec::new(),
+            wide_const_rem: false,
             num_clauses: 0,
             and_cache: FxMap::default(),
             xor_cache: FxMap::default(),
@@ -1670,6 +1712,8 @@ fn bitblast_pure_bv_evbd(
         };
         if matches!(n.op, OP_BUDIV | OP_BUREM) && bb.gates.len() - first_gate >= 4096 {
             bb.dividers.push(first_gate..bb.gates.len());
+            bb.wide_const_rem |= n.op == OP_BUREM
+                && matches!(dag.node(children[1]).op, OP_BNUM | OP_BNUM_WIDE);
         }
         vals[i] = Some(val);
     }
@@ -1723,6 +1767,7 @@ fn bitblast_pure_bv_evbd(
     }
     Ok(Some(CanonicalCnf {
         dividers: bb.dividers,
+        wide_const_rem: bb.wide_const_rem,
         factors,
         num_vars: bb.num_vars,
         first_cid: bb.first_cid,
@@ -1875,13 +1920,19 @@ pub(crate) fn solve_evbd_certified_cached(
         });
     }
 
-    let mut sat = SatSolver::with_capacity(cnf.num_vars as usize, num_orig as usize);
-    sat.reserve_vars(cnf.num_vars as usize);
-    sat.enable_lrat(num_orig, cert_max_bytes);
+    let witness = cnf.try_offset_model(deadline);
+    let found = witness.is_some();
+    let mut sat = witness.unwrap_or_else(|| {
+        let mut sat = cnf.solver();
+        sat.enable_lrat(num_orig, cert_max_bytes);
+        sat
+    });
 
     let mut tree_proof = None;
     let mut fraig_stats = CertifiedFraigStats::default();
-    let status = if !cnf.load(&mut sat, deadline, &mut fraig_stats) {
+    let status = if found {
+        SolveStatus::Sat
+    } else if !cnf.load(&mut sat, deadline, &mut fraig_stats) {
         SolveStatus::Unsat
     } else {
         cnf.dividers.clear();
@@ -3026,5 +3077,69 @@ fn prefix_reuse_checks_operands_liveness_and_current_symbol_names() {
         assert_eq!(warm.first_cid, cold.first_cid);
         assert_eq!(warm.root_lits, cold.root_lits);
         assert_eq!(warm.gates, cold.gates);
+    }
+}
+
+#[test]
+fn offset_models_include_wrapping_values_and_misses_do_not_constrain_lrat() {
+    use crate::bindag::EvbdBuilder;
+    use crate::lrat::DEFAULT_CERT_MAX_BYTES;
+    use crate::smt2_parser::CutPlanOptions;
+
+    for (value, in_range) in [
+        (2047u64, true),
+        (u64::MAX - 2047, true),
+        (2048, false),
+        (u64::MAX - 2048, false),
+        (1 << 48, false),
+    ] {
+        for wrong in [false, true] {
+            let mut b = EvbdBuilder::new();
+            let x = b.sym_bv("x", 64);
+            let y = b.sym_bv("y", 64);
+            let divisor = b.bv_u64(48, 64);
+            let rem = b.binary(OP_BUREM, SORT_BV, 64, x, divisor);
+            let product = b.binary(OP_BMUL, SORT_BV, 64, x, y);
+            let mut roots = Vec::new();
+            for (word, expected) in [
+                (x, value),
+                (y, 3),
+                (product, value.wrapping_mul(3)),
+                (rem, value % 48 + u64::from(wrong)),
+            ] {
+                let c = b.bv_u64(expected, 64);
+                roots.push(b.binary(OP_EQ, SORT_BOOL, 1, word, c));
+            }
+            let slab = b.finish(&roots);
+            let dag = parse_pure_bv_evbd(&slab).ok().unwrap();
+            let cnf = bitblast_pure_bv_evbd(&dag, None, None).unwrap().unwrap();
+            assert!(cnf.wide_const_rem && !cnf.dividers.is_empty());
+            assert_eq!(cnf.try_offset_model(None).is_some(), in_range && !wrong);
+            let result = solve_evbd_certified(
+                &slab,
+                10_000,
+                true,
+                false,
+                false,
+                1,
+                CutPlanOptions::default(),
+                DEFAULT_CERT_MAX_BYTES,
+            )
+            .unwrap();
+            if wrong {
+                assert_eq!(result.solve.status, SolveStatus::Unsat);
+                assert!(matches!(result.cert, CertOutcome::Certified(_)));
+            } else {
+                assert_eq!(result.solve.status, SolveStatus::Sat);
+                assert!(matches!(result.cert, CertOutcome::NotApplicable));
+                let ModelVal::BvHex(hex) = &result.solve.model["x"] else {
+                    panic!()
+                };
+                assert_eq!(
+                    u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+                    value
+                );
+            }
+        }
     }
 }
