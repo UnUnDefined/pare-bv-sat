@@ -461,6 +461,18 @@ impl SatSolver {
         self.lrat.take()
     }
 
+    /// Load a normalized gate before any root assertions. Gate inputs
+    /// and the fresh output are distinct, with no level-zero assignments.
+    pub(crate) fn add_gate_lrat(&mut self, cid: u64, clause: &mut [Lit]) {
+        debug_assert!(self.trail.is_empty() && (2..=3).contains(&clause.len()));
+        clause.sort_unstable();
+        debug_assert!(clause.windows(2).all(|w| w[0].var() != w[1].var()));
+        let cref = self.attach_clause(clause, false, 0);
+        let ids = &mut self.lrat.as_mut().unwrap().clause_ids;
+        debug_assert_eq!(cref as usize, ids.len());
+        ids.push(cid);
+    }
+
     /// Attach a clause with an existing 1-based LRAT ID, either an original
     /// or a lemma previously derived with `log_rup`.
     pub fn add_orig_clause_lrat(&mut self, cid: u64, lits: &[Lit]) -> bool {
